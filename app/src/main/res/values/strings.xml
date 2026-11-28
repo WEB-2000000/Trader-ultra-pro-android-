@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Sovereign Protocol</string>
+    <string name="subtitle_halal_spot">Halal Spot 1x • 0% LIMIT_MAKER</string>
+
+    <string name="tab_overview">Overview</string>
+    <string name="tab_matrix">Matrix</string>
+    <string name="tab_executions">Executions</string>
+    <string name="tab_controls">Controls</string>
+
+    <string name="mode_paper">PAPER</string>
+    <string name="mode_live">LIVE</string>
+    <string name="feed_dual_lead">DUAL LEAD</string>
+    <string name="feed_mexc_standalone">MEXC SOLO</string>
+    <string name="feed_disconnected">OFFLINE</string>
+    <string name="warmup_label">WARMUP</string>
+    <string name="harvest_mode_badge">HARVEST 1-SLOT</string>
+    <string name="circuit_breaker_badge">CIRCUIT BREAKER 3%</string>
+    <string name="halted_badge">HALTED</string>
+
+    <string name="card_portfolio_title">4-Bucket Spot Equity</string>
+    <string name="label_total_equity">Total Equity</string>
+    <string name="label_net_pnl">Net PnL</string>
+    <string name="label_free_usdt">Free USDT</string>
+    <string name="label_locked_usdt">Locked</string>
+    <string name="label_asset_value">Spot Assets</string>
+    <string name="label_realized_pnl">Realized</string>
+    <string name="label_unrealized_pnl">Unrealized</string>
+    <string name="label_conservation_delta">Conservation Δ</string>
+
+    <string name="card_profit_lock_title">Profit-Lock Ratchet &amp; Kelly</string>
+    <string name="label_profit_floor">Locked Floor F_t</string>
+    <string name="label_active_cushion">Cushion</string>
+    <string name="label_risk_throttle">Kelly Throttle</string>
+    <string name="label_slot_allocation">Active Slots</string>
+    <string name="label_drawdown">Drawdown</string>
+
+    <string name="card_bayesian_brain_title">Bayesian HMM + 6D RLS Brain</string>
+    <string name="label_surprise">KL Surprise</string>
+    <string name="label_entropy">Flow Entropy</string>
+    <string name="label_edge_score">RLS Edge LCB</string>
+    <string name="label_uncertainty">Uncertainty</string>
+    <string name="label_rls_updates">RLS Updates</string>
+    <string name="label_market_breadth">Breadth</string>
+
+    <string name="card_active_positions_title">Active Spot Positions &amp; Resting Quotes</string>
+    <string name="empty_positions_title">No Active Spot Inventory or Resting Bids</string>
+    <string name="empty_positions_hint">Engine scans 10 pairs for positive OFI, Kalman velocity, and queue-protected entries.</string>
+
+    <string name="matrix_header_subtitle">Zero-Alloc Microstructure Matrix (0..9)</string>
+    <string name="label_best_bid">Bid</string>
+    <string name="label_best_ask">Ask</string>
+    <string name="label_spread">Spread</string>
+    <string name="label_basis">Basis</string>
+    <string name="label_ofi">OFI</string>
+    <string name="label_vel_z">Vel-Z</string>
+    <string name="label_hawkes">Hawkes</string>
+    <string name="label_squeeze">Squeeze</string>
+    <string name="label_sector">Sector</string>
+    <string name="label_p_fill">P(Fill)</string>
+
+    <string name="profiler_title">Sub-8µs Hot-Path Stage Profiler</string>
+    <string name="label_mean_tick_latency">Mean Tick</string>
+    <string name="label_p99_tick_latency">P99 Tick</string>
+    <string name="label_snapshot_budget">Snapshot Budget</string>
+    <string name="label_total_ticks">Ticks</string>
+    <string name="executions_ring_title">256-Slot Primitive Execution Ring</string>
+    <string name="filter_all">ALL</string>
+    <string name="empty_executions_title">Execution Ring Buffer Empty</string>
+    <string name="empty_executions_hint">Zero-allocation fills, resting bids, and adverse cancels appear here in real time.</string>
+
+    <string name="controls_engine_title">Engine &amp; Safety Controls</string>
+    <string name="action_halt_engine">Halt Engine</string>
+    <string name="action_resume_engine">Resume Engine</string>
+    <string name="action_force_trade_on">Force Trade Mode: ON</string>
+    <string name="action_force_trade_off">Force Trade Mode: OFF</string>
+    <string name="action_recalibrate_brain">Recalibrate Bayesian Brain</string>
+    <string name="action_reset_quarantine">Clear Pair Quarantines</string>
+    <string name="action_reset_paper">Reset Paper ($10.00)</string>
+    <string name="action_reset_cb">Reset Circuit Breaker</string>
+    <string name="action_emergency_flatten">Emergency Flatten</string>
+    <string name="action_api_settings">MEXC API Credentials &amp; Live Toggle</string>
+
+    <string name="readiness_title">Live Capital Readiness Gate (10 Criteria)</string>
+    <string name="readiness_unlocked">LIVE CAPITAL UNLOCKED</string>
+    <string name="readiness_validating">PAPER VALIDATION ACTIVE</string>
+
+    <string name="dialog_api_title">MEXC Spot v3 Credentials</string>
+    <string name="dialog_api_subtitle">Credentials remain strictly on-device. Paper mode uses live WebSocket orderbooks with zero real capital risk.</string>
+    <string name="hint_api_key">MEXC API Key</string>
+    <string name="hint_api_secret">MEXC API Secret</string>
+    <string name="label_enable_live">Activate LIVE Spot v3 Trading (1x Spot Only)</string>
+    <string name="action_apply_credentials">Apply &amp; Connect</string>
+    <string name="action_switch_paper">Switch to Paper</string>
+    <string name="action_cancel">Cancel</string>
+
+    <string name="cd_connection_status">WebSocket connection status</string>
+    <string name="cd_settings_icon">Open MEXC API settings</string>
+    <string name="cd_nav_icon">Navigation tab icon</string>
+    <string name="cd_empty_state_icon">Empty state status icon</string>
+</resources>

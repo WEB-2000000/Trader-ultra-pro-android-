@@ -1,0 +1,5 @@
+{
+  "name": "Sovereign Protocol",
+  "description": "Native Halal Spot Quant Trading Engine for Android built with Kotlin, Jetpack Compose, and zero-allocation sub-8us execution.",
+  "requestFramePermissions": []
+}
