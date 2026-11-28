@@ -12,15 +12,20 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sovereign.protocol.R
@@ -28,9 +33,11 @@ import com.sovereign.protocol.engine.EngineSnapshot
 import com.sovereign.protocol.engine.SymbolEngineStatus
 import com.sovereign.protocol.engine.SymbolMicrostructureSnapshot
 import com.sovereign.protocol.engine.SymbolStrategyLabel
+import com.sovereign.protocol.ui.theme.InterFamily
 import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun MatrixTab(
@@ -46,13 +53,13 @@ fun MatrixTab(
         if (twoColumns) {
             val rows = snapshot.symbols.chunked(2)
             LazyColumn(
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 item(key = "matrix_hdr") { MatrixHeader(snapshot) }
                 items(rows, key = { it.first().symbol }) { pairRow ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
                         SymbolMatrixCard(pairRow[0], Modifier.weight(1f))
                         if (pairRow.size > 1) {
                             SymbolMatrixCard(pairRow[1], Modifier.weight(1f))
@@ -64,8 +71,8 @@ fun MatrixTab(
             }
         } else {
             LazyColumn(
-                contentPadding = PaddingValues(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 item(key = "matrix_hdr") { MatrixHeader(snapshot) }
@@ -80,26 +87,41 @@ fun MatrixTab(
 @Composable
 private fun MatrixHeader(snapshot: EngineSnapshot) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 2.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(modifier = Modifier.weight(1f)) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
             Text(
                 text = stringResource(R.string.matrix_header_subtitle),
-                style = MaterialTheme.typography.titleSmall,
+                style = MaterialTheme.typography.titleMedium.copy(
+                    fontFamily = InterFamily,
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 16.sp,
+                    textDirection = TextDirection.Ltr,
+                ),
                 color = SovereignColors.TextPrimary,
             )
-            Text(
-                text = "Feed Jitter ${fmtNum(snapshot.feedHealth.ewmaFeedJitterMs, 1)}ms • Crossed Shield: ${snapshot.feedHealth.crossedShieldCount} • Stale: ${snapshot.feedHealth.staleSymbolsCount}",
-                style = MaterialTheme.typography.bodySmall,
-                color = SovereignColors.TextMuted,
-            )
+            Spacer(Modifier.height(3.dp))
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Text(
+                    text = "Feed Jitter ${fmtNum(snapshot.feedHealth.ewmaFeedJitterMs, 1)}ms • Crossed Shield: ${snapshot.feedHealth.crossedShieldCount} • Stale: ${snapshot.feedHealth.staleSymbolsCount}",
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = InterFamily,
+                        fontSize = 12.sp,
+                        textDirection = TextDirection.Ltr,
+                    ),
+                    color = SovereignColors.TextSecondary,
+                )
+            }
         }
+        val liveCount = snapshot.symbols.count { it.status == SymbolEngineStatus.ACTIVE }
         StatusPill(
-            text = "${snapshot.symbols.count { it.status == SymbolEngineStatus.ACTIVE }}/10 LIVE",
+            text = "$liveCount/10 LIVE",
             textColor = SovereignColors.Emerald,
-            bgColor = SovereignColors.EmeraldDim,
+            pulsingDot = liveCount > 0,
         )
     }
 }
@@ -109,96 +131,190 @@ private fun SymbolMatrixCard(
     s: SymbolMicrostructureSnapshot,
     modifier: Modifier = Modifier,
 ) {
-    val (stratColor, stratBg) = when (s.strategy) {
-        SymbolStrategyLabel.IN_POSITION -> SovereignColors.Emerald to SovereignColors.EmeraldDim
-        SymbolStrategyLabel.MAKER_BID -> SovereignColors.Cyan to SovereignColors.CyanDim
-        SymbolStrategyLabel.HOLD -> SovereignColors.TextSecondary to SovereignColors.BgElevated
-        SymbolStrategyLabel.WARMUP -> SovereignColors.Amber to SovereignColors.AmberDim
-        SymbolStrategyLabel.STALE_HALT, SymbolStrategyLabel.HALTED -> SovereignColors.Crimson to SovereignColors.CrimsonDim
+    val stratColor = when (s.strategy) {
+        SymbolStrategyLabel.IN_POSITION -> SovereignColors.Emerald
+        SymbolStrategyLabel.MAKER_BID -> SovereignColors.EmeraldBright
+        SymbolStrategyLabel.HOLD -> SovereignColors.TextSecondary
+        SymbolStrategyLabel.WARMUP -> SovereignColors.Warning
+        SymbolStrategyLabel.STALE_HALT, SymbolStrategyLabel.HALTED -> SovereignColors.Negative
     }
-    val border = when {
-        s.quarantined -> SovereignColors.Crimson.copy(alpha = 0.6f)
-        s.hasPosition -> SovereignColors.Emerald.copy(alpha = 0.55f)
-        s.restingOrder != null -> SovereignColors.Cyan.copy(alpha = 0.5f)
-        else -> SovereignColors.BorderSubtle
+    val borderBrush = when {
+        s.quarantined -> Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
+        s.hasPosition -> Brush.linearGradient(listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.30f)))
+        s.restingOrder != null -> Brush.linearGradient(listOf(SovereignColors.EmeraldBright, SovereignColors.Emerald.copy(alpha = 0.20f)))
+        else -> SovereignColors.BorderGlassBrush
     }
 
-    TerminalCard(
+    GlassCard(
         modifier = modifier.testTag("matrix_pair_card_${s.index}"),
-        accentBorder = border,
+        borderBrush = borderBrush,
+        glowColor = when {
+            s.quarantined -> SovereignColors.NegativeGlow
+            s.hasPosition -> SovereignColors.EmeraldGlow
+            else -> SovereignColors.EmeraldGlow.copy(alpha = 0.16f)
+        },
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     Text(
                         text = s.symbol,
                         fontFamily = JetBrainsMonoFamily,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
                         color = SovereignColors.TextPrimary,
+                        style = TextStyle(textDirection = TextDirection.Ltr),
                     )
                     if (s.sectorRank != null) {
-                        StatusPill("#${s.sectorRank}", SovereignColors.Violet, SovereignColors.VioletDim)
+                        StatusPill("#${s.sectorRank}", SovereignColors.Champagne)
                     }
                     if (s.squeezeActive) {
-                        StatusPill("SQZ", SovereignColors.Amber, SovereignColors.AmberDim)
+                        StatusPill("SQZ", SovereignColors.Warning)
                     }
                     if (s.quarantined) {
-                        StatusPill("Q ${s.quarantineRemainingSec}s", SovereignColors.Crimson, SovereignColors.CrimsonDim)
+                        StatusPill("Q ${s.quarantineRemainingSec}s", SovereignColors.Negative)
                     }
                 }
-                Text(
-                    text = "${s.assetName} • tick=${s.rules.tickSize} min=$${fmtNum(s.rules.minNotional, 1)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = SovereignColors.TextMuted,
+                Spacer(Modifier.height(2.dp))
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Text(
+                        text = "${s.assetName} • tick=${s.rules.tickSize} min=$${fmtNum(s.rules.minNotional, 1)}",
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = InterFamily,
+                            fontSize = 12.sp,
+                            textDirection = TextDirection.Ltr,
+                        ),
+                        color = SovereignColors.TextSecondary,
+                    )
+                }
+            }
+            StatusPill(
+                text = s.strategy.name,
+                textColor = stratColor,
+                pulsingDot = s.status == SymbolEngineStatus.ACTIVE,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+        SubtleDivider()
+        Spacer(Modifier.height(12.dp))
+
+        RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+            // 4x2 aligned grid: right-aligned tabular monospace numbers
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MetricCell(
+                    label = stringResource(R.string.label_best_bid),
+                    value = fmtPrice(s.bestBid),
+                    valueColor = if (s.bestBid != null && s.bestBid > 0.0) SovereignColors.Emerald else SovereignColors.Neutral,
+                    numericValue = s.bestBid,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_best_ask),
+                    value = fmtPrice(s.bestAsk),
+                    valueColor = if (s.bestAsk != null && s.bestAsk > 0.0) SovereignColors.Negative else SovereignColors.Neutral,
+                    numericValue = s.bestAsk,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_spread),
+                    value = s.spreadBps?.let { fmtNum(it, 2) } ?: "—",
+                    unit = if (s.spreadBps != null) "bps" else null,
+                    valueColor = if (s.spreadBps != null && s.spreadBps > 0.0) SovereignColors.Champagne else SovereignColors.Neutral,
+                    numericValue = s.spreadBps,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_basis),
+                    value = fmtNum(s.basisBps, 1, signed = true),
+                    unit = "bps",
+                    valueColor = when {
+                        s.basisBps > 1e-9 -> SovereignColors.Positive
+                        s.basisBps < -1e-9 -> SovereignColors.Negative
+                        else -> SovereignColors.Neutral
+                    },
+                    numericValue = s.basisBps,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
                 )
             }
-            StatusPill(s.strategy.name, stratColor, stratBg)
-        }
-
-        Spacer(Modifier.height(8.dp))
-        HorizontalDivider(color = SovereignColors.BorderSubtle)
-        Spacer(Modifier.height(8.dp))
-
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            MetricCell(stringResource(R.string.label_best_bid), fmtPrice(s.bestBid), SovereignColors.Emerald, Modifier.weight(1f))
-            MetricCell(stringResource(R.string.label_best_ask), fmtPrice(s.bestAsk), SovereignColors.Crimson, Modifier.weight(1f))
-            MetricCell(stringResource(R.string.label_spread), s.spreadBps?.let { "${fmtNum(it, 2)} bps" } ?: "—", SovereignColors.Cyan, Modifier.weight(1f))
-            MetricCell(stringResource(R.string.label_basis), "${fmtNum(s.basisBps, 1, signed = true)} bps", modifier = Modifier.weight(1f))
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val ofiVal = s.ofiEma ?: 0.0
-            val velVal = s.kalmanVelocityZ ?: 0.0
-            val hVal = s.hawkesHRatio ?: 0.0
-            MetricCell(
-                stringResource(R.string.label_ofi),
-                fmtNum(ofiVal, 2, signed = true),
-                if (ofiVal >= s.ofiGate) SovereignColors.Emerald else if (ofiVal < 0.0) SovereignColors.Crimson else SovereignColors.TextPrimary,
-                Modifier.weight(1f),
-            )
-            MetricCell(
-                stringResource(R.string.label_vel_z),
-                fmtNum(velVal, 2, signed = true),
-                if (velVal > 0.25) SovereignColors.Emerald else if (velVal < -0.5) SovereignColors.Crimson else SovereignColors.TextPrimary,
-                Modifier.weight(1f),
-            )
-            MetricCell(
-                stringResource(R.string.label_hawkes),
-                fmtNum(hVal, 2, signed = true),
-                if (hVal >= s.hawkesGate) SovereignColors.Emerald else SovereignColors.TextPrimary,
-                Modifier.weight(1f),
-            )
-            MetricCell(
-                "S_t / θ",
-                "${fmtNum(s.continuumScore, 2)}/${fmtNum(s.continuumThreshold, 2)}",
-                if (s.continuumScore >= s.continuumThreshold) SovereignColors.Emerald else SovereignColors.TextSecondary,
-                Modifier.weight(1.1f),
-            )
+            Spacer(Modifier.height(10.dp))
+            SubtleDivider()
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val ofiVal = s.ofiEma ?: 0.0
+                val velVal = s.kalmanVelocityZ ?: 0.0
+                val hVal = s.hawkesHRatio ?: 0.0
+                MetricCell(
+                    label = stringResource(R.string.label_ofi),
+                    value = fmtNum(ofiVal, 2, signed = true),
+                    valueColor = when {
+                        abs(ofiVal) < 1e-12 -> SovereignColors.Neutral
+                        ofiVal >= s.ofiGate -> SovereignColors.Positive
+                        ofiVal < 0.0 -> SovereignColors.Negative
+                        else -> SovereignColors.TextPrimary
+                    },
+                    numericValue = ofiVal,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_vel_z),
+                    value = fmtNum(velVal, 2, signed = true),
+                    valueColor = when {
+                        abs(velVal) < 1e-12 -> SovereignColors.Neutral
+                        velVal > 0.25 -> SovereignColors.Positive
+                        velVal < -0.5 -> SovereignColors.Negative
+                        else -> SovereignColors.TextPrimary
+                    },
+                    numericValue = velVal,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_hawkes),
+                    value = fmtNum(hVal, 2, signed = true),
+                    valueColor = when {
+                        abs(hVal) < 1e-12 -> SovereignColors.Neutral
+                        hVal >= s.hawkesGate -> SovereignColors.Positive
+                        hVal < 0.0 -> SovereignColors.Negative
+                        else -> SovereignColors.TextPrimary
+                    },
+                    numericValue = hVal,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = "S_t / θ",
+                    value = "${fmtNum(s.continuumScore, 2)}/${fmtNum(s.continuumThreshold, 2)}",
+                    valueColor = when {
+                        abs(s.continuumScore) < 1e-12 -> SovereignColors.Neutral
+                        s.continuumScore >= s.continuumThreshold -> SovereignColors.Positive
+                        else -> SovereignColors.TextSecondary
+                    },
+                    numericValue = s.continuumScore,
+                    muteWhenZero = false,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1.1f),
+                )
+            }
         }
 
         val infoNote = when {
@@ -214,12 +330,15 @@ private fun SymbolMatrixCard(
             s.lastRejectReason != null -> "GATE: ${s.lastRejectReason} • TTL=${s.quoteTtlMs}ms"
             else -> "TTL=${s.quoteTtlMs}ms • Lead=${fmtNum(s.leadDeltaBps, 1, signed = true)}bps"
         }
-        Text(
-            text = infoNote,
-            fontFamily = JetBrainsMonoFamily,
-            fontSize = 10.sp,
-            color = if (s.restingOrder != null) SovereignColors.Cyan else SovereignColors.TextMuted,
-            modifier = Modifier.padding(top = 6.dp),
-        )
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Text(
+                text = infoNote,
+                fontFamily = JetBrainsMonoFamily,
+                fontSize = 11.sp,
+                color = if (s.restingOrder != null) SovereignColors.Emerald else SovereignColors.TextMuted,
+                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+                modifier = Modifier.padding(top = 10.dp),
+            )
+        }
     }
 }

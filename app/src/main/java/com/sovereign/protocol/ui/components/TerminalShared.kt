@@ -1,34 +1,187 @@
 package com.sovereign.protocol.ui.components
 
+import android.graphics.BlurMaskFilter
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.sovereign.protocol.ui.theme.InterFamily
 import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
+import com.sovereign.protocol.ui.theme.SovereignShapeTokens
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
+
+fun Modifier.softGlowShadow(
+    color: Color,
+    cornerRadius: Dp = SovereignShapeTokens.CardCorner,
+    blurRadius: Dp = 24.dp,
+    offsetY: Dp = 8.dp,
+): Modifier = this.drawBehind {
+    if (color.alpha <= 0f) return@drawBehind
+    val blurPx = blurRadius.toPx()
+    val cornerPx = cornerRadius.toPx()
+    val yOffsetPx = offsetY.toPx()
+    drawIntoCanvas { canvas ->
+        val paint = Paint()
+        val frameworkPaint = paint.asFrameworkPaint()
+        frameworkPaint.isAntiAlias = true
+        frameworkPaint.color = color.toArgb()
+        if (blurPx > 0f) {
+            frameworkPaint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+        }
+        canvas.drawRoundRect(
+            left = 0f,
+            top = yOffsetPx,
+            right = size.width,
+            bottom = size.height + yOffsetPx,
+            radiusX = cornerPx,
+            radiusY = cornerPx,
+            paint = paint,
+        )
+    }
+}
+
+@Composable
+fun GlassCard(
+    modifier: Modifier = Modifier,
+    borderBrush: Brush = SovereignColors.BorderGlassBrush,
+    glowColor: Color = SovereignColors.EmeraldGlow,
+    showHeroRadialGlow: Boolean = false,
+    contentPadding: PaddingValues = PaddingValues(20.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val shape = SovereignShapeTokens.GlassCardShape
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .softGlowShadow(
+                color = glowColor,
+                cornerRadius = SovereignShapeTokens.CardCorner,
+                blurRadius = 24.dp,
+                offsetY = 8.dp,
+            )
+            .clip(shape)
+            .background(brush = SovereignColors.SurfaceGlassBrush, shape = shape)
+            .drawBehind {
+                if (showHeroRadialGlow) {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                SovereignColors.RadialGlow.copy(alpha = 0.22f),
+                                SovereignColors.RadialGlow,
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.25f, size.height * 0.36f),
+                            radius = size.width * 0.65f,
+                        ),
+                        center = Offset(size.width * 0.25f, size.height * 0.36f),
+                        radius = size.width * 0.65f,
+                    )
+                }
+                // Subtle 6% white inner highlight along the top edge
+                val pad = 20.dp.toPx()
+                if (size.width > pad * 2f) {
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                SovereignColors.InnerHighlight,
+                                SovereignColors.InnerHighlight,
+                                Color.Transparent,
+                            ),
+                        ),
+                        start = Offset(pad, 1.dp.toPx()),
+                        end = Offset(size.width - pad, 1.dp.toPx()),
+                        strokeWidth = 1.dp.toPx(),
+                    )
+                }
+            }
+            .border(width = 1.dp, brush = borderBrush, shape = shape),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(contentPadding),
+            content = content,
+        )
+    }
+}
 
 @Composable
 fun TerminalCard(
@@ -36,50 +189,176 @@ fun TerminalCard(
     accentBorder: Color = SovereignColors.BorderSubtle,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = SovereignColors.BgCard,
-        border = BorderStroke(1.dp, accentBorder),
-        tonalElevation = 1.dp,
-    ) {
-        Column(
-            modifier = Modifier
-                .background(
-                    Brush.verticalGradient(
-                        listOf(SovereignColors.BgElevated.copy(alpha = 0.35f), SovereignColors.BgCard),
-                    )
-                )
-                .padding(14.dp),
-            content = content,
-        )
+    val brush = if (accentBorder == SovereignColors.BorderSubtle) {
+        SovereignColors.BorderGlassBrush
+    } else {
+        Brush.linearGradient(listOf(accentBorder, accentBorder.copy(alpha = 0.25f)))
     }
+    GlassCard(
+        modifier = modifier,
+        borderBrush = brush,
+        content = content,
+    )
+}
+
+@Composable
+fun RaisedSurfaceBox(
+    modifier: Modifier = Modifier,
+    borderColor: Color = SovereignColors.BorderSubtle,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val shape = SovereignShapeTokens.RaisedItemShape
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(SovereignColors.SurfaceRaised, shape)
+            .border(0.5.dp, borderColor, shape)
+            .padding(contentPadding),
+        content = content,
+    )
+}
+
+@Composable
+fun SubtleDivider(
+    modifier: Modifier = Modifier,
+    color: Color = SovereignColors.BorderSubtle,
+) {
+    HorizontalDivider(
+        modifier = modifier,
+        thickness = 0.5.dp,
+        color = color,
+    )
 }
 
 @Composable
 fun StatusPill(
     text: String,
     textColor: Color,
-    bgColor: Color,
-    borderColor: Color = textColor.copy(alpha = 0.35f),
+    bgColor: Color = textColor.copy(alpha = 0.14f),
+    borderColor: Color = textColor.copy(alpha = 0.40f),
+    pulsingDot: Boolean = false,
+    dotColor: Color = SovereignColors.EmeraldBright,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(bgColor)
-            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
+    val effectiveBg = if (bgColor.alpha > 0.20f) textColor.copy(alpha = 0.14f) else bgColor
+    val effectiveBorder = textColor.copy(alpha = 0.40f)
+    val pulseTransition = rememberInfiniteTransition(label = "pill_pulse")
+    val pulseAlpha by pulseTransition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2500, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "pill_pulse_alpha",
+    )
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Row(
+            modifier = modifier
+                .clip(SovereignShapeTokens.PillShape)
+                .background(effectiveBg, SovereignShapeTokens.PillShape)
+                .border(1.dp, effectiveBorder, SovereignShapeTokens.PillShape)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            if (pulsingDot) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(dotColor.copy(alpha = pulseAlpha)),
+                )
+            }
+            Text(
+                text = text.uppercase(Locale.US),
+                color = textColor,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 11.sp,
+                letterSpacing = 0.8.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = TextStyle(textDirection = TextDirection.Ltr),
+            )
+        }
+    }
+}
+
+@Composable
+fun LtrNumber(
+    text: String,
+    modifier: Modifier = Modifier,
+    unit: String? = null,
+    numericValue: Double? = null,
+    baseColor: Color = SovereignColors.TextPrimary,
+    muteWhenZero: Boolean = true,
+    flashOnChange: Boolean = true,
+    fontSize: TextUnit = 15.sp,
+    fontWeight: FontWeight = FontWeight.Medium,
+    textAlign: TextAlign = TextAlign.Start,
+) {
+    val isZero = muteWhenZero && numericValue != null && numericValue.isFinite() && abs(numericValue) < 1e-12
+    val targetColor = if (isZero) SovereignColors.Neutral else baseColor
+
+    var prevVal by remember { mutableStateOf(numericValue) }
+    var flashColor by remember { mutableStateOf<Color?>(null) }
+
+    LaunchedEffect(numericValue) {
+        if (flashOnChange && numericValue != null && prevVal != null && numericValue.isFinite() && prevVal!!.isFinite()) {
+            val diff = numericValue - prevVal!!
+            if (abs(diff) > 1e-12) {
+                flashColor = if (diff > 0.0) SovereignColors.Positive else SovereignColors.Negative
+                prevVal = numericValue
+                delay(150L)
+                flashColor = null
+            }
+        } else {
+            prevVal = numericValue
+        }
+    }
+
+    val animatedColor by animateColorAsState(
+        targetValue = flashColor ?: targetColor,
+        animationSpec = tween(durationMillis = 150),
+        label = "ltr_number_flash",
+    )
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        val annotated = remember(text, unit, animatedColor, fontSize) {
+            buildAnnotatedString {
+                append(text)
+                if (!unit.isNullOrBlank()) {
+                    append(" ")
+                    withStyle(
+                        SpanStyle(
+                            color = SovereignColors.TextSecondary,
+                            fontSize = fontSize * 0.70f,
+                            fontWeight = FontWeight.Normal,
+                        ),
+                    ) {
+                        append(unit)
+                    }
+                }
+            }
+        }
         Text(
-            text = text,
-            color = textColor,
+            text = annotated,
+            modifier = modifier,
+            color = animatedColor,
             fontFamily = JetBrainsMonoFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 10.sp,
+            fontWeight = fontWeight,
+            fontSize = fontSize,
+            textAlign = textAlign,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+            style = TextStyle(
+                fontFeatureSettings = "tnum",
+                textDirection = TextDirection.Ltr,
+            ),
         )
     }
 }
@@ -90,24 +369,36 @@ fun MetricCell(
     value: String,
     valueColor: Color = SovereignColors.TextPrimary,
     modifier: Modifier = Modifier,
+    unit: String? = null,
+    numericValue: Double? = null,
+    muteWhenZero: Boolean = false,
+    alignEnd: Boolean = false,
 ) {
-    Column(modifier = modifier) {
+    Column(
+        modifier = modifier,
+        horizontalAlignment = if (alignEnd) Alignment.End else Alignment.Start,
+    ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.bodySmall,
-            color = SovereignColors.TextMuted,
+            style = MaterialTheme.typography.bodySmall.copy(
+                fontFamily = InterFamily,
+                fontSize = 12.sp,
+                textDirection = TextDirection.Ltr,
+            ),
+            color = SovereignColors.TextSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
-        Text(
+        Spacer(Modifier.height(3.dp))
+        LtrNumber(
             text = value,
-            fontFamily = JetBrainsMonoFamily,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
-            color = valueColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(top = 2.dp),
+            unit = unit,
+            numericValue = numericValue,
+            baseColor = valueColor,
+            muteWhenZero = muteWhenZero,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
         )
     }
 }
@@ -115,24 +406,384 @@ fun MetricCell(
 @Composable
 fun CardSectionHeader(
     title: String,
+    modifier: Modifier = Modifier,
     badge: (@Composable () -> Unit)? = null,
 ) {
     Row(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .padding(bottom = 10.dp),
+            .padding(bottom = 12.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = title,
-            style = MaterialTheme.typography.titleMedium,
+            style = MaterialTheme.typography.titleMedium.copy(
+                fontFamily = InterFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 16.sp,
+                lineHeight = 21.sp,
+                textDirection = TextDirection.Ltr,
+            ),
             color = SovereignColors.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f).padding(end = 8.dp),
+            maxLines = 2,
+            overflow = TextOverflow.Visible,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 10.dp),
         )
         badge?.invoke()
+    }
+}
+
+@Composable
+fun GoldButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        animationSpec = tween(100),
+        label = "gold_btn_scale",
+    )
+    val glowAlpha = if (!enabled) 0f else if (pressed) 0.38f else 0.22f
+
+    Row(
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .minimumInteractiveComponentSize()
+            .defaultMinSize(minHeight = 48.dp)
+            .softGlowShadow(
+                color = SovereignColors.GoldSoft.copy(alpha = glowAlpha),
+                cornerRadius = 24.dp,
+                blurRadius = if (pressed) 22.dp else 16.dp,
+                offsetY = 4.dp,
+            )
+            .clip(SovereignShapeTokens.PillShape)
+            .background(
+                brush = if (enabled) SovereignColors.GoldGradientBrush else Brush.linearGradient(
+                    listOf(SovereignColors.SwitchTrackOff, SovereignColors.SwitchTrackOff),
+                ),
+                shape = SovereignShapeTokens.PillShape,
+            )
+            .border(
+                width = 1.dp,
+                color = if (enabled) SovereignColors.Champagne.copy(alpha = 0.65f) else SovereignColors.BorderSubtle,
+                shape = SovereignShapeTokens.PillShape,
+            )
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(color = SovereignColors.TextOnGold),
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 18.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+@Composable
+fun GradientActionButton(
+    onClick: () -> Unit,
+    gradient: Brush,
+    glowColor: Color,
+    borderColor: Color,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        animationSpec = tween(100),
+        label = "grad_btn_scale",
+    )
+    val activeGlow = if (!enabled) Color.Transparent else if (pressed) glowColor.copy(alpha = (glowColor.alpha * 1.5f).coerceAtMost(0.45f)) else glowColor
+
+    Row(
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .minimumInteractiveComponentSize()
+            .defaultMinSize(minHeight = 48.dp)
+            .softGlowShadow(
+                color = activeGlow,
+                cornerRadius = 24.dp,
+                blurRadius = if (pressed) 22.dp else 16.dp,
+                offsetY = 4.dp,
+            )
+            .clip(SovereignShapeTokens.PillShape)
+            .background(brush = gradient, shape = SovereignShapeTokens.PillShape)
+            .border(1.dp, borderColor, SovereignShapeTokens.PillShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(color = Color.White),
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+@Composable
+fun OutlinedEmeraldButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && enabled) 0.97f else 1f,
+        animationSpec = tween(100),
+        label = "outlined_btn_scale",
+    )
+    val borderColor = if (enabled) SovereignColors.Emerald.copy(alpha = 0.50f) else SovereignColors.BorderSubtle
+    val glowColor = if (enabled && pressed) SovereignColors.EmeraldGlow else Color.Transparent
+
+    Row(
+        modifier = modifier
+            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .minimumInteractiveComponentSize()
+            .defaultMinSize(minHeight = 48.dp)
+            .softGlowShadow(
+                color = glowColor,
+                cornerRadius = 24.dp,
+                blurRadius = 16.dp,
+                offsetY = 2.dp,
+            )
+            .clip(SovereignShapeTokens.PillShape)
+            .background(Color.Transparent, SovereignShapeTokens.PillShape)
+            .border(BorderStroke(1.dp, borderColor), SovereignShapeTokens.PillShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(color = SovereignColors.Emerald),
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
+}
+
+data class FloatingNavItemSpec(
+    val title: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector,
+    val testTag: String,
+)
+
+@Composable
+fun FloatingNavBar(
+    items: List<FloatingNavItemSpec>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = SovereignShapeTokens.FloatingNavShape
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .softGlowShadow(
+                    color = SovereignColors.EmeraldGlow.copy(alpha = 0.20f),
+                    cornerRadius = SovereignShapeTokens.NavCapsuleCorner,
+                    blurRadius = 22.dp,
+                    offsetY = 6.dp,
+                )
+                .clip(shape)
+                .background(
+                    brush = Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xEB0B1F17),
+                            Color(0xF2061510),
+                        ),
+                    ),
+                    shape = shape,
+                )
+                .border(1.dp, SovereignColors.BorderGlassBrush, shape)
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEachIndexed { idx, item ->
+                val selected = idx == selectedIndex
+                val interactionSource = remember { MutableInteractionSource() }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(24.dp))
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = ripple(color = SovereignColors.Emerald),
+                            role = Role.Tab,
+                            onClick = { onSelect(idx) },
+                        )
+                        .padding(vertical = 4.dp)
+                        .testTag(item.testTag),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    FloatingNavTabContent(
+                        item = item,
+                        selected = selected,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FloatingNavTabContent(
+    item: FloatingNavItemSpec,
+    selected: Boolean,
+) {
+    Box(
+        modifier = Modifier
+            .size(width = 48.dp, height = 32.dp)
+            .let {
+                if (selected) {
+                    it
+                        .softGlowShadow(
+                            color = SovereignColors.EmeraldGlow,
+                            cornerRadius = 16.dp,
+                            blurRadius = 14.dp,
+                            offsetY = 2.dp,
+                        )
+                        .clip(CircleShape)
+                        .background(
+                            brush = Brush.linearGradient(
+                                listOf(SovereignColors.EmeraldBright, SovereignColors.Emerald),
+                            ),
+                        )
+                } else {
+                    it.clip(CircleShape)
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
+            contentDescription = item.title,
+            tint = if (selected) SovereignColors.NavActiveIcon else SovereignColors.TextMuted,
+            modifier = Modifier.size(20.dp),
+        )
+    }
+    Text(
+        text = item.title,
+        fontFamily = InterFamily,
+        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+        fontSize = 11.sp,
+        color = if (selected) SovereignColors.Emerald else SovereignColors.TextMuted,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        style = TextStyle(textDirection = TextDirection.Ltr),
+    )
+}
+
+@Composable
+fun EmptyStateCard(
+    icon: ImageVector,
+    iconContentDescription: String,
+    title: String,
+    hint: String,
+    modifier: Modifier = Modifier,
+) {
+    val shape = SovereignShapeTokens.GlassCardShape
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(
+                brush = Brush.verticalGradient(
+                    listOf(
+                        SovereignColors.SurfaceTop.copy(alpha = 0.65f),
+                        SovereignColors.SurfaceBottom.copy(alpha = 0.65f),
+                    ),
+                ),
+                shape = shape,
+            ),
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val radius = SovereignShapeTokens.CardCorner.toPx()
+            drawRoundRect(
+                color = SovereignColors.GoldSoft.copy(alpha = 0.35f),
+                style = Stroke(
+                    width = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 10f), 0f),
+                ),
+                cornerRadius = CornerRadius(radius, radius),
+            )
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(SovereignColors.GoldDim)
+                    .border(0.75.dp, SovereignColors.GoldSoft.copy(alpha = 0.45f), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = iconContentDescription,
+                    tint = SovereignColors.Champagne,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontFamily = InterFamily,
+                            fontWeight = FontWeight.Medium,
+                            textDirection = TextDirection.Ltr,
+                        ),
+                        color = SovereignColors.TextPrimary,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = hint,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = InterFamily,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            textDirection = TextDirection.Ltr,
+                        ),
+                        color = SovereignColors.TextSecondary,
+                    )
+                }
+            }
+        }
     }
 }
 

@@ -14,25 +14,31 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sovereign.protocol.R
 import com.sovereign.protocol.engine.EngineSnapshot
+import com.sovereign.protocol.ui.theme.InterFamily
 import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 import java.util.Locale
@@ -54,155 +60,239 @@ fun ControlsTab(
         modifier = modifier
             .fillMaxSize()
             .testTag("controls_tab"),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Operator Controls Card
+        // Engine & Safety Controls Card
         item(key = "operator_controls_card") {
-            TerminalCard(modifier = Modifier.testTag("operator_controls_card")) {
+            GlassCard(modifier = Modifier.testTag("operator_controls_card")) {
                 CardSectionHeader(
                     title = stringResource(R.string.controls_engine_title),
                     badge = {
                         StatusPill(
                             text = if (snapshot.paperTrading) stringResource(R.string.mode_paper) else stringResource(R.string.mode_live),
-                            textColor = if (snapshot.paperTrading) SovereignColors.Cyan else SovereignColors.Emerald,
-                            bgColor = if (snapshot.paperTrading) SovereignColors.CyanDim else SovereignColors.EmeraldDim,
+                            textColor = SovereignColors.Emerald,
+                            pulsingDot = snapshot.connected,
                         )
                     },
                 )
 
-                // Halt / Resume + Emergency Flatten
+                // Top Row: Emergency Flatten & Halt/Resume Engine with generous spacing
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Button(
-                        onClick = { onToggleHalt(!snapshot.halted) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (snapshot.halted) SovereignColors.Emerald else SovereignColors.Amber,
-                            contentColor = SovereignColors.BgCanvas,
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .minimumInteractiveComponentSize()
-                            .testTag("halt_resume_button"),
-                    ) {
-                        Text(
-                            text = stringResource(if (snapshot.halted) R.string.action_resume_engine else R.string.action_halt_engine),
-                            fontSize = 12.sp,
-                        )
-                    }
-                    Button(
+                    GradientActionButton(
                         onClick = onEmergencyFlatten,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SovereignColors.Crimson,
-                            contentColor = SovereignColors.TextPrimary,
-                        ),
+                        gradient = SovereignColors.NegativeGradientBrush,
+                        glowColor = SovereignColors.NegativeGlow,
+                        borderColor = SovereignColors.Negative.copy(alpha = 0.50f),
                         modifier = Modifier
                             .weight(1f)
-                            .minimumInteractiveComponentSize()
                             .testTag("emergency_flatten_button"),
                     ) {
                         Text(
                             text = stringResource(R.string.action_emergency_flatten),
+                            fontFamily = InterFamily,
+                            fontWeight = FontWeight.SemiBold,
                             fontSize = 12.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(textDirection = TextDirection.Ltr),
+                        )
+                    }
+
+                    GradientActionButton(
+                        onClick = { onToggleHalt(!snapshot.halted) },
+                        gradient = if (snapshot.halted) SovereignColors.EmeraldGradientBrush else SovereignColors.WarningGradientBrush,
+                        glowColor = if (snapshot.halted) SovereignColors.EmeraldGlow else SovereignColors.Warning.copy(alpha = 0.22f),
+                        borderColor = if (snapshot.halted) SovereignColors.Emerald.copy(alpha = 0.55f) else SovereignColors.Warning.copy(alpha = 0.50f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("halt_resume_button"),
+                    ) {
+                        Text(
+                            text = stringResource(if (snapshot.halted) R.string.action_resume_engine else R.string.action_halt_engine),
+                            fontFamily = InterFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = if (snapshot.halted) SovereignColors.NavActiveIcon else SovereignColors.TextOnGold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(textDirection = TextDirection.Ltr),
                         )
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(14.dp))
 
-                // Paper Force Trade Mode Toggle
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = stringResource(if (snapshot.forceTradeMode) R.string.action_force_trade_on else R.string.action_force_trade_off),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = SovereignColors.TextPrimary,
-                        )
-                        Text(
-                            text = if (snapshot.paperTrading) "Relaxes Paper conviction & fill probability gates for testing"
-                            else "Locked strictly OFF in LIVE Spot mode",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = SovereignColors.TextMuted,
+                // Paper Force Trade Mode Toggle inside RaisedSurfaceBox
+                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = stringResource(if (snapshot.forceTradeMode) R.string.action_force_trade_on else R.string.action_force_trade_off),
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = InterFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    textDirection = TextDirection.Ltr,
+                                ),
+                                color = SovereignColors.TextPrimary,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (snapshot.paperTrading) {
+                                    "Relaxes Paper conviction & fill probability gates for testing"
+                                } else {
+                                    "Locked strictly OFF in LIVE Spot mode"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = InterFamily,
+                                    fontSize = 12.sp,
+                                    textDirection = TextDirection.Ltr,
+                                ),
+                                color = SovereignColors.TextSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = snapshot.forceTradeMode,
+                            enabled = snapshot.paperTrading,
+                            onCheckedChange = onToggleForceTrade,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = SovereignColors.Emerald,
+                                checkedBorderColor = SovereignColors.EmeraldBright.copy(alpha = 0.6f),
+                                uncheckedThumbColor = SovereignColors.TextMuted,
+                                uncheckedTrackColor = SovereignColors.SwitchTrackOff,
+                                uncheckedBorderColor = SovereignColors.BorderSubtle,
+                                disabledCheckedThumbColor = SovereignColors.TextMuted,
+                                disabledCheckedTrackColor = SovereignColors.SwitchTrackOff,
+                                disabledUncheckedThumbColor = SovereignColors.TextMuted.copy(alpha = 0.6f),
+                                disabledUncheckedTrackColor = SovereignColors.SwitchTrackOff.copy(alpha = 0.6f),
+                            ),
+                            modifier = Modifier
+                                .then(
+                                    if (snapshot.forceTradeMode) {
+                                        Modifier.softGlowShadow(
+                                            color = SovereignColors.EmeraldGlow,
+                                            cornerRadius = 16.dp,
+                                            blurRadius = 12.dp,
+                                            offsetY = 0.dp,
+                                        )
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .testTag("force_trade_switch"),
                         )
                     }
-                    Switch(
-                        checked = snapshot.forceTradeMode,
-                        enabled = snapshot.paperTrading,
-                        onCheckedChange = onToggleForceTrade,
-                        colors = SwitchDefaults.colors(checkedThumbColor = SovereignColors.Emerald),
-                        modifier = Modifier.testTag("force_trade_switch"),
-                    )
                 }
 
-                Spacer(Modifier.height(8.dp))
-                HorizontalDivider(color = SovereignColors.BorderSubtle)
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(14.dp))
+                SubtleDivider()
+                Spacer(Modifier.height(14.dp))
 
-                // Brain / Quarantine / Capital / CB Actions
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
+                // 2x2 Secondary Outlined Emerald Grid + Full-width Gold Action Button
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedEmeraldButton(
                             onClick = onRecalibrateBrain,
                             modifier = Modifier
                                 .weight(1f)
-                                .minimumInteractiveComponentSize()
                                 .testTag("recalibrate_brain_button"),
                         ) {
-                            Text(stringResource(R.string.action_recalibrate_brain), fontSize = 11.sp)
+                            Text(
+                                text = stringResource(R.string.action_recalibrate_brain),
+                                fontFamily = InterFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                color = SovereignColors.Emerald,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                style = TextStyle(textDirection = TextDirection.Ltr),
+                            )
                         }
-                        OutlinedButton(
+                        OutlinedEmeraldButton(
                             onClick = onClearQuarantines,
                             modifier = Modifier
                                 .weight(1f)
-                                .minimumInteractiveComponentSize()
                                 .testTag("clear_quarantines_button"),
                         ) {
-                            Text(stringResource(R.string.action_reset_quarantine), fontSize = 11.sp)
+                            Text(
+                                text = stringResource(R.string.action_reset_quarantine),
+                                fontFamily = InterFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                color = SovereignColors.Emerald,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                style = TextStyle(textDirection = TextDirection.Ltr),
+                            )
                         }
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        OutlinedButton(
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedEmeraldButton(
                             onClick = onResetCapital,
                             modifier = Modifier
                                 .weight(1f)
-                                .minimumInteractiveComponentSize()
                                 .testTag("reset_paper_button"),
                         ) {
-                            Text(stringResource(R.string.action_reset_paper), fontSize = 11.sp)
+                            Text(
+                                text = stringResource(R.string.action_reset_paper),
+                                fontFamily = InterFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                color = SovereignColors.Emerald,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                style = TextStyle(textDirection = TextDirection.Ltr),
+                            )
                         }
-                        OutlinedButton(
+                        val cbEnabled = snapshot.kpis.circuitBreakerTriggered
+                        OutlinedEmeraldButton(
                             onClick = onResetCircuitBreaker,
-                            enabled = snapshot.kpis.circuitBreakerTriggered,
+                            enabled = cbEnabled,
                             modifier = Modifier
                                 .weight(1f)
-                                .minimumInteractiveComponentSize()
                                 .testTag("reset_cb_button"),
                         ) {
-                            Text(stringResource(R.string.action_reset_cb), fontSize = 11.sp)
+                            Text(
+                                text = stringResource(R.string.action_reset_cb),
+                                fontFamily = InterFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                color = if (cbEnabled) SovereignColors.Emerald else SovereignColors.TextMuted,
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                style = TextStyle(textDirection = TextDirection.Ltr),
+                            )
                         }
                     }
 
-                    Button(
+                    Spacer(Modifier.height(2.dp))
+
+                    GoldButton(
                         onClick = onOpenApiSettings,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = SovereignColors.BgElevated,
-                            contentColor = SovereignColors.Cyan,
-                        ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
                             .testTag("open_api_settings_button"),
                     ) {
-                        Text(stringResource(R.string.action_api_settings), fontSize = 12.sp)
+                        Text(
+                            text = stringResource(R.string.action_api_settings),
+                            fontFamily = InterFamily,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            color = SovereignColors.TextOnGold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = TextStyle(textDirection = TextDirection.Ltr),
+                        )
                     }
                 }
             }
@@ -212,17 +302,20 @@ fun ControlsTab(
         item(key = "readiness_gate_card") {
             val r = snapshot.readiness
             val c = r.criteria
-            TerminalCard(
+            GlassCard(
                 modifier = Modifier.testTag("readiness_gate_card"),
-                accentBorder = if (r.readyForLiveCapital) SovereignColors.Emerald else SovereignColors.BorderSubtle,
+                borderBrush = if (r.readyForLiveCapital) {
+                    Brush.linearGradient(listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.25f)))
+                } else {
+                    SovereignColors.BorderGlassBrush
+                },
             ) {
                 CardSectionHeader(
                     title = stringResource(R.string.readiness_title),
                     badge = {
                         StatusPill(
                             text = stringResource(if (r.readyForLiveCapital) R.string.readiness_unlocked else R.string.readiness_validating),
-                            textColor = if (r.readyForLiveCapital) SovereignColors.Emerald else SovereignColors.Amber,
-                            bgColor = if (r.readyForLiveCapital) SovereignColors.EmeraldDim else SovereignColors.AmberDim,
+                            textColor = if (r.readyForLiveCapital) SovereignColors.Emerald else SovereignColors.Warning,
                         )
                     },
                 )
@@ -238,40 +331,70 @@ fun ControlsTab(
                     Triple("Max Drawdown < 1.00%", String.format(Locale.US, "%.2f%%", r.maxDrawdownPct), c.maxDrawdownBelow1Pct),
                     Triple("Zero Accounting Mismatches", "${r.accountingMismatchCount} errors", c.zeroAccountingMismatch),
                 )
-                rows.forEachIndexed { idx, (label, valStr, met) ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+
+                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                    rows.forEachIndexed { idx, (conditionLabel, currentVal, met) ->
                         Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f),
                         ) {
-                            Icon(
-                                imageVector = if (met) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
-                                contentDescription = if (met) "Criterion met" else "Criterion pending",
-                                tint = if (met) SovereignColors.Emerald else SovereignColors.TextMuted,
-                                modifier = Modifier.size(16.dp),
-                            )
+                            // Left: Check/Empty icon + Current Value in JetBrains Mono
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(
+                                    imageVector = if (met) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked,
+                                    contentDescription = if (met) "Criterion met" else "Criterion pending",
+                                    tint = if (met) SovereignColors.Emerald else SovereignColors.TextMuted,
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .then(
+                                            if (met) {
+                                                Modifier.softGlowShadow(
+                                                    color = SovereignColors.EmeraldGlow,
+                                                    cornerRadius = 9.dp,
+                                                    blurRadius = 8.dp,
+                                                    offsetY = 0.dp,
+                                                )
+                                            } else {
+                                                Modifier
+                                            },
+                                        ),
+                                )
+                                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                    Text(
+                                        text = currentVal,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 12.sp,
+                                        color = if (met) SovereignColors.Emerald else SovereignColors.TextMuted,
+                                        style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+                                    )
+                                }
+                            }
+
+                            // Right: Passing Condition in Inter
                             Text(
-                                text = label,
-                                style = MaterialTheme.typography.bodySmall,
+                                text = conditionLabel,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = InterFamily,
+                                    fontSize = 12.sp,
+                                    textDirection = TextDirection.Ltr,
+                                ),
                                 color = if (met) SovereignColors.TextPrimary else SovereignColors.TextSecondary,
+                                textAlign = TextAlign.End,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 10.dp),
                             )
                         }
-                        Text(
-                            text = valStr,
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 11.sp,
-                            color = if (met) SovereignColors.Emerald else SovereignColors.TextMuted,
-                        )
-                    }
-                    if (idx < rows.lastIndex) {
-                        HorizontalDivider(color = SovereignColors.BorderSubtle.copy(alpha = 0.45f))
+                        if (idx < rows.lastIndex) {
+                            SubtleDivider()
+                        }
                     }
                 }
             }

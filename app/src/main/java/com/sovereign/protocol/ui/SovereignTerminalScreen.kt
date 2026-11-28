@@ -1,6 +1,15 @@
 package com.sovereign.protocol.ui
 
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -9,8 +18,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -30,10 +37,6 @@ import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
@@ -51,18 +54,29 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sovereign.protocol.R
 import com.sovereign.protocol.ui.components.ApiSettingsDialog
 import com.sovereign.protocol.ui.components.ControlsTab
 import com.sovereign.protocol.ui.components.ExecutionsTab
+import com.sovereign.protocol.ui.components.FloatingNavBar
+import com.sovereign.protocol.ui.components.FloatingNavItemSpec
 import com.sovereign.protocol.ui.components.MatrixTab
 import com.sovereign.protocol.ui.components.OverviewTab
 import com.sovereign.protocol.ui.components.StatusPill
+import com.sovereign.protocol.ui.theme.InterFamily
+import com.sovereign.protocol.ui.theme.PlayfairDisplayFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 
 private data class NavTabSpec(
@@ -90,49 +104,95 @@ fun SovereignTerminalScreen(
         )
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    val navItems = tabs.map {
+        FloatingNavItemSpec(
+            title = stringResource(it.titleRes),
+            selectedIcon = it.selectedIcon,
+            unselectedIcon = it.unselectedIcon,
+            testTag = it.testTag,
+        )
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(SovereignColors.BgBase),
+    ) {
         val useRail = maxWidth >= 840.dp
 
+        // Ambient deep emerald & radial glow backdrop
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawRect(
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        SovereignColors.BgBase,
+                        SovereignColors.BgDeep,
+                        SovereignColors.BgBase,
+                    ),
+                ),
+            )
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        SovereignColors.RadialGlow.copy(alpha = 0.16f),
+                        SovereignColors.RadialGlow.copy(alpha = 0.06f),
+                        Color.Transparent,
+                    ),
+                    center = Offset(size.width * 0.5f, size.height * 0.18f),
+                    radius = size.width * 0.85f,
+                ),
+                center = Offset(size.width * 0.5f, size.height * 0.18f),
+                radius = size.width * 0.85f,
+            )
+        }
+
         Scaffold(
-            containerColor = SovereignColors.BgCanvas,
-            contentWindowInsets = WindowInsets.navigationBars,
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopAppBar(
                     modifier = Modifier.statusBarsPadding(),
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = SovereignColors.BgSurface,
-                        titleContentColor = SovereignColors.TextPrimary,
+                        containerColor = Color.Transparent,
+                        scrolledContainerColor = SovereignColors.BgDeep.copy(alpha = 0.90f),
+                        titleContentColor = SovereignColors.Champagne,
                     ),
                     title = {
                         Column {
                             Text(
                                 text = stringResource(R.string.app_name),
-                                style = MaterialTheme.typography.headlineMedium,
-                                color = SovereignColors.TextPrimary,
+                                fontFamily = PlayfairDisplayFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 22.sp,
+                                color = SovereignColors.Champagne,
+                                style = TextStyle(textDirection = TextDirection.Ltr),
                             )
                             Text(
                                 text = stringResource(R.string.subtitle_halal_spot),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SovereignColors.Cyan,
+                                fontFamily = InterFamily,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 11.sp,
+                                color = SovereignColors.Emerald,
+                                style = TextStyle(textDirection = TextDirection.Ltr),
                             )
                         }
                     },
                     actions = {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(end = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(end = 6.dp),
                         ) {
                             StatusPill(
                                 text = stringResource(if (snapshot.paperTrading) R.string.mode_paper else R.string.mode_live),
-                                textColor = if (snapshot.paperTrading) SovereignColors.Cyan else SovereignColors.Emerald,
-                                bgColor = if (snapshot.paperTrading) SovereignColors.CyanDim else SovereignColors.EmeraldDim,
+                                textColor = SovereignColors.Emerald,
+                                pulsingDot = snapshot.connected,
                             )
                             Icon(
                                 imageVector = if (snapshot.connected) Icons.Outlined.Wifi else Icons.Outlined.WifiOff,
                                 contentDescription = stringResource(R.string.cd_connection_status),
-                                tint = if (snapshot.connected) SovereignColors.Emerald else SovereignColors.Amber,
-                                modifier = Modifier.size(18.dp),
+                                tint = if (snapshot.connected) SovereignColors.Emerald else SovereignColors.Warning,
+                                modifier = Modifier.size(19.dp),
                             )
                             IconButton(
                                 onClick = { showApiDialog = true },
@@ -143,7 +203,7 @@ fun SovereignTerminalScreen(
                                 Icon(
                                     imageVector = Icons.Outlined.Settings,
                                     contentDescription = stringResource(R.string.cd_settings_icon),
-                                    tint = SovereignColors.TextSecondary,
+                                    tint = SovereignColors.GoldSoft,
                                 )
                             }
                         }
@@ -152,33 +212,11 @@ fun SovereignTerminalScreen(
             },
             bottomBar = {
                 if (!useRail) {
-                    NavigationBar(
-                        containerColor = SovereignColors.BgSurface,
-                        windowInsets = WindowInsets.navigationBars,
-                    ) {
-                        tabs.forEachIndexed { idx, tab ->
-                            val selected = selectedTab == idx
-                            NavigationBarItem(
-                                selected = selected,
-                                onClick = { selectedTab = idx },
-                                icon = {
-                                    Icon(
-                                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                        contentDescription = stringResource(tab.titleRes),
-                                    )
-                                },
-                                label = { Text(stringResource(tab.titleRes), style = MaterialTheme.typography.bodySmall) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = SovereignColors.Emerald,
-                                    selectedTextColor = SovereignColors.Emerald,
-                                    indicatorColor = SovereignColors.EmeraldDim,
-                                    unselectedIconColor = SovereignColors.TextSecondary,
-                                    unselectedTextColor = SovereignColors.TextSecondary,
-                                ),
-                                modifier = Modifier.testTag(tab.testTag),
-                            )
-                        }
-                    }
+                    FloatingNavBar(
+                        items = navItems,
+                        selectedIndex = selectedTab,
+                        onSelect = { selectedTab = it },
+                    )
                 }
             },
         ) { innerPadding ->
@@ -189,8 +227,10 @@ fun SovereignTerminalScreen(
             ) {
                 if (useRail) {
                     NavigationRail(
-                        containerColor = SovereignColors.BgSurface,
-                        modifier = Modifier.fillMaxHeight(),
+                        containerColor = SovereignColors.BgDeep.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .border(0.5.dp, SovereignColors.BorderSubtle),
                     ) {
                         tabs.forEachIndexed { idx, tab ->
                             val selected = selectedTab == idx
@@ -203,13 +243,19 @@ fun SovereignTerminalScreen(
                                         contentDescription = stringResource(tab.titleRes),
                                     )
                                 },
-                                label = { Text(stringResource(tab.titleRes), style = MaterialTheme.typography.bodySmall) },
+                                label = {
+                                    Text(
+                                        text = stringResource(tab.titleRes),
+                                        fontFamily = InterFamily,
+                                        fontSize = 11.sp,
+                                    )
+                                },
                                 colors = NavigationRailItemDefaults.colors(
-                                    selectedIconColor = SovereignColors.Emerald,
+                                    selectedIconColor = SovereignColors.NavActiveIcon,
                                     selectedTextColor = SovereignColors.Emerald,
-                                    indicatorColor = SovereignColors.EmeraldDim,
-                                    unselectedIconColor = SovereignColors.TextSecondary,
-                                    unselectedTextColor = SovereignColors.TextSecondary,
+                                    indicatorColor = SovereignColors.Emerald,
+                                    unselectedIconColor = SovereignColors.TextMuted,
+                                    unselectedTextColor = SovereignColors.TextMuted,
                                 ),
                                 modifier = Modifier.testTag(tab.testTag),
                             )
@@ -226,9 +272,16 @@ fun SovereignTerminalScreen(
                     val contentModifier = Modifier
                         .fillMaxSize()
                         .widthIn(max = 1100.dp)
-                    Crossfade(
+                    AnimatedContent(
                         targetState = selectedTab,
-                        label = "tab_crossfade",
+                        transitionSpec = {
+                            val forward = targetState >= initialState
+                            val slideOffset = { fullWidth: Int -> if (forward) fullWidth / 18 else -fullWidth / 18 }
+                            val exitOffset = { fullWidth: Int -> if (forward) -fullWidth / 18 else fullWidth / 18 }
+                            (fadeIn(tween(200)) + slideInHorizontally(tween(200), slideOffset)) togetherWith
+                                (fadeOut(tween(160)) + slideOutHorizontally(tween(160), exitOffset))
+                        },
+                        label = "tab_slide_fade",
                         modifier = contentModifier,
                     ) { tabIdx ->
                         when (tabIdx) {

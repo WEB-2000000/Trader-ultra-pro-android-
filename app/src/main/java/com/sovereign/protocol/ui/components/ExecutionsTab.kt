@@ -1,7 +1,13 @@
 package com.sovereign.protocol.ui.components
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -10,37 +16,50 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sovereign.protocol.R
 import com.sovereign.protocol.config.SovereignConfig
 import com.sovereign.protocol.core.ExecutionLogUiEntry
 import com.sovereign.protocol.engine.EngineSnapshot
+import com.sovereign.protocol.ui.theme.InterFamily
 import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
+import com.sovereign.protocol.ui.theme.SovereignShapeTokens
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun ExecutionsTab(
@@ -61,55 +80,192 @@ fun ExecutionsTab(
         modifier = modifier
             .fillMaxSize()
             .testTag("executions_tab"),
-        contentPadding = PaddingValues(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // Sub-8us Hot-Path StageProfiler Card
         item(key = "stage_profiler_card") {
             val withinTarget = snapshot.meanTickUs <= SovereignConfig.HOT_PATH_TARGET_US
-            TerminalCard(
+            GlassCard(
                 modifier = Modifier.testTag("stage_profiler_card"),
-                accentBorder = if (withinTarget) SovereignColors.Emerald.copy(alpha = 0.4f) else SovereignColors.Amber,
+                borderBrush = if (withinTarget) {
+                    SovereignColors.BorderGlassBrush
+                } else {
+                    Brush.linearGradient(listOf(SovereignColors.Warning, SovereignColors.Warning.copy(alpha = 0.25f)))
+                },
             ) {
                 CardSectionHeader(
                     title = stringResource(R.string.profiler_title),
                     badge = {
                         StatusPill(
                             text = if (withinTarget) "SUB-8µs OK" else "BUDGET WARN",
-                            textColor = if (withinTarget) SovereignColors.Emerald else SovereignColors.Amber,
-                            bgColor = if (withinTarget) SovereignColors.EmeraldDim else SovereignColors.AmberDim,
+                            textColor = if (withinTarget) SovereignColors.Emerald else SovereignColors.Warning,
                         )
                     },
                 )
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MetricCell(stringResource(R.string.label_mean_tick_latency), "${fmtNum(snapshot.meanTickUs, 2)} µs", if (withinTarget) SovereignColors.Emerald else SovereignColors.Amber, Modifier.weight(1f))
-                    MetricCell(stringResource(R.string.label_p99_tick_latency), "${fmtNum(snapshot.p99TickUs, 2)} µs", SovereignColors.Cyan, Modifier.weight(1f))
-                    MetricCell(stringResource(R.string.label_snapshot_budget), "${fmtNum(snapshot.snapshotUs, 1)} / 1000µs", SovereignColors.Violet, Modifier.weight(1.2f))
-                    MetricCell(stringResource(R.string.label_total_ticks), "${snapshot.totalHotTicks}", modifier = Modifier.weight(0.9f))
+
+                // 2x2 raised KPI grid so Snapshot Budget ("0.0 / 1000 µs") never truncates
+                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        MetricCell(
+                            label = stringResource(R.string.label_mean_tick_latency),
+                            value = fmtNum(snapshot.meanTickUs, 2),
+                            unit = "µs",
+                            valueColor = when {
+                                abs(snapshot.meanTickUs) < 1e-12 -> SovereignColors.Neutral
+                                withinTarget -> SovereignColors.Emerald
+                                else -> SovereignColors.Warning
+                            },
+                            numericValue = snapshot.meanTickUs,
+                            muteWhenZero = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.label_p99_tick_latency),
+                            value = fmtNum(snapshot.p99TickUs, 2),
+                            unit = "µs",
+                            valueColor = if (abs(snapshot.p99TickUs) < 1e-12) SovereignColors.Neutral else SovereignColors.TextPrimary,
+                            numericValue = snapshot.p99TickUs,
+                            muteWhenZero = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    SubtleDivider()
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        MetricCell(
+                            label = stringResource(R.string.label_snapshot_budget),
+                            value = fmtNum(snapshot.snapshotUs, 1),
+                            unit = "/ 1000 µs",
+                            valueColor = if (abs(snapshot.snapshotUs) < 1e-12) SovereignColors.Neutral else SovereignColors.Champagne,
+                            numericValue = snapshot.snapshotUs,
+                            muteWhenZero = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.label_total_ticks),
+                            value = "${snapshot.totalHotTicks}",
+                            valueColor = if (snapshot.totalHotTicks == 0L) SovereignColors.Neutral else SovereignColors.TextPrimary,
+                            numericValue = snapshot.totalHotTicks.toDouble(),
+                            muteWhenZero = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                HorizontalDivider(color = SovereignColors.BorderSubtle)
-                Spacer(Modifier.height(6.dp))
-                snapshot.stageStats.forEach { st ->
+
+                Spacer(Modifier.height(14.dp))
+                SubtleDivider()
+                Spacer(Modifier.height(10.dp))
+
+                // Fixed-column Stage Profiler table
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = st.stageName,
+                            text = "STAGE",
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp,
-                            color = SovereignColors.TextSecondary,
-                            modifier = Modifier.weight(1.3f),
+                            letterSpacing = 0.8.sp,
+                            color = SovereignColors.TextMuted,
+                            modifier = Modifier.weight(1.4f),
                         )
                         Text(
-                            text = String.format(Locale.US, "mean=%.2fµs  p99=%.2fµs", st.meanUs, st.p99Us),
+                            text = "MEAN",
                             fontFamily = JetBrainsMonoFamily,
                             fontSize = 10.sp,
-                            color = if (st.meanUs <= st.budgetUs) SovereignColors.Emerald else SovereignColors.Amber,
+                            letterSpacing = 0.8.sp,
+                            color = SovereignColors.TextMuted,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(78.dp),
                         )
+                        Text(
+                            text = "P99",
+                            fontFamily = JetBrainsMonoFamily,
+                            fontSize = 10.sp,
+                            letterSpacing = 0.8.sp,
+                            color = SovereignColors.TextMuted,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(78.dp),
+                        )
+                    }
+
+                    snapshot.stageStats.forEachIndexed { idx, st ->
+                        val isSnapshot = st.stageName.contains("SNAPSHOT", ignoreCase = true)
+                        val rowBg = if (isSnapshot) SovereignColors.GoldDim else Color.Transparent
+                        val stageLabelColor = if (isSnapshot) SovereignColors.Champagne else SovereignColors.TextSecondary
+                        val meanZero = abs(st.meanUs) < 1e-12
+                        val p99Zero = abs(st.p99Us) < 1e-12
+                        val meanColor = when {
+                            isSnapshot && !meanZero -> SovereignColors.Champagne
+                            meanZero -> SovereignColors.Neutral
+                            st.meanUs <= st.budgetUs -> SovereignColors.Emerald
+                            else -> SovereignColors.Warning
+                        }
+                        val p99Color = when {
+                            isSnapshot && !p99Zero -> SovereignColors.Champagne
+                            p99Zero -> SovereignColors.Neutral
+                            st.p99Us <= st.budgetUs -> SovereignColors.TextPrimary
+                            else -> SovereignColors.Warning
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(rowBg)
+                                .then(
+                                    if (isSnapshot) {
+                                        Modifier.border(0.5.dp, SovereignColors.GoldSoft.copy(alpha = 0.30f), RoundedCornerShape(10.dp))
+                                    } else {
+                                        Modifier
+                                    },
+                                )
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = st.stageName,
+                                fontFamily = JetBrainsMonoFamily,
+                                fontWeight = if (isSnapshot) FontWeight.SemiBold else FontWeight.Normal,
+                                fontSize = 11.sp,
+                                color = stageLabelColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1.4f),
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.2f µs", st.meanUs),
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 11.sp,
+                                color = meanColor,
+                                textAlign = TextAlign.End,
+                                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+                                modifier = Modifier.width(78.dp),
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.2f µs", st.p99Us),
+                                fontFamily = JetBrainsMonoFamily,
+                                fontSize = 11.sp,
+                                color = p99Color,
+                                textAlign = TextAlign.End,
+                                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+                                modifier = Modifier.width(78.dp),
+                            )
+                        }
+                        if (idx < snapshot.stageStats.lastIndex && !isSnapshot) {
+                            SubtleDivider(color = SovereignColors.BorderSubtle.copy(alpha = 0.6f))
+                        }
                     }
                 }
             }
@@ -121,28 +277,20 @@ fun ExecutionsTab(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                FilterChip(
+                LuxuryFilterChip(
+                    label = stringResource(R.string.filter_all),
                     selected = selectedSymbol == "ALL",
                     onClick = { selectedSymbol = "ALL" },
-                    label = { Text(stringResource(R.string.filter_all), fontFamily = JetBrainsMonoFamily, fontSize = 11.sp) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = SovereignColors.EmeraldDim,
-                        selectedLabelColor = SovereignColors.Emerald,
-                    ),
                     modifier = Modifier.testTag("filter_chip_all"),
                 )
                 SovereignConfig.TRADING_PAIRS.forEachIndexed { i, sym ->
                     val shortSym = SovereignConfig.BASE_ASSETS[i]
-                    FilterChip(
+                    LuxuryFilterChip(
+                        label = shortSym,
                         selected = selectedSymbol == sym,
                         onClick = { selectedSymbol = sym },
-                        label = { Text(shortSym, fontFamily = JetBrainsMonoFamily, fontSize = 11.sp) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = SovereignColors.CyanDim,
-                            selectedLabelColor = SovereignColors.Cyan,
-                        ),
                         modifier = Modifier.testTag("filter_chip_$shortSym"),
                     )
                 }
@@ -156,8 +304,7 @@ fun ExecutionsTab(
                 badge = {
                     StatusPill(
                         text = "${filteredExecutions.size} ENTRIES",
-                        textColor = SovereignColors.Cyan,
-                        bgColor = SovereignColors.CyanDim,
+                        textColor = if (filteredExecutions.isNotEmpty()) SovereignColors.Emerald else SovereignColors.TextSecondary,
                     )
                 },
             )
@@ -165,33 +312,13 @@ fun ExecutionsTab(
 
         if (filteredExecutions.isEmpty()) {
             item(key = "empty_exec_card") {
-                TerminalCard(modifier = Modifier.testTag("empty_executions_card")) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ReceiptLong,
-                            contentDescription = stringResource(R.string.cd_empty_state_icon),
-                            tint = SovereignColors.Cyan,
-                            modifier = Modifier.size(28.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.empty_executions_title),
-                                style = MaterialTheme.typography.titleSmall,
-                                color = SovereignColors.TextPrimary,
-                            )
-                            Text(
-                                text = stringResource(R.string.empty_executions_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = SovereignColors.TextSecondary,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
-                    }
-                }
+                EmptyStateCard(
+                    icon = Icons.AutoMirrored.Outlined.ReceiptLong,
+                    iconContentDescription = stringResource(R.string.cd_empty_state_icon),
+                    title = stringResource(R.string.empty_executions_title),
+                    hint = stringResource(R.string.empty_executions_hint),
+                    modifier = Modifier.testTag("empty_executions_card"),
+                )
             }
         } else {
             items(filteredExecutions, key = { it.id }) { entry ->
@@ -202,16 +329,24 @@ fun ExecutionsTab(
         // Recent Engine Event Console
         if (snapshot.recentEvents.isNotEmpty()) {
             item(key = "event_console_card") {
-                TerminalCard(modifier = Modifier.testTag("event_console_card")) {
+                GlassCard(modifier = Modifier.testTag("event_console_card")) {
                     CardSectionHeader(title = "Actor Event Console")
-                    snapshot.recentEvents.take(10).forEach { ev ->
-                        Text(
-                            text = "• $ev",
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = 10.sp,
-                            color = SovereignColors.TextSecondary,
-                            modifier = Modifier.padding(vertical = 2.dp),
-                        )
+                    RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                        snapshot.recentEvents.take(10).forEachIndexed { idx, ev ->
+                            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                                Text(
+                                    text = "• $ev",
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontSize = 11.sp,
+                                    color = SovereignColors.TextSecondary,
+                                    style = TextStyle(textDirection = TextDirection.Ltr),
+                                    modifier = Modifier.padding(vertical = 3.dp),
+                                )
+                            }
+                            if (idx < snapshot.recentEvents.take(10).lastIndex) {
+                                SubtleDivider()
+                            }
+                        }
                     }
                 }
             }
@@ -220,58 +355,116 @@ fun ExecutionsTab(
 }
 
 @Composable
+private fun LuxuryFilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = SovereignShapeTokens.PillShape
+    val interactionSource = remember { MutableInteractionSource() }
+    val bgColor = if (selected) SovereignColors.EmeraldChipSelected else SovereignColors.SurfaceRaised
+    val borderColor = if (selected) SovereignColors.Emerald else SovereignColors.BorderSubtle
+    val textColor = if (selected) SovereignColors.Emerald else SovereignColors.TextSecondary
+
+    Box(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clip(shape)
+            .background(bgColor, shape)
+            .border(BorderStroke(1.dp, borderColor), shape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(color = SovereignColors.Emerald),
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            fontFamily = JetBrainsMonoFamily,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontSize = 11.sp,
+            letterSpacing = 0.8.sp,
+            color = textColor,
+            maxLines = 1,
+            style = TextStyle(textDirection = TextDirection.Ltr),
+        )
+    }
+}
+
+@Composable
 private fun ExecutionEntryRow(entry: ExecutionLogUiEntry) {
     val isBuy = entry.side == "BUY"
     val isCollar = entry.orderType == "COLLAR_IOC"
-    val sideColor = if (isBuy) SovereignColors.Cyan else SovereignColors.Emerald
+    val sideColor = if (isBuy) SovereignColors.Champagne else SovereignColors.Emerald
     val pnlColor = when {
-        entry.profitUsdt > 0.0 -> SovereignColors.Emerald
-        entry.profitUsdt < 0.0 -> SovereignColors.Crimson
-        else -> SovereignColors.TextSecondary
+        entry.profitUsdt > 1e-12 -> SovereignColors.Positive
+        entry.profitUsdt < -1e-12 -> SovereignColors.Negative
+        else -> SovereignColors.Neutral
     }
-    TerminalCard {
+    GlassCard {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                StatusPill(entry.side, sideColor, if (isBuy) SovereignColors.CyanDim else SovereignColors.EmeraldDim)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(entry.side, sideColor)
                 Text(
                     text = entry.symbol,
                     fontFamily = JetBrainsMonoFamily,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
                     color = SovereignColors.TextPrimary,
+                    style = TextStyle(textDirection = TextDirection.Ltr),
                 )
                 StatusPill(
                     text = if (isCollar) "COLLAR_IOC" else "0% MAKER",
-                    textColor = if (isCollar) SovereignColors.Crimson else SovereignColors.Emerald,
-                    bgColor = if (isCollar) SovereignColors.CrimsonDim else SovereignColors.EmeraldDim,
+                    textColor = if (isCollar) SovereignColors.Negative else SovereignColors.Emerald,
                 )
             }
             Text(
                 text = fmtTimeHms(entry.timestampMs),
                 fontFamily = JetBrainsMonoFamily,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 color = SovereignColors.TextMuted,
+                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
             )
         }
-        Spacer(Modifier.height(6.dp))
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = entry.detail,
-                style = MaterialTheme.typography.bodySmall,
+                style = MaterialTheme.typography.bodySmall.copy(
+                    fontFamily = InterFamily,
+                    fontSize = 12.sp,
+                    textDirection = TextDirection.Ltr,
+                ),
                 color = SovereignColors.TextSecondary,
-                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 10.dp),
             )
             if (entry.profitUsdt != 0.0) {
-                Text(
-                    text = String.format(Locale.US, "%+.4f (%+.2f%%)", entry.profitUsdt, entry.profitPct),
-                    fontFamily = JetBrainsMonoFamily,
+                LtrNumber(
+                    text = String.format(Locale.US, "%+.4f", entry.profitUsdt),
+                    unit = String.format(Locale.US, "(%+.2f%%)", entry.profitPct),
+                    numericValue = entry.profitUsdt,
+                    baseColor = pnlColor,
+                    muteWhenZero = true,
+                    fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 11.sp,
-                    color = pnlColor,
+                    textAlign = TextAlign.End,
                 )
             }
         }
