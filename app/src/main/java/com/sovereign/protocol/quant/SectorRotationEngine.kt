@@ -17,7 +17,7 @@ import kotlin.math.sqrt
 class SectorRotationEngine(
     private val count: Int = SovereignConfig.PAIR_COUNT,
     private val btcIndex: Int = SovereignConfig.BTC_INDEX,
-    initialTopK: Int = 3,
+    initialTopK: Int = 5,
     private val recomputeCadenceMs: Long = 500L,
 ) {
     companion object {
@@ -39,6 +39,7 @@ class SectorRotationEngine(
     // Flat per-pair primitive arrays
     val initializedMid = BooleanArray(count)
     private val lastMidTsMs = LongArray(count)
+    private val lastMidPrice = DoubleArray(count)
     private val lastLogMid = DoubleArray(count)
     private val muFast = DoubleArray(count)
     private val muMedium = DoubleArray(count)
@@ -67,6 +68,8 @@ class SectorRotationEngine(
     val sectorRank = IntArray(count) { -1 } // -1 == null
     val sectorScale = DoubleArray(count) { 1.0 }
     val entryPermitted = BooleanArray(count)
+    val pairTradeable = BooleanArray(count) { true }
+    val pairBuyReady = BooleanArray(count) { false }
 
     // Pairwise EWMA return covariance matrix
     private val ewmaRetMean = DoubleArray(count)
@@ -79,6 +82,7 @@ class SectorRotationEngine(
     private val nonQuarantinedIdxScratch = IntArray(count)
 
     private var dirty = true
+    private var readinessDirty = false
     private var lastRecomputeMs = 0L
     private var lastCorrUpdateMs = 0L
     var marketBreadth: Double = 0.0
@@ -93,10 +97,28 @@ class SectorRotationEngine(
     private var lastComputedInitCount: Int = 0
 
     fun setDynamicTopK(k: Int) {
-        val next = max(3, min(count, k))
+        val next = max(5, min(count, k))
         if (next != topK) {
             topK = next
             dirty = true
+        }
+    }
+
+    fun setPairTradeable(idx: Int, tradeable: Boolean) {
+        if (idx in 0 until count && pairTradeable[idx] != tradeable) {
+            pairTradeable[idx] = tradeable
+            dirty = true
+            readinessDirty = true
+        }
+    }
+
+    fun setPairReadiness(idx: Int, tradeable: Boolean, buyReady: Boolean) {
+        if (idx !in 0 until count) return
+        if (pairTradeable[idx] != tradeable || pairBuyReady[idx] != buyReady) {
+            pairTradeable[idx] = tradeable
+            pairBuyReady[idx] = buyReady
+            dirty = true
+            readinessDirty = true
         }
     }
 
@@ -122,7 +144,7 @@ class SectorRotationEngine(
     }
 
     fun getLeaderSpilloverBoost(idx: Int): Double {
-        if (idx !in 0 until count || !initializedMid[idx]) return 0.0
+        if (idx !in 0 until count || !initializedMid[idx] || corrSampleCount[idx] < 3) return 0.0
         var bestSpill = 0.0
         for (i in 0 until count) {
             if (i == idx || !initializedMid[i]) continue
@@ -140,6 +162,10 @@ class SectorRotationEngine(
 
     private fun applyToxDecay(idx: Int, nowMs: Long) {
         val last = lastToxDecayTsMs[idx]
+        if (decayedAdverseCount[idx] == 0.0 && decayedFillCount[idx] == 0.0 && ewmaMarkout5sBps[idx] == 0.0) {
+            if (nowMs > last) lastToxDecayTsMs[idx] = nowMs
+            return
+        }
         if (last > 0L && nowMs > last) {
             val dtMs = (nowMs - last).toDouble()
             val decay = exp((-dtMs * LN2) / TOX_HALF_LIFE_MS)
@@ -156,12 +182,18 @@ class SectorRotationEngine(
 
     fun onMidPrice(idx: Int, midPrice: Double, nowMs: Long, leadOfiVal: Double = Double.NaN) {
         if (idx !in 0 until count || !midPrice.isFinite() || midPrice <= 0.0 || nowMs <= 0L) return
-        val logMid = ln(midPrice)
+        val logMid = if (midPrice == lastMidPrice[idx]) {
+            lastLogMid[idx]
+        } else {
+            val l = ln(midPrice)
+            lastMidPrice[idx] = midPrice
+            lastLogMid[idx] = l
+            l
+        }
         if (!initializedMid[idx]) {
             initializedMid[idx] = true
             initializedPairsCount++
             lastMidTsMs[idx] = nowMs
-            lastLogMid[idx] = logMid
             muFast[idx] = logMid
             muMedium[idx] = logMid
             fastReturn[idx] = 0.0
@@ -268,7 +300,7 @@ class SectorRotationEngine(
     }
 
     fun maybeRecompute(nowMs: Long, force: Boolean = false) {
-        if (!force) {
+        if (!force && !readinessDirty) {
             if (!dirty && nowMs - lastRecomputeMs < recomputeCadenceMs) return
             if (lastRecomputeMs > 0L && nowMs - lastRecomputeMs < recomputeCadenceMs && initializedPairsCount == lastComputedInitCount) return
         }
@@ -278,6 +310,7 @@ class SectorRotationEngine(
     fun recomputeNow(nowMs: Long) {
         lastRecomputeMs = nowMs
         dirty = false
+        readinessDirty = false
         lastComputedInitCount = initializedPairsCount
 
         var n = 0
@@ -374,13 +407,16 @@ class SectorRotationEngine(
             }
         }
 
-        // In-place insertion sort over primitive indices (zero allocation)
+        // In-place insertion sort over primitive indices: Tier 2 (buy-ready) > Tier 1 (tradeable) > Tier 0 (blocked)
         for (p in 1 until nqCount) {
             val keyIdx = nonQuarantinedIdxScratch[p]
             var j = p - 1
             while (j >= 0) {
                 val candIdx = nonQuarantinedIdxScratch[j]
+                val keyTier = if (pairBuyReady[keyIdx]) 2 else if (pairTradeable[keyIdx]) 1 else 0
+                val candTier = if (pairBuyReady[candIdx]) 2 else if (pairTradeable[candIdx]) 1 else 0
                 val keyBeats = when {
+                    keyTier != candTier -> keyTier > candTier
                     sectorScore[keyIdx] != sectorScore[candIdx] -> sectorScore[keyIdx] > sectorScore[candIdx]
                     netFlow[keyIdx] != netFlow[candIdx] -> netFlow[keyIdx] > netFlow[candIdx]
                     else -> keyIdx < candIdx
@@ -393,15 +429,21 @@ class SectorRotationEngine(
         }
 
         val narrowBreadth = marketBreadth < 0.45 && !riskOffActive
-        val minScore = if (narrowBreadth) -0.15 else if (marketBreadth >= 0.25) -0.10 else 0.15
+        val minScore = if (narrowBreadth) -0.25 else if (marketBreadth >= 0.25) -0.25 else 0.10
         for (posIdx in 0 until nqCount) {
             val i = nonQuarantinedIdxScratch[posIdx]
             val rank = posIdx + 1
             sectorRank[i] = rank
+            val effectiveMinScore = when {
+                pairBuyReady[i] -> min(minScore, -1.50)
+                pairTradeable[i] -> min(minScore, -0.75)
+                else -> minScore
+            }
+            val minNetFlow = if (pairBuyReady[i]) -0.85 else -0.20
             entryPermitted[i] = when {
-                n == 1 -> !riskOffActive && netFlow[i] >= -0.15
-                narrowBreadth -> !riskOffActive && sectorScore[i] >= -0.15
-                else -> !riskOffActive && rank <= topK && sectorScore[i] > minScore && netFlow[i] > -0.15
+                n == 1 -> !riskOffActive && netFlow[i] >= minNetFlow
+                narrowBreadth -> !riskOffActive && sectorScore[i] >= effectiveMinScore
+                else -> !riskOffActive && rank <= topK && sectorScore[i] > effectiveMinScore && netFlow[i] > minNetFlow
             }
         }
 
@@ -457,6 +499,7 @@ class SectorRotationEngine(
     fun resetAll() {
         initializedMid.fill(false)
         lastMidTsMs.fill(0L)
+        lastMidPrice.fill(0.0)
         lastLogMid.fill(0.0)
         muFast.fill(0.0)
         muMedium.fill(0.0)
@@ -481,6 +524,7 @@ class SectorRotationEngine(
         sectorRank.fill(-1)
         sectorScale.fill(1.0)
         entryPermitted.fill(false)
+        pairTradeable.fill(true)
         ewmaRetMean.fill(0.0)
         ewmaRetVar.fill(0.0)
         ewmaRetCov.fill(0.0)

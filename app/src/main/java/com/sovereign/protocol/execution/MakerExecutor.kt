@@ -1,6 +1,7 @@
 package com.sovereign.protocol.execution
 
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.core.ExecutionLogRingBuffer
 import com.sovereign.protocol.core.MathUtils.EPS
 import com.sovereign.protocol.core.MathUtils.TickRoundMode
 import com.sovereign.protocol.core.MathUtils.roundToStep
@@ -27,7 +28,7 @@ import kotlin.math.sqrt
  * - Invariant 4: 4-Bucket Balance Conservation (< $0.001 / < $0.01)
  */
 object MakerConstants {
-    const val HAZARD_PULL_THRESHOLD: Double = 0.40
+    const val HAZARD_PULL_THRESHOLD: Double = 0.55
     const val LOSS_STREAK_DEADBAND_RATIO: Double = 0.0005
     const val POST_EXIT_COOLDOWN_WIN_MS: Long = 150_000L
     const val POST_EXIT_COOLDOWN_LOSS_MS: Long = 60_000L
@@ -104,6 +105,8 @@ data class AdverseCancelDecision(
     val triggerType: CancelTriggerType? = null,
     val bypassMinHold: Boolean = false,
     val nextLeadBreachCount: Int = 0,
+    val subCode: Int = ExecutionLogRingBuffer.SUB_NONE,
+    val metricVal: Double = 0.0,
 )
 
 data class SellRequoteDecision(
@@ -111,6 +114,12 @@ data class SellRequoteDecision(
     val newSellPrice: Double,
     val reason: String? = null,
 )
+
+class MutableSellRequoteDecision {
+    var shouldRequote: Boolean = false
+    var newSellPrice: Double = 0.0
+    var reason: String? = null
+}
 
 data class RestingOrder(
     val tracked: QueueTrackedOrder,
@@ -124,6 +133,7 @@ data class RestingOrder(
     val slPct: Double = 0.0024,
     val entryAtrBps: Double = 2.0,
     val signalScore: Double = 0.0,
+    val midPriceAtPlacement: Double = 0.0,
 ) {
     val orderId: String get() = tracked.orderId
     val symbol: String get() = tracked.symbol
@@ -224,6 +234,12 @@ data class PersistedPortfolioV2(
     val circuitBreakerTriggered: Boolean,
     val positions: List<ExitPositionState>,
     val closedTrades: List<ClosedTradeStat>,
+    val totalOrdersPlaced: Int = 0,
+    val totalFilledOrders: Int = 0,
+    val totalAdverseCancels: Int = 0,
+    val totalStaleCancels: Int = 0,
+    val totalBenignRequotes: Int = 0,
+    val totalSlippageBpsSum: Double = 0.0,
 )
 
 interface LiveOrderClient {
@@ -317,7 +333,7 @@ object MakerPricing {
                 val minValid = roundToTick(bestBid + tickSize, tickSize, TickRoundMode.CEIL)
                 val maxValid = roundToTick(bestAsk - tickSize, tickSize, TickRoundMode.FLOOR)
                 val stepDown = min(maxValid, minValid)
-                val stepDownThresholdMs = if (exitUrgency == ExitUrgency.NORMAL_STOP) 1_000L else 3_000L
+                val stepDownThresholdMs = if (exitUrgency == ExitUrgency.NORMAL_STOP) 3_000L else 5_000L
                 if (exitStageElapsedMs >= stepDownThresholdMs) {
                     return if (stepDown > bestBid + EPS) stepDown else roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
                 }
@@ -418,6 +434,8 @@ object MakerPricing {
                         shouldCancel = true,
                         triggerType = CancelTriggerType.LEAD_ESCAPE,
                         nextLeadBreachCount = nextLeadBreachCount,
+                        subCode = ExecutionLogRingBuffer.SUB_CANCEL_LEAD,
+                        metricVal = diffBps,
                         reason = String.format(
                             java.util.Locale.US,
                             "Lead Escape: adjBinance %.2f bps < -%.2f bps (streak=%d)",
@@ -431,7 +449,7 @@ object MakerPricing {
         }
 
         val orderAgeMs = max(0L, nowMs - order.createdAtMs)
-        val minQuoteHoldMs = 450.0 + min(1_000.0, jitterMs)
+        val minFlowFlipHoldMs = 1_200L + min(1_000.0, jitterMs).toLong()
         val basisAdjustedLeadDeltaBps = if (adjBinancePrice != null && mexcMicroPrice > 0.0) {
             (ln(adjBinancePrice) - ln(mexcMicroPrice)) * 1e4
         } else 0.0
@@ -453,7 +471,9 @@ object MakerPricing {
                 adverseCancelBps = adverseCancelBps,
             )
         }
-        val effectiveTtlMs = max(250L, liveTtlMsOverride ?: quoteTtlMs)
+        val requestedLiveTtl = liveTtlMsOverride ?: quoteTtlMs
+        val minShrinkTtl = (quoteTtlMs * 0.65).toLong()
+        val effectiveTtlMs = max(250L, if (liveTtlMsOverride != null) max(minShrinkTtl, requestedLiveTtl) else quoteTtlMs)
         val cancelGate = if (hBuyCancelGateOverride != null && hBuyCancelGateOverride.isFinite()) {
             hBuyCancelGateOverride
         } else {
@@ -461,13 +481,22 @@ object MakerPricing {
         }
         val subGate = 0.75 * cancelGate
 
-        // 2. Hazard-Aware Toxic Flow Flip
-        if (effectiveHBuy >= cancelGate || (effectiveTtlMs < 500L && effectiveHBuy >= subGate)) {
+        // 2. Hazard-Aware Toxic Flow Flip (require >= 500ms hold and negative flow/lead corroboration unless severe spike >= 0.72)
+        val hazardFlowCorroborated = ofiEma < -0.05 ||
+            hRatio < -0.05 ||
+            effectiveHBuy >= 0.65 ||
+            (adjLeadDiffBps != null && adjLeadDiffBps < -1.5)
+        val hazardSevereSpike = effectiveHBuy >= 0.72
+        val hazardTriggered = (effectiveHBuy >= cancelGate && hazardFlowCorroborated) ||
+            (effectiveTtlMs < 500L && effectiveHBuy >= subGate && hazardFlowCorroborated)
+        if (hazardTriggered && (orderAgeMs >= 500L || hazardSevereSpike)) {
             return AdverseCancelDecision(
                 shouldCancel = true,
                 triggerType = CancelTriggerType.FLOW_FLIP,
-                bypassMinHold = true,
+                bypassMinHold = hazardSevereSpike,
                 nextLeadBreachCount = nextLeadBreachCount,
+                subCode = ExecutionLogRingBuffer.SUB_CANCEL_HAZARD,
+                metricVal = effectiveHBuy,
                 reason = if (effectiveHBuy >= cancelGate) {
                     String.format(java.util.Locale.US, "Hazard Pull: hBuy >= %.2f (hBuy=%.2f, ttl=%dms)", cancelGate, effectiveHBuy, effectiveTtlMs)
                 } else {
@@ -476,17 +505,20 @@ object MakerPricing {
             )
         }
 
-        // Layer 1 Pre-Fill Toxic Flow Eviction or Spoof > 0.30
+        // Layer 1 Pre-Fill Toxic Flow Eviction or Spoof > 0.45 (0.10 hysteresis above 0.35 entry veto)
         val dynamicLeadEvictBps = min(12.0, max(3.5, max(0.65 * spreadBps, 1.15 * sigmaFast * sqrt(1.0 + jitterMs / 250.0))))
         val healthyLocalFlow = ofiEma >= 0.05 && hRatio >= 0.0 && nextLeadBreachCount < 2
         if ((adjLeadDiffBps != null && (adjLeadDiffBps <= -1.5 * dynamicLeadEvictBps || (!healthyLocalFlow && adjLeadDiffBps <= -dynamicLeadEvictBps))) ||
-            spoofScore > 0.30
+            spoofScore > 0.45
         ) {
+            val isSpoofEvict = spoofScore > 0.45
             return AdverseCancelDecision(
                 shouldCancel = true,
                 triggerType = CancelTriggerType.FLOW_FLIP,
                 bypassMinHold = true,
                 nextLeadBreachCount = nextLeadBreachCount,
+                subCode = if (isSpoofEvict) ExecutionLogRingBuffer.SUB_CANCEL_SPOOF else ExecutionLogRingBuffer.SUB_CANCEL_LEAD,
+                metricVal = if (isSpoofEvict) spoofScore else (adjLeadDiffBps ?: 0.0),
                 reason = String.format(
                     java.util.Locale.US,
                     "Pre-Fill Toxic Flow Eviction: Spoof=%.2f, OFI=%.3f, H=%.3f",
@@ -497,40 +529,37 @@ object MakerPricing {
             )
         }
 
-        // 3. Sustained Severe Flow Collapse after minQuoteHoldMs
-        if (orderAgeMs >= minQuoteHoldMs &&
-            (ofiEma < -0.45 || (hRatio < -0.35 && hawkesTotalIntensity > 2.0 * baselineTotal && basisAdjustedLeadDeltaBps < -1.5))
+        // 3. Dual-Confirmed Sustained Flow Collapse after minFlowFlipHoldMs (>= 1.2s)
+        //    Prevents routine OFI dips on incoming seller hits (bringing fills!) from pulling resting bids.
+        val flowFlipCorroborated = (hRatio < -0.20 && hawkesTotalIntensity > 1.5 * baselineTotal) ||
+            (adjLeadDiffBps != null && adjLeadDiffBps < -2.5) ||
+            effectiveHBuy >= 0.62
+        val extremeFlowCollapse = ofiEma < -0.80 && hRatio < -0.25
+        if (orderAgeMs >= minFlowFlipHoldMs &&
+            ((ofiEma < -0.55 && flowFlipCorroborated) || extremeFlowCollapse)
         ) {
             return AdverseCancelDecision(
                 shouldCancel = true,
                 triggerType = CancelTriggerType.FLOW_FLIP,
                 nextLeadBreachCount = nextLeadBreachCount,
-                reason = String.format(java.util.Locale.US, "Flow Flip: age=%dms, OFI=%.3f, H=%.3f", orderAgeMs, ofiEma, hRatio),
+                subCode = ExecutionLogRingBuffer.SUB_CANCEL_FLOW_FLIP,
+                metricVal = ofiEma,
+                reason = String.format(java.util.Locale.US, "Flow Flip (Dual): age=%dms, OFI=%.3f, H=%.3f", orderAgeMs, ofiEma, hRatio),
             )
         }
 
-        // 4. External Bid Queue Collapse (< 25% of initial depth) & Spread Compression (< 2 ticks)
-        val initialDepth = order.tracked.initialBookQtyAtPrice
-        if (initialDepth > 0.0 &&
-            order.orderPrice >= bestBid - max(tickSize, 1e-8) * 0.5 &&
-            bookQtyAtOrderPrice >= 0.0 &&
-            bookQtyAtOrderPrice < 0.25 * initialDepth &&
-            (order.qAhead > 0.0 || bookQtyAtOrderPrice == 0.0)
-        ) {
-            return AdverseCancelDecision(
-                shouldCancel = true,
-                triggerType = CancelTriggerType.FLOW_FLIP,
-                nextLeadBreachCount = nextLeadBreachCount,
-                reason = String.format(java.util.Locale.US, "Queue Collapse: depth %.4f < 25%% of initial %.4f", bookQtyAtOrderPrice, initialDepth),
-            )
-        }
+        // 4. Spread Compression (< 1 tick minus tolerance after 300ms anti-flicker hold).
+        //    Front-of-queue depth drainage at bestBid is intentionally preserved to capture imminent fills.
 
-        if (tickSize > 0.0 && spread < 2.0 * tickSize - EPS) {
+        val spreadTol = max(1e-9, tickSize * 0.05)
+        if (orderAgeMs >= 300L && tickSize > 0.0 && spread < tickSize - spreadTol) {
             return AdverseCancelDecision(
                 shouldCancel = true,
                 triggerType = CancelTriggerType.STALE_OR_RUNAWAY,
                 nextLeadBreachCount = nextLeadBreachCount,
-                reason = String.format(java.util.Locale.US, "Spread Compression: %.6f < 2 ticks", spread),
+                subCode = ExecutionLogRingBuffer.SUB_CANCEL_SPREAD,
+                metricVal = spread / tickSize,
+                reason = String.format(java.util.Locale.US, "Spread Compression: %.6f < 1 tick", spread),
             )
         }
 
@@ -540,6 +569,8 @@ object MakerPricing {
                 shouldCancel = true,
                 triggerType = CancelTriggerType.STALE_OR_RUNAWAY,
                 nextLeadBreachCount = nextLeadBreachCount,
+                subCode = ExecutionLogRingBuffer.SUB_CANCEL_TTL,
+                metricVal = orderAgeMs.toDouble(),
                 reason = String.format(java.util.Locale.US, "Stale TTL: age=%dms (ttl=%dms)", orderAgeMs, effectiveTtlMs),
             )
         }
@@ -547,7 +578,8 @@ object MakerPricing {
         return AdverseCancelDecision(shouldCancel = false, nextLeadBreachCount = nextLeadBreachCount)
     }
 
-    fun evaluateMakerSellRequote(
+    @JvmStatic
+    fun evaluateMakerSellRequoteInto(
         order: RestingOrder,
         bestBid: Double,
         bestAsk: Double,
@@ -559,7 +591,8 @@ object MakerPricing {
         breakevenLocked: Boolean = false,
         minLockRatio: Double? = null,
         dwarfRecycle: Boolean = false,
-    ): SellRequoteDecision {
+        out: MutableSellRequoteDecision,
+    ) {
         val hasEntry = avgEntryPrice.isFinite() && avgEntryPrice > 0.0
         val isDwarfRecycle = dwarfRecycle || order.reason.contains("DWARF_PARTIAL_FAST_RECYCLE")
         val isOppRotate = order.reason.contains("OPPORTUNITY_COST_ROTATION")
@@ -582,8 +615,11 @@ object MakerPricing {
             exitStageElapsedMs = exitStageElapsedMs,
             dwarfRecycle = hasMinRecycleFloor,
         )
+        out.newSellPrice = newSellPrice
         if (order.side != OrderSide.SELL) {
-            return SellRequoteDecision(false, newSellPrice)
+            out.shouldRequote = false
+            out.reason = null
+            return
         }
 
         val priceDiff = abs(newSellPrice - order.orderPrice)
@@ -594,24 +630,44 @@ object MakerPricing {
             val canTightenDown = strictDownward && newSellPrice >= beFloor - EPS
             val mustRestoreFloor = order.orderPrice < beFloor - tickSize * 0.5 && newSellPrice > bestBid + EPS
             if (priceDiff >= tickSize * 0.5 && (canTightenDown || mustRestoreFloor)) {
-                return SellRequoteDecision(
-                    shouldRequote = true,
-                    newSellPrice = newSellPrice,
-                    reason = String.format(java.util.Locale.US, "Inside-Ask BE-Locked Re-Peg: %.4f -> %.4f", order.orderPrice, newSellPrice),
-                )
+                out.shouldRequote = true
+                out.reason = String.format(java.util.Locale.US, "Inside-Ask BE-Locked Re-Peg: %.4f -> %.4f", order.orderPrice, newSellPrice)
+                return
             }
-            return SellRequoteDecision(false, newSellPrice)
+            out.shouldRequote = false
+            out.reason = null
+            return
         }
 
-        // Monotonic Downward Exit Ratchet: steps SELL smoothly downward, never chasing upward
         if (priceDiff >= tickSize * 0.5 && strictDownward) {
-            return SellRequoteDecision(
-                shouldRequote = true,
-                newSellPrice = newSellPrice,
-                reason = String.format(java.util.Locale.US, "Monotonic Exit Ratchet: %.4f -> %.4f", order.orderPrice, newSellPrice),
-            )
+            out.shouldRequote = true
+            out.reason = String.format(java.util.Locale.US, "Monotonic Exit Ratchet: %.4f -> %.4f", order.orderPrice, newSellPrice)
+            return
         }
-        return SellRequoteDecision(false, newSellPrice)
+        out.shouldRequote = false
+        out.reason = null
+    }
+
+    @JvmStatic
+    fun evaluateMakerSellRequote(
+        order: RestingOrder,
+        bestBid: Double,
+        bestAsk: Double,
+        fairPrice: Double,
+        tickSize: Double,
+        exitUrgency: ExitUrgency? = null,
+        exitStageElapsedMs: Long = 0L,
+        avgEntryPrice: Double = 0.0,
+        breakevenLocked: Boolean = false,
+        minLockRatio: Double? = null,
+        dwarfRecycle: Boolean = false,
+    ): SellRequoteDecision {
+        val tmp = MutableSellRequoteDecision()
+        evaluateMakerSellRequoteInto(
+            order, bestBid, bestAsk, fairPrice, tickSize, exitUrgency,
+            exitStageElapsedMs, avgEntryPrice, breakevenLocked, minLockRatio, dwarfRecycle, tmp,
+        )
+        return SellRequoteDecision(tmp.shouldRequote, tmp.newSellPrice, tmp.reason)
     }
 }
 
@@ -622,19 +678,26 @@ class MakerExecutor(
     private val onPersist: ((PersistedPortfolioV2) -> Unit)? = null,
 ) {
     private data class CancelBackoffEntry(val consecutiveCancels: Int, val backoffUntilMs: Long)
+    private data class SymbolLossPenalty(val lossCount: Int, val cooldownUntilMs: Long, val lastLossAtMs: Long)
 
     private val queueTracker = QueueTracker()
     private val ordersByClientId = HashMap<String, RestingOrder>(64)
-    private val activeOrderIdsBySymbol = HashMap<String, MutableSet<String>>(16)
+    private val activeOrderIdsBySymbol = HashMap<String, ArrayList<String>>(16)
     private val clientIdByExchangeId = HashMap<String, String>(64)
     private val slotSymbolsScratch = HashSet<String>(8)
     private val cancelBackoffBySymbol = HashMap<String, CancelBackoffEntry>(16)
     private val postExitCooldownBySymbol = HashMap<String, PostExitCooldownRecord>(16)
+    private val symbolLossPenalties = HashMap<String, SymbolLossPenalty>(16)
+    private val rulesBySymbol = HashMap<String, SymbolRules>(16)
     private val positions = HashMap<String, ExitPositionState>(8)
+    private val flatPositions = ArrayList<ExitPositionState>(8)
+    private val flatPosSymIdx = IntArray(16)
+    private val flatFreeAsset = DoubleArray(16)
+    private val flatLockedAsset = DoubleArray(16)
+    private var flatPosDirty = true
     private val assetBalances = HashMap<String, Double>(8)
     private val lockedAssetBalances = HashMap<String, Double>(8)
     private val closedTrades = ArrayList<ClosedTradeStat>(210)
-    private val recentStopTimestamps = ArrayList<Long>(8)
 
     private var initialCapitalUsdt = if (initialCapitalUsdt.isFinite() && initialCapitalUsdt > 0.0) {
         initialCapitalUsdt
@@ -650,6 +713,7 @@ class MakerExecutor(
     private var lockedProfitFloorUsdt: Double = (1.0 - KellyConstants.MAX_DRAWDOWN_RATIO) * this.initialCapitalUsdt
     private var consecutiveLossStreak: Int = 0
     private var lastLossAtMs: Long = 0L
+    private var lastSymbolPenaltyDecayMs: Long = 0L
     private var tradeCount: Int = 0
     private var circuitBreakerTriggered: Boolean = false
     private var reconciling: Boolean = false
@@ -661,8 +725,6 @@ class MakerExecutor(
     private var totalStaleCancels: Int = 0
     private var totalBenignRequotes: Int = 0
     private var totalSlippageBpsSum: Double = 0.0
-    private var globalStopShieldUntilMs: Long = 0L
-    private var lastTimeStopClosedAtMs: Long = 0L
     private var legacy100Migrated: Boolean = false
 
     private val deferCancelConfirmation: Boolean
@@ -696,6 +758,12 @@ class MakerExecutor(
         circuitBreakerTriggered = circuitBreakerTriggered,
         positions = positions.values.toList(),
         closedTrades = closedTrades.takeLast(200),
+        totalOrdersPlaced = totalOrdersPlaced,
+        totalFilledOrders = totalFilledOrders,
+        totalAdverseCancels = totalAdverseCancels,
+        totalStaleCancels = totalStaleCancels,
+        totalBenignRequotes = totalBenignRequotes,
+        totalSlippageBpsSum = totalSlippageBpsSum,
     )
 
     fun hydrateFromPersisted(parsed: PersistedPortfolioV2, nowMs: Long = System.currentTimeMillis()) {
@@ -730,15 +798,19 @@ class MakerExecutor(
         lastLossAtMs = max(0L, parsed.lastLossAtMs)
         tradeCount = max(0, parsed.tradeCount)
         circuitBreakerTriggered = parsed.circuitBreakerTriggered
+        totalOrdersPlaced = max(0, parsed.totalOrdersPlaced)
+        totalFilledOrders = max(0, parsed.totalFilledOrders)
+        totalAdverseCancels = max(0, parsed.totalAdverseCancels)
+        totalStaleCancels = max(0, parsed.totalStaleCancels)
+        totalBenignRequotes = max(0, parsed.totalBenignRequotes)
+        totalSlippageBpsSum = if (parsed.totalSlippageBpsSum.isFinite()) parsed.totalSlippageBpsSum else 0.0
 
         positions.clear()
         assetBalances.clear()
         lockedAssetBalances.clear()
 
         for (pos in parsed.positions) {
-            val remainingNotional = max(0.0, pos.quantity) * max(0.0, pos.avgEntryPrice)
-            val unsupported = SovereignConfig.symbolIndexOf(pos.symbol) < 0
-            if (unsupported || pos.quantity <= 1e-8 || pos.avgEntryPrice <= 0.0 || remainingNotional < MakerConstants.DUST_POSITION_NOTIONAL_USDT) {
+            if (isUnexecutableDust(pos.symbol, pos.quantity, pos.avgEntryPrice)) {
                 freeUsdt += pos.totalCostUsdt
                 continue
             }
@@ -746,6 +818,7 @@ class MakerExecutor(
             assetBalances[pos.symbol] = pos.quantity
             lockedAssetBalances[pos.symbol] = 0.0
         }
+        flatPosDirty = true
 
         closedTrades.clear()
         closedTrades.addAll(parsed.closedTrades.takeLast(200))
@@ -770,12 +843,12 @@ class MakerExecutor(
         cancelBackoffBySymbol.clear()
         postExitCooldownBySymbol.clear()
         positions.clear()
+        flatPosDirty = true
         assetBalances.clear()
         lockedAssetBalances.clear()
         closedTrades.clear()
-        recentStopTimestamps.clear()
-        globalStopShieldUntilMs = 0L
-        lastTimeStopClosedAtMs = 0L
+        symbolLossPenalties.clear()
+        lastSymbolPenaltyDecayMs = nowMs
 
         initialCapitalUsdt = if (capitalUsdt.isFinite() && capitalUsdt > 0.0) capitalUsdt else SovereignConfig.DEFAULT_PAPER_BALANCE_USDT
         freeUsdt = initialCapitalUsdt
@@ -810,7 +883,37 @@ class MakerExecutor(
         )
     }
 
+    private fun isUnexecutableDust(
+        symbol: String,
+        qty: Double,
+        refPrice: Double,
+        rules: SymbolRules? = rulesBySymbol[symbol],
+    ): Boolean {
+        val idx = SovereignConfig.symbolIndexOf(symbol)
+        if (idx < 0) return true
+        if (!qty.isFinite() || qty <= 1e-8) return true
+        val safePrice = if (refPrice.isFinite() && refPrice > 0.0) refPrice else 0.0
+        if (safePrice > 0.0 && qty * safePrice < MakerConstants.DUST_POSITION_NOTIONAL_USDT) return true
+        val effectiveRules = rules ?: SymbolRules.defaultForIndex(idx)
+        if (effectiveRules.stepSize > 0.0) {
+            val stepped = roundToStep(qty, effectiveRules.stepSize)
+            if (stepped <= 1e-8 || stepped < effectiveRules.minAmount - EPS) return true
+        }
+        return false
+    }
+
     fun applyLossStreakDecay(nowMs: Long) {
+        if (symbolLossPenalties.isNotEmpty() && nowMs - lastSymbolPenaltyDecayMs >= 5_000L) {
+            lastSymbolPenaltyDecayMs = nowMs
+            val iter = symbolLossPenalties.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                val p = entry.value
+                if (nowMs - p.lastLossAtMs >= 300_000L && nowMs >= p.cooldownUntilMs) {
+                    iter.remove()
+                }
+            }
+        }
         if (consecutiveLossStreak <= 0 || lastLossAtMs <= 0L) return
         val elapsed = nowMs - lastLossAtMs
         if (elapsed < 600_000L) return
@@ -828,14 +931,12 @@ class MakerExecutor(
     fun purgeStaleStartupState(nowMs: Long, maxAgeMs: Long = 60_000L): Int {
         var purgedCount = 0
         for ((sym, pos) in positions.entries.toList()) {
-            val remainingNotional = max(0.0, pos.quantity) * max(0.0, pos.avgEntryPrice)
-            val isDust = SovereignConfig.symbolIndexOf(sym) < 0 ||
-                pos.quantity <= 1e-8 ||
-                remainingNotional < MakerConstants.DUST_POSITION_NOTIONAL_USDT
+            val isDust = isUnexecutableDust(sym, pos.quantity, pos.avgEntryPrice)
             if (isDust || nowMs - pos.openedAtMs > maxAgeMs) {
                 cancelRestingOrder(sym, "STALE_STARTUP_PURGE", false, nowMs, forceImmediateLocal = true)
                 freeUsdt += pos.totalCostUsdt
                 positions.remove(sym)
+                flatPosDirty = true
                 assetBalances.remove(sym)
                 lockedAssetBalances.remove(sym)
                 purgedCount++
@@ -850,30 +951,59 @@ class MakerExecutor(
         return purgedCount
     }
 
-    private fun updateProfitLockOnTradeClose(profitUsdt: Double, profitRatio: Double, nowMs: Long) {
+    private fun updateProfitLockOnTradeClose(symbol: String, profitUsdt: Double, profitRatio: Double, nowMs: Long) {
         refreshProfitFloor()
         if (profitRatio.isFinite()) {
             if (profitRatio < -MakerConstants.LOSS_STREAK_DEADBAND_RATIO) {
                 consecutiveLossStreak += 1
                 lastLossAtMs = nowMs
-                recentStopTimestamps.add(nowMs)
-                while (recentStopTimestamps.isNotEmpty() && nowMs - recentStopTimestamps[0] > 180_000L) {
-                    recentStopTimestamps.removeAt(0)
+                val prev = symbolLossPenalties[symbol]
+                val nextCount = if (prev != null && nowMs - prev.lastLossAtMs <= 300_000L) prev.lossCount + 1 else 1
+                val cooldownMs = when {
+                    nextCount >= 3 -> 90_000L
+                    nextCount == 2 -> 45_000L
+                    else -> 20_000L
                 }
-                if (recentStopTimestamps.size >= 2) {
-                    globalStopShieldUntilMs = max(globalStopShieldUntilMs, nowMs + 90_000L)
-                }
+                symbolLossPenalties[symbol] = SymbolLossPenalty(
+                    lossCount = nextCount,
+                    cooldownUntilMs = nowMs + cooldownMs,
+                    lastLossAtMs = nowMs,
+                )
             } else if (profitUsdt > 0.0 && profitRatio > KellyConstants.BREAKEVEN_DUST_THRESHOLD_RATIO) {
                 consecutiveLossStreak = 0
                 lastLossAtMs = 0L
+                val prev = symbolLossPenalties[symbol]
+                if (prev != null) {
+                    if (prev.lossCount <= 1) {
+                        symbolLossPenalties.remove(symbol)
+                    } else {
+                        symbolLossPenalties[symbol] = prev.copy(lossCount = prev.lossCount - 1, cooldownUntilMs = 0L)
+                    }
+                }
             }
         }
     }
 
-    fun isInGlobalStopShield(nowMs: Long): Boolean = nowMs < globalStopShieldUntilMs
-    fun getGlobalStopShieldRemainingMs(nowMs: Long): Long = max(0L, globalStopShieldUntilMs - nowMs)
-    fun isInPostTimeStopCooloff(nowMs: Long, cooloffMs: Long = 30_000L): Boolean =
-        lastTimeStopClosedAtMs > 0L && nowMs >= lastTimeStopClosedAtMs && nowMs - lastTimeStopClosedAtMs < cooloffMs
+    fun isInSymbolLossCooldown(symbol: String, nowMs: Long): Boolean {
+        val p = symbolLossPenalties[symbol] ?: return false
+        return nowMs < p.cooldownUntilMs
+    }
+
+    fun getSymbolSizeThrottle(symbol: String, nowMs: Long): Double {
+        val p = symbolLossPenalties[symbol] ?: return 1.0
+        if (nowMs - p.lastLossAtMs >= 300_000L && nowMs >= p.cooldownUntilMs) {
+            return 1.0
+        }
+        return when {
+            p.lossCount >= 2 -> 0.50
+            p.lossCount == 1 -> 0.70
+            else -> 1.0
+        }
+    }
+
+    fun isInGlobalStopShield(nowMs: Long): Boolean = circuitBreakerTriggered
+    fun getGlobalStopShieldRemainingMs(nowMs: Long): Long = 0L
+    fun isInPostTimeStopCooloff(nowMs: Long, cooloffMs: Long = 30_000L): Boolean = false
 
     fun getInitialCapitalUsdt(): Double = initialCapitalUsdt
     fun getUsdtBalance(): Double = freeUsdt + lockedOrderUsdt
@@ -904,9 +1034,37 @@ class MakerExecutor(
     fun getPositionsCollection(): Collection<ExitPositionState> = positions.values
     fun getPosition(symbol: String): ExitPositionState? = positions[symbol]
     fun updatePosition(position: ExitPositionState) {
-        if (positions.containsKey(position.symbol)) {
+        val current = positions[position.symbol]
+        if (current != null && current !== position) {
             positions[position.symbol] = position
+            if (!flatPosDirty) {
+                var updated = false
+                for (k in 0 until flatPositions.size) {
+                    if (flatPositions[k].symbol == position.symbol) {
+                        flatPositions[k] = position
+                        updated = true
+                        break
+                    }
+                }
+                if (!updated) flatPosDirty = true
+            }
         }
+    }
+
+    private fun ensureFlatPositions() {
+        if (!flatPosDirty) return
+        flatPositions.clear()
+        var k = 0
+        for (pos in positions.values) {
+            flatPositions.add(pos)
+            if (k < flatPosSymIdx.size) {
+                flatPosSymIdx[k] = SovereignConfig.symbolIndexOf(pos.symbol)
+                flatFreeAsset[k] = assetBalances[pos.symbol] ?: 0.0
+                flatLockedAsset[k] = lockedAssetBalances[pos.symbol] ?: 0.0
+            }
+            k++
+        }
+        flatPosDirty = false
     }
 
     fun getClosedTrades(): List<ClosedTradeStat> = closedTrades
@@ -961,12 +1119,12 @@ class MakerExecutor(
         if (ids.isEmpty()) return null
         var firstActive: RestingOrder? = null
         var buyActive: RestingOrder? = null
-        val iter = ids.iterator()
-        while (iter.hasNext()) {
-            val id = iter.next()
+        var i = 0
+        while (i < ids.size) {
+            val id = ids[i]
             val ord = ordersByClientId[id]
             if (ord == null || !ord.state.isActive) {
-                iter.remove()
+                ids.removeAt(i)
                 continue
             }
             if (firstActive == null) firstActive = ord
@@ -974,8 +1132,14 @@ class MakerExecutor(
             if (ord.side == OrderSide.BUY && ord.state != OrderLifecycleState.PENDING_CANCEL && buyActive == null) {
                 buyActive = ord
             }
+            i++
         }
         return buyActive ?: firstActive
+    }
+
+    fun hasActiveOrdersForSymbol(symbol: String): Boolean {
+        val ids = activeOrderIdsBySymbol[symbol] ?: return false
+        return ids.isNotEmpty()
     }
 
     fun getActiveBuyOrders(): List<RestingOrder> {
@@ -996,15 +1160,16 @@ class MakerExecutor(
 
     fun getActiveOrderForSymbolSide(symbol: String, side: OrderSide): RestingOrder? {
         val ids = activeOrderIdsBySymbol[symbol] ?: return null
-        val iter = ids.iterator()
-        while (iter.hasNext()) {
-            val id = iter.next()
+        var i = 0
+        while (i < ids.size) {
+            val id = ids[i]
             val ord = ordersByClientId[id]
             if (ord == null || !ord.state.isActive) {
-                iter.remove()
+                ids.removeAt(i)
                 continue
             }
             if (ord.side == side) return ord
+            i++
         }
         return null
     }
@@ -1013,14 +1178,15 @@ class MakerExecutor(
         val ids = activeOrderIdsBySymbol[symbol] ?: return emptyList()
         if (ids.isEmpty()) return emptyList()
         val out = ArrayList<RestingOrder>(2)
-        val iter = ids.iterator()
-        while (iter.hasNext()) {
-            val id = iter.next()
+        var i = 0
+        while (i < ids.size) {
+            val id = ids[i]
             val ord = ordersByClientId[id]
             if (ord != null && ord.state.isActive) {
                 out.add(ord)
+                i++
             } else {
-                iter.remove()
+                ids.removeAt(i)
             }
         }
         return out
@@ -1028,24 +1194,25 @@ class MakerExecutor(
 
     private fun hasActiveOrder(symbol: String): Boolean {
         val ids = activeOrderIdsBySymbol[symbol] ?: return false
-        val iter = ids.iterator()
-        while (iter.hasNext()) {
-            val ord = ordersByClientId[iter.next()]
+        var i = 0
+        while (i < ids.size) {
+            val ord = ordersByClientId[ids[i]]
             if (ord != null && ord.state.isActive) return true
-            iter.remove()
+            ids.removeAt(i)
         }
         return false
     }
 
     private fun hasActiveBuyOrder(): Boolean {
         for (ids in activeOrderIdsBySymbol.values) {
-            val iter = ids.iterator()
-            while (iter.hasNext()) {
-                val ord = ordersByClientId[iter.next()]
+            var i = 0
+            while (i < ids.size) {
+                val ord = ordersByClientId[ids[i]]
                 if (ord != null && ord.state.isActive) {
                     if (ord.side == OrderSide.BUY) return true
+                    i++
                 } else {
-                    iter.remove()
+                    ids.removeAt(i)
                 }
             }
         }
@@ -1064,8 +1231,14 @@ class MakerExecutor(
             }
             pruneTerminalOrders()
         } else {
-            val set = activeOrderIdsBySymbol.getOrPut(order.symbol) { LinkedHashSet(4) }
-            set.add(order.clientOrderId)
+            var list = activeOrderIdsBySymbol[order.symbol]
+            if (list == null) {
+                list = ArrayList(4)
+                activeOrderIdsBySymbol[order.symbol] = list
+            }
+            if (!list.contains(order.clientOrderId)) {
+                list.add(order.clientOrderId)
+            }
         }
     }
 
@@ -1086,20 +1259,23 @@ class MakerExecutor(
     }
 
     fun getActiveSlotSymbolsCount(): Int {
+        if (positions.isEmpty() && lockedOrderUsdt <= 0.0 && activeOrderIdsBySymbol.isEmpty()) return 0
+        if (lockedOrderUsdt <= 0.0) return positions.size
         slotSymbolsScratch.clear()
         for (sym in positions.keys) slotSymbolsScratch.add(sym)
         for ((sym, ids) in activeOrderIdsBySymbol) {
             if (slotSymbolsScratch.contains(sym) || ids.isEmpty()) continue
-            val iter = ids.iterator()
-            while (iter.hasNext()) {
-                val ord = ordersByClientId[iter.next()]
+            var i = 0
+            while (i < ids.size) {
+                val ord = ordersByClientId[ids[i]]
                 if (ord != null && ord.state.isActive) {
                     if (ord.side == OrderSide.BUY) {
                         slotSymbolsScratch.add(sym)
                         break
                     }
+                    i++
                 } else {
-                    iter.remove()
+                    ids.removeAt(i)
                 }
             }
         }
@@ -1147,26 +1323,44 @@ class MakerExecutor(
     ) {
         var openExposure = 0.0
         var costBasis = 0.0
-        for (pos in positions.values) {
-            val idx = SovereignConfig.symbolIndexOf(pos.symbol)
-            val mark = if (idx >= 0 && latestPrices[idx] > 0.0) latestPrices[idx] else pos.avgEntryPrice
-            val freeQty = assetBalances[pos.symbol] ?: 0.0
-            val lockedQty = lockedAssetBalances[pos.symbol] ?: 0.0
-            openExposure += (freeQty + lockedQty) * mark
-            costBasis += pos.totalCostUsdt
+        if (positions.isNotEmpty()) {
+            ensureFlatPositions()
+            val pCount = flatPositions.size
+            for (k in 0 until pCount) {
+                val pos = flatPositions[k]
+                val idx: Int
+                val freeQty: Double
+                val lockedQty: Double
+                if (k < flatPosSymIdx.size) {
+                    idx = flatPosSymIdx[k]
+                    freeQty = flatFreeAsset[k]
+                    lockedQty = flatLockedAsset[k]
+                } else {
+                    idx = SovereignConfig.symbolIndexOf(pos.symbol)
+                    freeQty = assetBalances[pos.symbol] ?: 0.0
+                    lockedQty = lockedAssetBalances[pos.symbol] ?: 0.0
+                }
+                val mark = if (idx >= 0 && latestPrices[idx] > 0.0) latestPrices[idx] else pos.avgEntryPrice
+                openExposure += (freeQty + lockedQty) * mark
+                costBasis += pos.totalCostUsdt
+            }
         }
 
         var expectedBuyEscrow = 0.0
-        for (ids in activeOrderIdsBySymbol.values) {
-            val iter = ids.iterator()
-            while (iter.hasNext()) {
-                val ord = ordersByClientId[iter.next()]
-                if (ord == null || !ord.state.isActive) {
-                    iter.remove()
-                    continue
-                }
-                if (ord.side == OrderSide.BUY) {
-                    expectedBuyEscrow += max(0.0, ord.amount - ord.filled) * ord.orderPrice
+        if (lockedOrderUsdt > 0.0) {
+            for (ids in activeOrderIdsBySymbol.values) {
+                if (ids.isEmpty()) continue
+                var i = 0
+                while (i < ids.size) {
+                    val ord = ordersByClientId[ids[i]]
+                    if (ord == null || !ord.state.isActive) {
+                        ids.removeAt(i)
+                        continue
+                    }
+                    if (ord.side == OrderSide.BUY) {
+                        expectedBuyEscrow += max(0.0, ord.amount - ord.filled) * ord.orderPrice
+                    }
+                    i++
                 }
             }
         }
@@ -1203,7 +1397,11 @@ class MakerExecutor(
         out.openPositionsCount = positions.size
         out.balanceConservationErrorUsdt = conservationErr
         out.accountingInvariantOk = conservationErr < 0.01
-        out.activeSlotCount = getActiveSlotSymbolsCount()
+        out.activeSlotCount = when {
+            positions.isEmpty() && lockedOrderUsdt <= 0.0 -> 0
+            positions.size == 1 && lockedOrderUsdt <= 0.0 -> 1
+            else -> getActiveSlotSymbolsCount()
+        }
         out.maxSlots = if (maxSlotsOverride != null && maxSlotsOverride >= 1) {
             min(3, maxSlotsOverride)
         } else {
@@ -1297,7 +1495,9 @@ class MakerExecutor(
         sigmaFastRatio: Double = 0.0004,
         isTopUp: Boolean = false,
         signalScore: Double = 0.0,
+        initialCancelAheadRatePerSec: Double = 0.0,
     ): RestingOrder? {
+        rulesBySymbol[symbol] = rules
         if (hBuy.isFinite() && hBuy >= hBuyCancelGate) return null
         if (reconciling || circuitBreakerTriggered || hasActiveOrder(symbol) || isInCancelBackoff(symbol, nowMs)) {
             return null
@@ -1356,6 +1556,7 @@ class MakerExecutor(
             bookQtyAtPrice = bookQtyAtOrderPrice,
             initialVolRatePerSec = initialVolRatePerSec,
             initialTradeSize = initialTradeSize,
+            initialCancelAheadRatePerSec = initialCancelAheadRatePerSec,
             quoteTtlMs = quoteTtlMs,
             reason = reason,
             sigmaFastRatio = sigmaFastRatio,
@@ -1372,6 +1573,7 @@ class MakerExecutor(
             slPct = slPct,
             entryAtrBps = entryAtrBps,
             signalScore = signalScore,
+            midPriceAtPlacement = 0.5 * (bestBid + bestAsk),
         )
         putOrder(order)
         totalOrdersPlaced++
@@ -1420,6 +1622,7 @@ class MakerExecutor(
         breakevenLocked: Boolean? = null,
         minLockRatio: Double? = null,
     ): RestingOrder? {
+        rulesBySymbol[symbol] = rules
         val pos = positions[symbol] ?: return null
         if (pos.quantity <= 0.0) return null
 
@@ -1473,10 +1676,19 @@ class MakerExecutor(
 
         val freeAsset = assetBalances[symbol] ?: pos.quantity
         val amount = min(freeAsset, roundToStep(pos.quantity, rules.stepSize))
-        if (amount <= 0.0) return null
+        if (amount <= 0.0 || isUnexecutableDust(symbol, pos.quantity, bestBid.takeIf { it > 0.0 } ?: pos.avgEntryPrice, rules)) {
+            if (pos.totalCostUsdt > 0.0) realizedPnlUsdt -= pos.totalCostUsdt
+            positions.remove(symbol)
+            flatPosDirty = true
+            assetBalances.remove(symbol)
+            lockedAssetBalances.remove(symbol)
+            enqueuePersist(nowMs)
+            return null
+        }
 
         assetBalances[symbol] = max(0.0, freeAsset - amount)
         lockedAssetBalances[symbol] = (lockedAssetBalances[symbol] ?: 0.0) + amount
+        flatPosDirty = true
 
         val clientOrderId = "mk-sell-${++orderSeq}-$nowMs"
         val tracked = queueTracker.createOrder(
@@ -1497,6 +1709,7 @@ class MakerExecutor(
             state = if (paperTrading) OrderLifecycleState.OPEN else OrderLifecycleState.PENDING_NEW,
             leadBreachCount = 0,
             quoteTtlMs = quoteTtlMs,
+            midPriceAtPlacement = 0.5 * (bestBid + bestAsk),
         )
         putOrder(order)
         totalOrdersPlaced++
@@ -1540,6 +1753,7 @@ class MakerExecutor(
             val releaseQty = min(lockedQty, remaining)
             lockedAssetBalances[order.symbol] = max(0.0, lockedQty - releaseQty)
             assetBalances[order.symbol] = (assetBalances[order.symbol] ?: 0.0) + releaseQty
+            flatPosDirty = true
         }
     }
 
@@ -1571,13 +1785,10 @@ class MakerExecutor(
 
         val posAfter = positions[existing.symbol]
         if (posAfter != null) {
-            val remainingNotional = max(0.0, posAfter.quantity) * max(0.0, posAfter.avgEntryPrice)
-            if (SovereignConfig.symbolIndexOf(existing.symbol) < 0 ||
-                posAfter.quantity <= 1e-8 ||
-                remainingNotional < MakerConstants.DUST_POSITION_NOTIONAL_USDT
-            ) {
+            if (isUnexecutableDust(existing.symbol, posAfter.quantity, posAfter.avgEntryPrice)) {
                 if (posAfter.totalCostUsdt > 0.0) realizedPnlUsdt -= posAfter.totalCostUsdt
                 positions.remove(existing.symbol)
+                flatPosDirty = true
                 assetBalances.remove(existing.symbol)
                 lockedAssetBalances.remove(existing.symbol)
             }
@@ -1669,21 +1880,27 @@ class MakerExecutor(
         timestampMs: Long = System.currentTimeMillis(),
         quoteTtlMs: Long = 3_500L,
     ) {
+        if (rulesBySymbol[symbol] !== rules) {
+            rulesBySymbol[symbol] = rules
+        }
         val ids = activeOrderIdsBySymbol[symbol] ?: return
         if (ids.isEmpty() || depthCount <= 0) return
         val tol = max(1e-9, rules.tickSize * 0.25)
         val bestBid = bidPrices[0]
         val bestAsk = askPrices[0]
 
-        val iter = ids.iterator()
-        while (iter.hasNext()) {
-            val id = iter.next()
+        var i = 0
+        while (i < ids.size) {
+            val id = ids[i]
             val order = ordersByClientId[id]
             if (order == null || !order.state.isActive) {
-                iter.remove()
+                ids.removeAt(i)
                 continue
             }
-            if (order.state == OrderLifecycleState.PENDING_CANCEL) continue
+            if (order.state == OrderLifecycleState.PENDING_CANCEL) {
+                i++
+                continue
+            }
             val qtyAtPrice = if (order.side == OrderSide.BUY) {
                 findBookQtyAtPrice(bidPrices, bidQtys, depthCount, order.orderPrice, rules.tickSize)
             } else {
@@ -1694,8 +1911,26 @@ class MakerExecutor(
             } else {
                 abs(order.orderPrice - bestAsk) <= tol || order.orderPrice < bestAsk
             }
+            if (order.side == OrderSide.SELL &&
+                !isAtBbo &&
+                qtyAtPrice == 0.0 &&
+                order.tracked.prevBookQtyAtPrice == 0.0 &&
+                order.tracked.qAhead == 0.0 &&
+                order.tracked.pendingTradeVol <= 0.0
+            ) {
+                i++
+                continue
+            }
+            if (abs(qtyAtPrice - order.tracked.prevBookQtyAtPrice) <= 1e-12 &&
+                order.tracked.pendingTradeVol <= 0.0 &&
+                timestampMs - order.tracked.lastBookTsMs < 50L
+            ) {
+                i++
+                continue
+            }
             val tracked = queueTracker.onBookUpdate(order.tracked, qtyAtPrice, timestampMs, quoteTtlMs, isAtBbo)
             putOrder(order.copy(tracked = tracked))
+            i++
         }
     }
 
@@ -1710,6 +1945,7 @@ class MakerExecutor(
         midPriceAtFill: Double,
         quoteTtlMs: Long = 3_500L,
     ): ExecutedTradeEvent? {
+        rulesBySymbol[symbol] = rules
         if (!paperTrading) return null
         val order = getRestingOrder(symbol) ?: return null
         if (order.state == OrderLifecycleState.PENDING_CANCEL) return null
@@ -1722,6 +1958,7 @@ class MakerExecutor(
             timestampMs = timestampMs,
             tickSize = rules.tickSize,
             quoteTtlMs = quoteTtlMs,
+            stepSize = rules.stepSize,
         )
         val remainingAfter = max(0.0, result.order.amount - result.order.filled)
         val isDustRemainder = result.fillQty > EPS &&
@@ -1795,13 +2032,14 @@ class MakerExecutor(
         assetBalances[symbol] = max(0.0, freeQty - actualSellQty)
 
         val remainingQty = pos.quantity - actualSellQty
-        val remainingNotional = max(0.0, remainingQty) * (if (walk.avgFillPrice > 0.0) walk.avgFillPrice else pos.avgEntryPrice)
-        if (SovereignConfig.symbolIndexOf(symbol) < 0 || remainingQty <= 1e-8 || remainingNotional < MakerConstants.DUST_POSITION_NOTIONAL_USDT) {
+        val refPx = if (walk.avgFillPrice > 0.0) walk.avgFillPrice else pos.avgEntryPrice
+        if (isUnexecutableDust(symbol, remainingQty, refPx)) {
             if (remainingQty > 0.0) {
                 val dustCost = max(0.0, pos.totalCostUsdt - costBasis)
                 if (dustCost > 0.0) realizedPnlUsdt -= dustCost
             }
             positions.remove(symbol)
+            flatPosDirty = true
             assetBalances.remove(symbol)
             lockedAssetBalances.remove(symbol)
             if (lockedOrderUsdt > 0.0 && !hasActiveBuyOrder()) {
@@ -1811,20 +2049,18 @@ class MakerExecutor(
             if (SovereignConfig.symbolIndexOf(symbol) >= 0) {
                 recordPostExitCooldown(symbol, timestampMs, profitRatio)
             }
-            if (reason.contains("TIME_STOP")) {
-                lastTimeStopClosedAtMs = max(lastTimeStopClosedAtMs, timestampMs)
-            }
         } else {
             positions[symbol] = pos.copy(
                 quantity = remainingQty,
                 totalCostUsdt = pos.avgEntryPrice * remainingQty,
                 exitCollarCooldownUntilMs = timestampMs + 150L,
             )
+            flatPosDirty = true
         }
 
         closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
         if (closedTrades.size > 200) closedTrades.removeAt(0)
-        updateProfitLockOnTradeClose(profitUsdt, profitRatio, timestampMs)
+        updateProfitLockOnTradeClose(symbol, profitUsdt, profitRatio, timestampMs)
         enqueuePersist(timestampMs)
 
         if (!paperTrading) {
@@ -1872,15 +2108,13 @@ class MakerExecutor(
         realizedPnlUsdt += profitUsdt
         tradeCount++
         positions.remove(symbol)
+        flatPosDirty = true
         assetBalances.remove(symbol)
         lockedAssetBalances.remove(symbol)
         recordPostExitCooldown(symbol, timestampMs, profitRatio)
-        if (reason.contains("TIME_STOP")) {
-            lastTimeStopClosedAtMs = max(lastTimeStopClosedAtMs, timestampMs)
-        }
         closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
         if (closedTrades.size > 200) closedTrades.removeAt(0)
-        updateProfitLockOnTradeClose(profitUsdt, profitRatio, timestampMs)
+        updateProfitLockOnTradeClose(symbol, profitUsdt, profitRatio, timestampMs)
         enqueuePersist(timestampMs)
 
         return ExecutedTradeEvent(
@@ -1976,6 +2210,7 @@ class MakerExecutor(
                     slBreachStartedAtMs = null,
                     exitStageStartedAtMs = null,
                 )
+                flatPosDirty = true
             } else {
                 positions[order.symbol] = ExitPositionState(
                     symbol = order.symbol,
@@ -1994,6 +2229,7 @@ class MakerExecutor(
                     trancheCount = 1,
                     lastTrancheEntryPrice = fillPrice,
                 )
+                flatPosDirty = true
             }
 
             assetBalances[order.symbol] = (assetBalances[order.symbol] ?: 0.0) + fillQty
@@ -2014,7 +2250,8 @@ class MakerExecutor(
                 totalFilledOrders++
             }
 
-            val slippageBps = if (midPriceAtFill > 0.0) ((fillPrice - midPriceAtFill) / midPriceAtFill) * 1e4 else 0.0
+            val refMid = if (order.midPriceAtPlacement > 0.0) order.midPriceAtPlacement else midPriceAtFill
+            val slippageBps = if (refMid > 0.0) ((fillPrice - refMid) / refMid) * 1e4 else 0.0
             totalSlippageBpsSum += slippageBps
             tradeCount++
             enqueuePersist(timestampMs)
@@ -2068,10 +2305,7 @@ class MakerExecutor(
         val remainingQty = existing.quantity - actualSellQty
         var isSellOrderComplete = order.state == OrderLifecycleState.FILLED || order.filled >= order.amount - EPS
         val refPx = if (fillPrice > 0.0) fillPrice else existing.avgEntryPrice
-        val remainingNotional = max(0.0, remainingQty) * refPx
-        val isDustOrUnsupported = SovereignConfig.symbolIndexOf(order.symbol) < 0 ||
-            remainingQty <= 1e-8 ||
-            remainingNotional < MakerConstants.DUST_POSITION_NOTIONAL_USDT
+        val isDustOrUnsupported = isUnexecutableDust(order.symbol, remainingQty, refPx)
 
         if (isDustOrUnsupported) {
             if (remainingQty > 0.0) {
@@ -2079,6 +2313,7 @@ class MakerExecutor(
                 if (dustCost > 0.0) realizedPnlUsdt -= dustCost
             }
             positions.remove(order.symbol)
+            flatPosDirty = true
             assetBalances.remove(order.symbol)
             lockedAssetBalances.remove(order.symbol)
             if (lockedOrderUsdt > 0.0 && !hasActiveBuyOrder()) {
@@ -2088,9 +2323,6 @@ class MakerExecutor(
             if (SovereignConfig.symbolIndexOf(order.symbol) >= 0) {
                 recordPostExitCooldown(order.symbol, timestampMs, profitRatio)
             }
-            if (order.reason.contains("TIME_STOP")) {
-                lastTimeStopClosedAtMs = max(lastTimeStopClosedAtMs, timestampMs)
-            }
             putOrder(order.copy(state = OrderLifecycleState.FILLED))
             totalFilledOrders++
             isSellOrderComplete = true
@@ -2099,6 +2331,7 @@ class MakerExecutor(
                 quantity = remainingQty,
                 totalCostUsdt = existing.avgEntryPrice * remainingQty,
             )
+            flatPosDirty = true
             if (isSellOrderComplete) {
                 val leftoverLocked = lockedAssetBalances[order.symbol] ?: 0.0
                 if (leftoverLocked > 0.0) {
@@ -2110,9 +2343,13 @@ class MakerExecutor(
             }
         }
 
+        val sellRefMid = if (order.midPriceAtPlacement > 0.0) order.midPriceAtPlacement else midPriceAtFill
+        if (sellRefMid > 0.0 && fillPrice > 0.0) {
+            totalSlippageBpsSum += ((sellRefMid - fillPrice) / sellRefMid) * 1e4
+        }
         closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
         if (closedTrades.size > 200) closedTrades.removeAt(0)
-        updateProfitLockOnTradeClose(profitUsdt, profitRatio, timestampMs)
+        updateProfitLockOnTradeClose(order.symbol, profitUsdt, profitRatio, timestampMs)
         enqueuePersist(timestampMs)
 
         return ExecutedTradeEvent(

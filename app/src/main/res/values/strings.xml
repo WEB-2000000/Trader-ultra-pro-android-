@@ -29,7 +29,7 @@
     <string name="label_conservation_delta">Conservation Δ</string>
 
     <string name="card_profit_lock_title">Profit-Lock Ratchet &amp; Kelly</string>
-    <string name="label_profit_floor">Locked Floor F_t</string>
+    <string name="label_profit_floor">Locked Floor</string>
     <string name="label_active_cushion">Cushion</string>
     <string name="label_risk_throttle">Kelly Throttle</string>
     <string name="label_slot_allocation">Active Slots</string>
@@ -66,6 +66,8 @@
     <string name="label_total_ticks">Ticks</string>
     <string name="executions_ring_title">256-Slot Primitive Execution Ring</string>
     <string name="filter_all">ALL</string>
+    <string name="filter_all_events">ALL EVENTS</string>
+    <string name="filter_executed_fills">EXECUTED FILLS</string>
     <string name="empty_executions_title">Execution Ring Buffer Empty</string>
     <string name="empty_executions_hint">Zero-allocation fills, resting bids, and adverse cancels appear here in real time.</string>
 
@@ -93,6 +95,16 @@
     <string name="action_apply_credentials">Apply &amp; Connect</string>
     <string name="action_switch_paper">Switch to Paper</string>
     <string name="action_cancel">Cancel</string>
+
+    <string name="card_shadow_kernel_title">C++20 NEON Primary Kernel</string>
+    <string name="label_shadow_parity">Parity / Mode</string>
+    <string name="label_shadow_p99">Hot-Path P99</string>
+    <string name="label_shadow_snap">Snapshot Budget</string>
+    <string name="label_shadow_tox">Max VPIN / P_tox</string>
+    <string name="label_shadow_rvga">R-VGA / Ticks</string>
+    <string name="label_shadow_delta">4-Bucket Δ</string>
+    <string name="action_shadow_mode_on">C++20 NEON Primary: ON</string>
+    <string name="action_shadow_mode_off">C++20 NEON Primary: FALLBACK</string>
 
     <string name="cd_connection_status">WebSocket connection status</string>
     <string name="cd_settings_icon">Open MEXC API settings</string>

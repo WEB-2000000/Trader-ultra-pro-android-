@@ -15,6 +15,7 @@ object MathUtils {
 
     enum class TickRoundMode { FLOOR, CEIL, NEAREST }
 
+    @JvmStatic
     fun clip(value: Double, min: Double, max: Double): Double {
         if (!value.isFinite()) return min
         return when {
@@ -24,14 +25,17 @@ object MathUtils {
         }
     }
 
+    @JvmStatic
     fun finiteOr(value: Double, fallback: Double): Double =
         if (value.isFinite()) value else fallback
 
+    @JvmStatic
     fun sigmoid(x: Double): Double {
         val clamped = clip(x, -40.0, 40.0)
         return 1.0 / (1.0 + exp(-clamped))
     }
 
+    @JvmStatic
     fun roundToTick(price: Double, tickSize: Double, mode: TickRoundMode = TickRoundMode.NEAREST): Double {
         if (!price.isFinite() || price <= 0.0) return 0.0
         val step = if (tickSize.isFinite() && tickSize > 0.0) tickSize else 0.0001
@@ -45,6 +49,7 @@ object MathUtils {
         return round(raw * 1e10) / 1e10
     }
 
+    @JvmStatic
     fun roundToStep(amount: Double, stepSize: Double): Double {
         if (!amount.isFinite() || amount <= 0.0) return 0.0
         val step = if (stepSize.isFinite() && stepSize > 0.0) stepSize else 0.000001

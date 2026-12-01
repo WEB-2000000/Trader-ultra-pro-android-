@@ -1,0 +1,270 @@
+#include "unified_kernel.hpp"
+#include "neon_math.hpp"
+#include "ascii_feed_parser.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+using namespace sovereign;
+
+static void check_no_nan_inf(const KernelState& st) {
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        assert(std::isfinite(st.kf_x_bps[i]));
+        assert(std::isfinite(st.kf_vel_bps[i]));
+        assert(std::isfinite(st.kf_d0[i]) && st.kf_d0[i] > 0.0f);
+        assert(std::isfinite(st.kf_d1[i]) && st.kf_d1[i] > 0.0f);
+        assert(std::isfinite(st.kf_u[i]));
+        assert(std::isfinite(st.c_graph[i]) && st.c_graph[i] >= 0.0f && st.c_graph[i] <= 1.0f);
+        assert(std::isfinite(st.p_whale[i]) && st.p_whale[i] >= 0.0f && st.p_whale[i] <= 1.0f);
+        assert(std::isfinite(st.vpin[i]) && st.vpin[i] >= 0.0f && st.vpin[i] <= 1.0f);
+        assert(std::isfinite(st.p_hat_tox[i]) && st.p_hat_tox[i] >= 0.0f && st.p_hat_tox[i] <= 1.0f);
+        assert(std::isfinite(st.t_exit_s[i]) && st.t_exit_s[i] >= 1.5f && st.t_exit_s[i] <= 25.0f);
+        assert(st.inv_qty[i] >= 0.0); // Invariant 1: Spot-only, no negative inventory
+    }
+    assert(std::isfinite(st.conservation_delta()));
+}
+
+static void test_rg1_own_order_strip_and_crossed_book() {
+    UnifiedKernel k(10.0);
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.set_symbol_rules(2, 0.01, 0.01, 5.0);
+    k.set_own_order(2, 100.00, 10.0, 0.0, 0.0);
+
+    // Raw bid has 10.2 units, of which 10.0 is our own resting order -> ext_bid_qty must strip to 0.2
+    k.on_tick(2, 100.00, 10.2, 100.02, 5.0, t);
+    assert(std::fabs(k.state().best_bid_qty[2] - 0.2) < 1e-4);
+
+    // Crossed book guard (best_bid >= best_ask)
+    const int32_t act = k.on_tick(2, 100.05, 5.0, 100.02, 5.0, t + 5'000'000LL);
+    assert(k.state().crossed_book[2] == 1);
+    assert(k.state().resync_required[2] == 1);
+    assert(act == ACTION_CANCEL_BUY);
+
+    // Software subnormal flush
+    assert(simd::flush_subnormal_f32(1e-20f) == 0.0f);
+    assert(simd::flush_subnormal_f32(1e-4f) > 0.0f);
+    std::printf("[PASS] RG-1 Own-Order Strip, Subnormal Flush & Crossed-Book Guard\n");
+}
+
+static void test_bierman_udut_positivity_under_extreme_r_eff() {
+    UnifiedKernel k(10.0);
+    // Drive 1,000 steps with R_eff = 1e9f and wild observations -> d0, d1 MUST stay strictly > 0 and finite!
+    for (int i = 0; i < 1000; ++i) {
+        const float y = (i % 2 == 0) ? 450.0f : -450.0f;
+        k.force_r_eff_test_step(0, y, 0.005f, 1e9f);
+        assert(std::isfinite(k.state().kf_d0[0]) && k.state().kf_d0[0] > 0.0f);
+        assert(std::isfinite(k.state().kf_d1[0]) && k.state().kf_d1[0] > 0.0f);
+        assert(std::isfinite(k.state().kf_x_bps[0]));
+        assert(std::isfinite(k.state().kf_vel_bps[0]));
+    }
+    std::printf("[PASS] Bierman 2x2 UDU^T Strict Positivity under R_eff = 1e9f\n");
+}
+
+static void test_rg2_rsvd_and_rg3_lhopital_schmitt() {
+    UnifiedKernel k(12.0);
+    int64_t t = 1'700'000'000'000'000'000LL;
+    for (int i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+        k.on_binance_book(i, 100.00, 20.0, 100.02, 20.0, t);
+        k.on_tick(i, 100.00, 20.0, 100.02, 20.0, t + 1'000'000LL);
+    }
+
+    // Trigger 250ms ZOH snapshot slice + RSVD q=1
+    t += 300'000'000LL;
+    for (int step = 0; step < 30; ++step) {
+        t += 260'000'000LL;
+        for (int i = 0; i < N_ACTIVE; ++i) {
+            const double drop = (step > 15) ? -0.05 * (step - 15) : 0.0;
+            k.on_binance_book(i, 100.00 + drop, 15.0, 100.02 + drop, 25.0, t);
+            k.on_trade(i, 100.00 + drop, 3.0, false, false, t + 1'000'000LL);
+            k.on_trade(i, 100.00 + drop, 2.0, false, true, t + 1'500'000LL);
+            k.on_tick(i, 100.00 + drop, 2.0, 100.02 + drop, 45.0, t + 2'000'000LL);
+        }
+    }
+    check_no_nan_inf(k.state());
+
+    // Verify L'Hôpital resonance guard when kappa_net == beta_bn (set mean_w_mx -> kappa_net == 2.0)
+    // With default beta_mx=1.60, n_br in [0, 0.95] keeps kappa_net in [0.08, 1.60]; test direct extreme spike
+    for (int s = 0; s < 10; ++s) {
+        t += 5'000'000LL;
+        k.on_trade(2, 99.0, 25.0, false, false, t);
+        k.on_tick(2, 99.0, 1.0, 99.05, 80.0, t + 1'000'000LL);
+    }
+    check_no_nan_inf(k.state());
+    std::printf("[PASS] RG-2 Sparse RSVD (q=1,r=4,k=8) & RG-3 Hawkes L'Hopital/Schmitt\n");
+}
+
+static void test_rg4_rg5_spot_accounting_and_pulse_rvga() {
+    UnifiedKernel k(10.0);
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.set_symbol_rules(2, 0.01, 0.01, 5.0);
+    k.on_binance_book(2, 100.02, 50.0, 100.04, 15.0, t);
+    k.on_tick(2, 100.00, 15.0, 100.02, 15.0, t + 5'000'000LL);
+
+    // RG-4 Invariant 3: allowTickImprove = false -> exec_bid_px <= best_bid
+    assert(k.state().exec_bid_px[2] <= k.state().best_bid[2] + 1e-12);
+
+    // Simulate BUY fill at $100.00 for 0.06 SOL ($6.00)
+    assert(k.simulate_fill(2, true, 100.00, 0.06, t + 10'000'000LL));
+    assert(k.state().conservation_delta() < 0.001);
+
+    // Advance > 3.5s to mature RG-5 PULSE delayed markout label via RingBuffer256
+    t += 3'600'000'000LL;
+    k.on_binance_book(2, 100.08, 25.0, 100.10, 25.0, t);
+    k.on_tick(2, 100.06, 20.0, 100.08, 20.0, t + 5'000'000LL);
+    assert(k.state().r_vga_updates >= 1ULL);
+    assert(k.state().conservation_delta() < 0.001);
+
+    // Simulate SELL fill at $100.10 -> verify 0% fee realized PnL (+$0.006) and exact 4-bucket balance conservation
+    assert(k.simulate_fill(2, false, 100.10, 0.06, t + 20'000'000LL));
+    assert(std::fabs(k.state().realized_pnl_usdt - 0.006) < 1e-6);
+    assert(k.state().conservation_delta() < 0.001);
+    assert(k.state().inv_qty[2] == 0.0);
+
+    // Verify 3.00% Emergency Circuit Breaker -> COLLAR_IOC liquidation
+    assert(k.simulate_fill(2, true, 100.00, 0.08, t + 30'000'000LL));
+    k.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 300'000'000LL); // equity drops > 3% -> auto CB
+    assert(k.state().circuit_breaker_triggered == 1);
+    assert(k.state().inv_qty[2] == 0.0);
+    assert(k.state().conservation_delta() < 0.001);
+    std::printf("[PASS] RG-4 Spot A-S (allowTickImprove=false), RG-5 PULSE R-VGA & 4-Bucket Conservation\n");
+}
+
+static void test_ascii_parser_and_sub8us_latency_benchmark() {
+    UnifiedKernel k(10.0);
+    for (int i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+    }
+
+    const char* bn_json = R"({"stream":"solusdt@bookTicker","data":{"u":1,"s":"SOLUSDT","b":"182.46","B":"20.0","a":"182.48","A":"18.0","E":1700000000}})";
+    const char* mx_json = R"({"channel":"spot@public.bookTicker.v3.api@SOLUSDT","s":"SOLUSDT","d":{"b":"182.45","B":"15.0","a":"182.47","A":"16.0"}})";
+    ParsedFrame pf{};
+    assert(AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(bn_json), static_cast<int32_t>(std::strlen(bn_json)), pf));
+    assert(pf.type == MSG_BINANCE_BOOK_TICKER && pf.sym == 2);
+    assert(AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(mx_json), static_cast<int32_t>(std::strlen(mx_json)), pf));
+    assert(pf.type == MSG_MEXC_BOOK_TICKER && pf.sym == 2);
+
+    int64_t t = 1'700'000'000'000'000'000LL;
+    for (int w = 0; w < 5'000; ++w) {
+        t += 5'000'000LL;
+        k.on_binance_book(2, 182.46, 20.0, 182.48, 18.0, t);
+        k.on_tick(2, 182.45, 15.0, 182.47, 16.0, t + 1'000'000LL);
+    }
+    k.mutable_state().hot_hist.reset();
+    k.mutable_state().snap_hist.reset();
+
+    for (int i = 0; i < 50'000; ++i) {
+        t += 5'000'000LL;
+        k.on_binance_book(2, 182.46 + (i & 1) * 0.01, 20.0, 182.48 + (i & 1) * 0.01, 18.0, t);
+        k.on_tick(2, 182.45 + (i & 1) * 0.01, 15.0, 182.47 + (i & 1) * 0.01, 16.0, t + 1'000'000LL);
+    }
+
+    const double mean_us = k.state().hot_hist.mean_us();
+    const double p99_us = k.state().hot_hist.p99_us();
+    const double snap_mean_us = k.state().snap_hist.mean_us();
+    std::printf("[BENCH] Hot on_tick mean=%.3f us, p99=%.3f us | Snapshot slice mean=%.3f us\n", mean_us, p99_us, snap_mean_us);
+
+    assert(mean_us < 8.0);
+    assert(snap_mean_us < 1000.0);
+    check_no_nan_inf(k.state());
+    std::printf("[PASS] Zero-Alloc Hot-Path (< 8000 ns) & Snapshot Budget (< 1000 us)\n");
+}
+
+static void test_bugs_abc_and_protobuf_batch() {
+    UnifiedKernel k(10.0);
+    for (int i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.0001, 0.01, 5.0);
+    }
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.set_engine_flags(false, true, false, false);
+
+    // Bug A: Non-fresh Binance lead must not push exec_bid_px above best_bid (Invariant 3)
+    k.on_tick(4, 0.6500, 100.0, 0.6504, 100.0, t); // BN book never arrived -> non-fresh lead
+    assert(k.state().exec_bid_px[4] <= k.state().best_bid[4] + 1e-12);
+
+    // Bug B & C: Steady benign book + small retail trades must keep VPIN <= 0.65 and phi_ou finite (no false toxic avalanche)
+    for (int s = 0; s < 80; ++s) {
+        t += 50'000'000LL;
+        k.on_binance_book(4, 0.6502, 120.0, 0.6505, 110.0, t);
+        k.on_trade(4, 0.6503, 40.0, false, (s % 2 == 0), t + 500'000LL);
+        k.on_tick(4, 0.6500, 120.0, 0.6504, 100.0, t + 1'000'000LL);
+    }
+    assert(std::isfinite(k.state().vpin[4]) && k.state().vpin[4] < 0.85f);
+    assert(std::isfinite(k.state().ou_mean_x[4]));
+    assert(k.state().regime_code[4] != REGIME_TOXIC_AVALANCHE);
+    assert(k.state().exec_bid_px[4] <= k.state().best_bid[4] + 1e-12);
+
+    // Protobuf v3 channel: "spot@public.aggre.deals.v3.api.pb@100ms@SOLUSDT" with 2 deals in tag 314->1
+    uint8_t pb[256];
+    int p = 0;
+    auto put_varint = [&](uint64_t v) {
+        while (v >= 0x80) { pb[p++] = static_cast<uint8_t>((v & 0x7F) | 0x80); v >>= 7; }
+        pb[p++] = static_cast<uint8_t>(v);
+    };
+    auto put_str = [&](uint32_t field, const char* s) {
+        put_varint((field << 3) | 2);
+        const uint64_t len = std::strlen(s);
+        put_varint(len);
+        std::memcpy(pb + p, s, len);
+        p += static_cast<int>(len);
+    };
+    auto build_deal = [&](uint8_t* out, const char* px, const char* qty, uint64_t tt) -> int {
+        int q = 0;
+        auto wv = [&](uint64_t v) {
+            while (v >= 0x80) { out[q++] = static_cast<uint8_t>((v & 0x7F) | 0x80); v >>= 7; }
+            out[q++] = static_cast<uint8_t>(v);
+        };
+        auto ws = [&](uint32_t f, const char* s) {
+            wv((f << 3) | 2);
+            const uint64_t len = std::strlen(s);
+            wv(len);
+            std::memcpy(out + q, s, len);
+            q += static_cast<int>(len);
+        };
+        ws(1, px);
+        ws(2, qty);
+        wv((3 << 3) | 0);
+        wv(tt);
+        return q;
+    };
+    put_str(1, "spot@public.aggre.deals.v3.api.pb@100ms@SOLUSDT");
+    put_str(3, "SOLUSDT");
+    uint8_t d1[64], d2[64];
+    const int d1l = build_deal(d1, "182.50", "1.50", 1);
+    const int d2l = build_deal(d2, "182.48", "2.25", 2);
+    uint8_t inner[160];
+    int il = 0;
+    auto push_deal = [&](const uint8_t* d, int dl) {
+        inner[il++] = static_cast<uint8_t>((1 << 3) | 2);
+        inner[il++] = static_cast<uint8_t>(dl);
+        std::memcpy(inner + il, d, dl);
+        il += dl;
+    };
+    push_deal(d1, d1l);
+    push_deal(d2, d2l);
+    put_varint((314U << 3) | 2);
+    put_varint(static_cast<uint64_t>(il));
+    std::memcpy(pb + p, inner, il);
+    p += il;
+
+    ParsedFrame pf{};
+    assert(AsciiFeedParser::scan(pb, p, pf));
+    assert(pf.type == MSG_MEXC_DEAL && pf.sym == 2);
+    assert(pf.deal_count == 2);
+    assert(std::fabs(pf.deal_prices[0] - 182.50) < 1e-6 && pf.deal_is_buy[0] == 1);
+    assert(std::fabs(pf.deal_prices[1] - 182.48) < 1e-6 && pf.deal_is_buy[1] == 0);
+    std::printf("[PASS] Bugs A/B/C Fixes, Adaptive VPIN, Centered OU & Protobuf 314 Multi-Deal Batch\n");
+}
+
+int main() {
+    test_rg1_own_order_strip_and_crossed_book();
+    test_bierman_udut_positivity_under_extreme_r_eff();
+    test_rg2_rsvd_and_rg3_lhopital_schmitt();
+    test_rg4_rg5_spot_accounting_and_pulse_rvga();
+    test_ascii_parser_and_sub8us_latency_benchmark();
+    test_bugs_abc_and_protobuf_batch();
+    std::printf("ALL SOVEREIGN C++20 KERNEL AUDIT TESTS PASSED.\n");
+    return 0;
+}

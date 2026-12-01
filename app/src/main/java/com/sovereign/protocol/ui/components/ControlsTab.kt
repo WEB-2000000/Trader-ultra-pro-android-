@@ -48,6 +48,7 @@ fun ControlsTab(
     snapshot: EngineSnapshot,
     onToggleHalt: (Boolean) -> Unit,
     onToggleForceTrade: (Boolean) -> Unit,
+    onToggleShadowMode: (Boolean) -> Unit,
     onRecalibrateBrain: () -> Unit,
     onClearQuarantines: () -> Unit,
     onResetCapital: () -> Unit,
@@ -60,11 +61,11 @@ fun ControlsTab(
         modifier = modifier
             .fillMaxSize()
             .testTag("controls_tab"),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // Engine & Safety Controls Card
-        item(key = "operator_controls_card") {
+        item(key = "operator_controls_card", contentType = "controls") {
             GlassCard(modifier = Modifier.testTag("operator_controls_card")) {
                 CardSectionHeader(
                     title = stringResource(R.string.controls_engine_title),
@@ -193,6 +194,64 @@ fun ControlsTab(
                     }
                 }
 
+                Spacer(Modifier.height(10.dp))
+
+                // C++20 NEON Shadow Mode Toggle
+                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                            Text(
+                                text = stringResource(
+                                    if (snapshot.shadowKernel.shadowEnabled) R.string.action_shadow_mode_on
+                                    else R.string.action_shadow_mode_off
+                                ),
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = InterFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    textDirection = TextDirection.Ltr,
+                                ),
+                                color = SovereignColors.TextPrimary,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (snapshot.shadowKernel.nativeLoaded) {
+                                    "Runs C++20 ARM64 NEON RG-1..RG-5 vertically as Primary Hot-Path Kernel"
+                                } else {
+                                    "Native NDK kernel inactive in host JVM environment"
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = InterFamily,
+                                    fontSize = 12.sp,
+                                    textDirection = TextDirection.Ltr,
+                                ),
+                                color = SovereignColors.TextSecondary,
+                            )
+                        }
+                        Switch(
+                            checked = snapshot.shadowKernel.shadowEnabled,
+                            enabled = snapshot.shadowKernel.nativeLoaded,
+                            onCheckedChange = onToggleShadowMode,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.White,
+                                checkedTrackColor = SovereignColors.Emerald,
+                                checkedBorderColor = SovereignColors.EmeraldBright.copy(alpha = 0.6f),
+                                uncheckedThumbColor = SovereignColors.TextMuted,
+                                uncheckedTrackColor = SovereignColors.SwitchTrackOff,
+                                uncheckedBorderColor = SovereignColors.BorderSubtle,
+                                disabledCheckedThumbColor = SovereignColors.TextMuted,
+                                disabledCheckedTrackColor = SovereignColors.SwitchTrackOff,
+                                disabledUncheckedThumbColor = SovereignColors.TextMuted.copy(alpha = 0.6f),
+                                disabledUncheckedTrackColor = SovereignColors.SwitchTrackOff.copy(alpha = 0.6f),
+                            ),
+                            modifier = Modifier.testTag("shadow_mode_switch"),
+                        )
+                    }
+                }
+
                 Spacer(Modifier.height(14.dp))
                 SubtleDivider()
                 Spacer(Modifier.height(14.dp))
@@ -299,7 +358,7 @@ fun ControlsTab(
         }
 
         // 10-Criteria Live Capital Readiness Gate Checklist
-        item(key = "readiness_gate_card") {
+        item(key = "readiness_gate_card", contentType = "readiness") {
             val r = snapshot.readiness
             val c = r.criteria
             GlassCard(

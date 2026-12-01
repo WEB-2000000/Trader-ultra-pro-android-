@@ -45,8 +45,9 @@ class TimedWindowRingBank(
 
     fun sumWithinWindow(slot: Int, nowMs: Long, windowMs: Long): Double {
         if (slot < 0 || slot >= slotCount) return 0.0
-        val base = slot * capPerSlot
         var c = counts[slot]
+        if (c == 0) return 0.0
+        val base = slot * capPerSlot
         var h = heads[slot]
         var sum = runningSums[slot]
         while (c > 0) {
@@ -202,6 +203,7 @@ class OfiAndSpoofBank(
 
     private val addedBidRing = TimedWindowRingBank(count, 512)
     private val canceledBidRing = TimedWindowRingBank(count, 512)
+    private val canceledBidQtyRing = TimedWindowRingBank(count, 512)
     private val executedBuyRing = TimedWindowRingBank(count, 512)
 
     private val recentSellMatchPrice = DoubleArray(count)
@@ -228,6 +230,7 @@ class OfiAndSpoofBank(
     val spoofBlocked = BooleanArray(count)
     val l2WallDwellMs = LongArray(count)
     val avgDepth = DoubleArray(count)
+    val bidCancelRateQty = DoubleArray(count)
 
     fun onTrade(idx: Int, isBuy: Boolean, price: Double, qty: Double, timestampMs: Long) {
         if (idx < 0 || idx >= count || !price.isFinite() || price <= 0.0 || !qty.isFinite() || qty <= 0.0) return
@@ -338,6 +341,7 @@ class OfiAndSpoofBank(
                     val cancelNotional = cancelQty * pb1P
                     tickCanceledNotional += cancelNotional
                     canceledBidRing.push(idx, nowMs, cancelNotional)
+                    canceledBidQtyRing.push(idx, nowMs, cancelQty)
                 }
             }
 
@@ -346,16 +350,18 @@ class OfiAndSpoofBank(
                 tickAddedNotional += addNotional2
                 addedBidRing.push(idx, nowMs, addNotional2)
             } else if (dwB2 < 0.0 && pb2P > 0.0 && !bid2BecameBid1) {
-                val cancelNotional2 = -dwB2 * pb2P
+                val cancelQty2 = -dwB2
+                val cancelNotional2 = cancelQty2 * pb2P
                 tickCanceledNotional += cancelNotional2
                 canceledBidRing.push(idx, nowMs, cancelNotional2)
+                canceledBidQtyRing.push(idx, nowMs, cancelQty2)
             }
 
-            if (tickAddedNotional > 1.5 * rollingL12DepthNotional) {
+            if (tickAddedNotional > 3.0 * rollingL12DepthNotional) {
                 lastBidAddTsMs[idx] = nowMs
                 hadTradeSinceLastAdd[idx] = false
             }
-            if (tickCanceledNotional > 1.5 * rollingL12DepthNotional &&
+            if (tickCanceledNotional > 3.0 * rollingL12DepthNotional &&
                 lastBidAddTsMs[idx] > 0L &&
                 nowMs - lastBidAddTsMs[idx] < 350L &&
                 !hadTradeSinceLastAdd[idx]
@@ -366,9 +372,11 @@ class OfiAndSpoofBank(
 
         val addedBid = addedBidRing.sumWithinWindow(idx, nowMs, spoofWindowMs)
         val canceledBid = canceledBidRing.sumWithinWindow(idx, nowMs, spoofWindowMs)
+        val canceledBidQty = canceledBidQtyRing.sumWithinWindow(idx, nowMs, spoofWindowMs)
         val executedBuy = executedBuyRing.sumWithinWindow(idx, nowMs, spoofWindowMs)
+        bidCancelRateQty[idx] = canceledBidQty / max(0.1, spoofWindowMs / 1000.0)
 
-        val highChurnVsDepth = rollingL12DepthNotional > EPS && canceledBid > 2.5 * rollingL12DepthNotional
+        val highChurnVsDepth = rollingL12DepthNotional > EPS && canceledBid > 4.5 * rollingL12DepthNotional
         val fastCancelWindowActive = lastFastCancelAtMs[idx] > 0L && nowMs - lastFastCancelAtMs[idx] <= spoofWindowMs
 
         if (bid2Price > 0.0 && bid2Qty > 0.0) {
@@ -381,7 +389,7 @@ class OfiAndSpoofBank(
                     val dwell = nowMs - l2WallAppearedAtMs[idx]
                     val hadSellTrade = nowMs - recentSellMatchTs[idx] <= 250L && recentSellMatchQty[idx] > 0.0
                     val wallNotional = (l2WallQty[idx] - bid2Qty) * bid2Price
-                    if (dwell < minWallDwellMs && !hadSellTrade && wallNotional > 2.0 * rollingL12DepthNotional) {
+                    if (dwell < minWallDwellMs && !hadSellTrade && wallNotional > 3.0 * rollingL12DepthNotional) {
                         shortDwellSpoofUntilMs[idx] = nowMs + spoofWindowMs
                     }
                     l2WallAppearedAtMs[idx] = nowMs
@@ -391,7 +399,7 @@ class OfiAndSpoofBank(
                 val dwell = nowMs - l2WallAppearedAtMs[idx]
                 val hadSellTrade = nowMs - recentSellMatchTs[idx] <= 250L && recentSellMatchQty[idx] > 0.0
                 val wallNotional = l2WallQty[idx] * l2WallPrice[idx]
-                if (l2WallQty[idx] > bid1Qty * 1.5 && dwell < minWallDwellMs && !hadSellTrade && wallNotional > 2.0 * rollingL12DepthNotional) {
+                if (l2WallQty[idx] > bid1Qty * 1.5 && dwell < minWallDwellMs && !hadSellTrade && wallNotional > 3.0 * rollingL12DepthNotional) {
                     shortDwellSpoofUntilMs[idx] = nowMs + spoofWindowMs
                 }
                 l2WallPrice[idx] = bid2Price
@@ -404,14 +412,16 @@ class OfiAndSpoofBank(
         l2WallDwellMs[idx] = dwellMs
 
         val rawNorm = rOfi / (nextAvgDepth + EPS)
-        val normOfi = 3.0 * tanh(rawNorm / 3.0)
+        val rx = rawNorm / 3.0
+        val normOfi = 3.0 * fastTanhMicro(rx)
         val nextEmaRaw = lambdaOfi * normOfi + (1.0 - lambdaOfi) * ofiEmaRaw[idx]
 
         var spScore = 0.0
         if (highChurnVsDepth && fastCancelWindowActive && addedBid > EPS) {
             val cancelRatio = canceledBid / (addedBid + EPS)
             val execRatio = if (canceledBid > EPS) min(1.0, executedBuy / (canceledBid + EPS)) else 0.0
-            spScore = clip(cancelRatio * (1.0 - execRatio), 0.0, 1.0)
+            val churnIntensity = clip(canceledBid / (6.0 * rollingL12DepthNotional + EPS), 0.35, 1.0)
+            spScore = clip(max(0.0, cancelRatio - 0.10) * (1.0 - execRatio) * churnIntensity, 0.0, 1.0)
         }
 
         val shortL2Active = nowMs < shortDwellSpoofUntilMs[idx] && highChurnVsDepth
@@ -445,16 +455,35 @@ class OfiAndSpoofBank(
         ofiEma[idx] = 0.0
         spoofScore[idx] = 0.0
         spoofBlocked[idx] = false
+        bidCancelRateQty[idx] = 0.0
         lastBidAddTsMs[idx] = 0L
         lastFastCancelAtMs[idx] = 0L
         hadTradeSinceLastAdd[idx] = false
         addedBidRing.clearSlot(idx)
         canceledBidRing.clearSlot(idx)
+        canceledBidQtyRing.clearSlot(idx)
         executedBuyRing.clearSlot(idx)
         l2WallPrice[idx] = 0.0
         l2WallQty[idx] = 0.0
         l2WallAppearedAtMs[idx] = 0L
         shortDwellSpoofUntilMs[idx] = 0L
+    }
+
+    private fun fastTanhMicro(x: Double): Double {
+        if (x == 0.0) return 0.0
+        if (x >= 4.97) return 1.0
+        if (x <= -4.97) return -1.0
+        if (x > 3.2) {
+            val e = exp(-2.0 * x)
+            return (1.0 - e) / (1.0 + e)
+        }
+        if (x < -3.2) {
+            val e = exp(2.0 * x)
+            return (e - 1.0) / (e + 1.0)
+        }
+        val x2 = x * x
+        return (x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))) /
+            (135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2)))
     }
 }
 
@@ -517,29 +546,34 @@ class BivariateHawkesBank(
         tradeCount[idx] += 1
     }
 
-    fun getLambdaBuy(idx: Int, nowMs: Long): Double {
-        val decay = decayAt(idx, nowMs)
-        return muB + rBb[idx] * decay + rSb[idx] * decay
-    }
+    fun getLambdaBuyFromDecay(idx: Int, decay: Double): Double =
+        muB + rBb[idx] * decay + rSb[idx] * decay
 
-    fun getLambdaSell(idx: Int, nowMs: Long): Double {
-        val decay = decayAt(idx, nowMs)
-        return muS + rSs[idx] * decay + rBs[idx] * decay
-    }
+    fun getLambdaSellFromDecay(idx: Int, decay: Double): Double =
+        muS + rSs[idx] * decay + rBs[idx] * decay
 
-    fun getTotalIntensity(idx: Int, nowMs: Long): Double =
-        getLambdaBuy(idx, nowMs) + getLambdaSell(idx, nowMs)
+    fun getLambdaBuy(idx: Int, nowMs: Long): Double =
+        getLambdaBuyFromDecay(idx, decayAt(idx, nowMs))
+
+    fun getLambdaSell(idx: Int, nowMs: Long): Double =
+        getLambdaSellFromDecay(idx, decayAt(idx, nowMs))
+
+    fun getTotalIntensity(idx: Int, nowMs: Long): Double {
+        val d = decayAt(idx, nowMs)
+        return getLambdaBuyFromDecay(idx, d) + getLambdaSellFromDecay(idx, d)
+    }
 
     fun getHRatio(idx: Int, nowMs: Long): Double {
-        val lb = getLambdaBuy(idx, nowMs)
-        val ls = getLambdaSell(idx, nowMs)
+        val d = decayAt(idx, nowMs)
+        val lb = getLambdaBuyFromDecay(idx, d)
+        val ls = getLambdaSellFromDecay(idx, d)
         val tot = lb + ls
         return if (tot > EPS) clip((lb - ls) / tot, -1.0, 1.0) else 0.0
     }
 
     fun getTradeCount(idx: Int): Int = tradeCount[idx]
 
-    private fun decayAt(idx: Int, nowMs: Long): Double {
+    fun decayAt(idx: Int, nowMs: Long): Double {
         val prevTs = lastEventTsMs[idx]
         if (prevTs <= 0L || nowMs <= prevTs) return 1.0
         val dtSec = (nowMs - prevTs) / 1000.0
@@ -569,8 +603,11 @@ class KalmanVelocityBank(
     private val qVelPerSec: Double = 4e-6,
 ) {
     val logPrice = DoubleArray(count)
+    val lastObsLogPrice = DoubleArray(count)
+    private val lastObsMicroPrice = DoubleArray(count)
     val velocity = DoubleArray(count)
     val velocityDelta = DoubleArray(count)
+    val velocityZ = DoubleArray(count)
     private val p00 = DoubleArray(count) { 1e-4 }
     private val p01 = DoubleArray(count)
     private val p10 = DoubleArray(count)
@@ -581,11 +618,19 @@ class KalmanVelocityBank(
 
     fun update(slot: Int, microPrice: Double, timestampMs: Long) {
         if (slot < 0 || slot >= count || !microPrice.isFinite() || microPrice <= 0.0 || timestampMs <= 0L) return
-        val y = ln(microPrice)
+        val y = if (microPrice == lastObsMicroPrice[slot]) {
+            lastObsLogPrice[slot]
+        } else {
+            val l = ln(microPrice)
+            lastObsMicroPrice[slot] = microPrice
+            lastObsLogPrice[slot] = l
+            l
+        }
         if (updatesCount[slot] == 0) {
             logPrice[slot] = y
             velocity[slot] = 0.0
             velocityDelta[slot] = 0.0
+            velocityZ[slot] = 0.0
             lastTsMs[slot] = timestampMs
             updatesCount[slot] = 1
             return
@@ -627,7 +672,9 @@ class KalmanVelocityBank(
         p00[slot] = max(1e-12, (1.0 - k0) * pp00)
         p01[slot] = (1.0 - k0) * pp01
         p10[slot] = pp10 - k1 * pp00
-        p11[slot] = max(1e-12, pp11 - k1 * pp01)
+        val nextP11 = max(1e-12, pp11 - k1 * pp01)
+        p11[slot] = nextP11
+        velocityZ[slot] = nextV / (sqrt(nextP11) + EPS)
 
         lastTsMs[slot] = max(lastTsMs[slot], timestampMs)
         lastInnovation[slot] = r
@@ -641,15 +688,15 @@ class KalmanVelocityBank(
 
     fun getVelocityStd(slot: Int): Double = sqrt(max(1e-12, p11[slot]))
 
-    fun getVelocityZScore(slot: Int): Double {
-        if (updatesCount[slot] < 2) return 0.0
-        return velocity[slot] / (getVelocityStd(slot) + EPS)
-    }
+    fun getVelocityZScore(slot: Int): Double = if (updatesCount[slot] < 2) 0.0 else velocityZ[slot]
 
     fun reset(slot: Int) {
         logPrice[slot] = 0.0
+        lastObsLogPrice[slot] = 0.0
+        lastObsMicroPrice[slot] = 0.0
         velocity[slot] = 0.0
         velocityDelta[slot] = 0.0
+        velocityZ[slot] = 0.0
         p00[slot] = 1e-4
         p01[slot] = 0.0
         p10[slot] = 0.0

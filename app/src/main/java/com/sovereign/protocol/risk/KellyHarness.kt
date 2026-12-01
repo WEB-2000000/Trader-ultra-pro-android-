@@ -271,6 +271,24 @@ object KellyMath {
         )
     }
 
+    private fun fastTanhKelly(x: Double): Double {
+        if (x == 0.0) return 0.0
+        if (x >= 4.97) return 1.0
+        if (x <= -4.97) return -1.0
+        if (x > 3.2) {
+            val e = exp(-2.0 * x)
+            return (1.0 - e) / (1.0 + e)
+        }
+        if (x < -3.2) {
+            val e = exp(2.0 * x)
+            return (e - 1.0) / (e + 1.0)
+        }
+        val x2 = x * x
+        val num = x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
+        val den = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2))
+        return num / den
+    }
+
     fun computeDualHorizonControlInto(
         equityUsdt: Double,
         peakEquityUsdt: Double,
@@ -294,8 +312,8 @@ object KellyMath {
         val cbCushionUsdt = max(0.0, equity - (1.0 - ddRatio) * peak)
         val activeCushionUsdt = min(lockCushionUsdt, cbCushionUsdt)
         val normalizedLockRatio = lockCushionUsdt / max(ddRatio * equity, 1e-9)
-        val tauLock = tanh(lockCushionUsdt / max(0.015 * equity, 1e-9))
-        val streakDamping = exp(-0.25 * streak)
+        val tauLock = fastTanhKelly(lockCushionUsdt / max(0.015 * equity, 1e-9))
+        val streakDamping = if (streak == 0) 1.0 else exp(-0.25 * streak)
 
         var rollEdgeBoost = 0.0
         if (closedTrades.isNotEmpty()) {
@@ -332,11 +350,15 @@ object KellyMath {
             }
         }
 
-        val baseVelocity = 1.0 +
-            0.45 *
-            tanh(max(0.0, normalizedLockRatio - 1.0)) *
-            max(0.0, 1.0 - 1.5 * unc) *
-            clip(0.5 + 0.5 * edge, 0.0, 1.0)
+        val baseVelocity = if (normalizedLockRatio > 1.0 && unc < 0.6666666666666666 && edge > -1.0) {
+            1.0 +
+                0.45 *
+                fastTanhKelly(normalizedLockRatio - 1.0) *
+                max(0.0, 1.0 - 1.5 * unc) *
+                clip(0.5 + 0.5 * edge, 0.0, 1.0)
+        } else {
+            1.0
+        }
         val velocityMultiplier = clip(baseVelocity + rollEdgeBoost, 1.0, 1.45)
 
         val curDrawdownRatio = if (peak > 0.0) max(0.0, (peak - equity) / peak) else 0.0

@@ -5,6 +5,7 @@ import com.sovereign.protocol.core.MathUtils.EPS
 import com.sovereign.protocol.core.MathUtils.SQRT2
 import com.sovereign.protocol.core.MathUtils.computeTickSizeBps
 import com.sovereign.protocol.core.MathUtils.erfcApprox
+import com.sovereign.protocol.core.MathUtils.roundToStep
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.max
@@ -102,12 +103,15 @@ object QueueEstimatorMath {
         ewmaTradeSize: Double,
         tauRemSec: Double,
         isAtBbo: Boolean,
+        leadMomentumRate: Double = 0.0,
     ): Double {
         if (!isAtBbo) return 0.0
         val qA = max(0.0, qAhead)
         if (qA <= EPS) return 1.0
         val tauRem = max(0.05, tauRemSec)
-        val muDrain = max(0.0, ewmaAggressorRate) + 0.5 * max(0.0, ewmaCancelAheadRate)
+        val muDrain = max(0.0, ewmaAggressorRate) +
+            0.65 * max(0.0, ewmaCancelAheadRate) +
+            max(0.0, leadMomentumRate)
         if (muDrain <= EPS) return 0.0
         val meanDrain = muDrain * tauRem
         val qTrade = max(1e-8, ewmaTradeSize)
@@ -130,6 +134,7 @@ object QueueEstimatorMath {
         entryHorizonMs: Long = quoteTtlMs,
         minFillProb: Double = 0.35,
         forceTickImprovement: Boolean = false,
+        leadMomentumRate: Double = 0.0,
     ): PreEntryQueueGateResult {
         val tickBps = computeTickSizeBps(tickSize, bestBid)
         if (!tickBps.isFinite() || tickBps > QueueEstimatorConstants.MAX_TICK_SIZE_BPS) {
@@ -161,7 +166,7 @@ object QueueEstimatorMath {
         }
 
         val qAhead = max(0.0, bookQtyAtBestBid)
-        val volRate = max(0.0, ewmaAggressorRate) + max(0.0, ewmaCancelAheadRate)
+        val volRate = max(0.0, ewmaAggressorRate) + max(0.0, ewmaCancelAheadRate) + max(0.0, leadMomentumRate)
         val expectedTimeToFillSec = max(0.5, qAhead / max(0.05, volRate))
 
         val pFillB1 = computeFillProbability(
@@ -171,6 +176,7 @@ object QueueEstimatorMath {
             ewmaTradeSize = ewmaTradeSize,
             tauRemSec = tauSec,
             isAtBbo = true,
+            leadMomentumRate = leadMomentumRate,
         )
 
         if (pFillB1 >= minProb) {
@@ -185,7 +191,9 @@ object QueueEstimatorMath {
         }
 
         // Quiet-market patience at bestBid (never tick-jump)
-        if (expectedTimeToFillSec <= tauSec * 1.25 && microPrice > bestBid) {
+        if ((expectedTimeToFillSec <= tauSec * 2.5 && microPrice > bestBid) ||
+            (leadMomentumRate > 0.0 && pFillB1 >= minProb * 0.70 && microPrice >= bestBid)
+        ) {
             return PreEntryQueueGateResult(
                 approved = true,
                 orderPrice = bestBid,
@@ -203,12 +211,7 @@ object QueueEstimatorMath {
             fillProbability = pFillB1,
             expectedTimeToFillSec = expectedTimeToFillSec,
             tickImproved = false,
-            reason = String.format(
-                java.util.Locale.US,
-                "LOW_QUEUE_FILL_PROB (P_fill=%.2f < %.2f)",
-                pFillB1,
-                minProb,
-            ),
+            reason = "LOW_QUEUE_FILL_PROB",
         )
     }
 
@@ -258,15 +261,23 @@ object QueueEstimatorMath {
             isAtBbo = isAtBbo,
         )
 
-        if (orderAgeMs > 0.5 * quoteTtlMs && (pFill < 0.20 || !isAtBbo)) {
+        val movedTwoTicksUp = order.side == OrderSide.BUY &&
+            tickSize > 0.0 &&
+            (bestBid - order.orderPrice) >= (tickSize * 2.0 - tol)
+
+        if (movedTwoTicksUp && orderAgeMs >= 750L) {
             return RequoteDecision(
                 shouldRequote = true,
                 fillProbability = pFill,
-                reason = if (!isAtBbo) {
-                    "REQUOTE_OFF_BBO (age=${orderAgeMs}ms)"
-                } else {
-                    String.format(java.util.Locale.US, "REQUOTE_LOW_P_FILL (P_fill=%.2f < 0.20)", pFill)
-                },
+                reason = "REQUOTE_RUNAWAY_2TICKS (age=${orderAgeMs}ms)",
+            )
+        }
+
+        if (orderAgeMs > 0.5 * quoteTtlMs && !isAtBbo) {
+            return RequoteDecision(
+                shouldRequote = true,
+                fillProbability = pFill,
+                reason = "REQUOTE_OFF_BBO (age=${orderAgeMs}ms)",
             )
         }
         return RequoteDecision(shouldRequote = false, fillProbability = pFill)
@@ -340,15 +351,17 @@ class QueueTracker {
         isExitOrder: Boolean = false,
         isDeepLadderRung: Boolean = false,
         sigmaFastRatio: Double = 0.0004,
+        initialCancelAheadRatePerSec: Double = 0.0,
     ): QueueTrackedOrder {
         val qAhead = max(0.0, bookQtyAtPrice)
         val rate = max(1e-4, initialVolRatePerSec ?: max(qAhead, amount))
+        val cancelRate = if (initialCancelAheadRatePerSec.isFinite()) max(0.0, initialCancelAheadRatePerSec) else 0.0
         val tradeSize = max(1e-8, initialTradeSize ?: max(amount * 0.25, 1e-4))
         val ttlSec = max(0.1, quoteTtlMs / 1000.0)
         val fillProbability = QueueEstimatorMath.computeFillProbability(
             qAhead = qAhead,
             ewmaAggressorRate = rate,
-            ewmaCancelAheadRate = 0.0,
+            ewmaCancelAheadRate = cancelRate,
             ewmaTradeSize = tradeSize,
             tauRemSec = ttlSec,
             isAtBbo = true,
@@ -368,10 +381,10 @@ class QueueTracker {
             initialBookQtyAtPrice = qAhead,
             ewmaAggressorRate = rate,
             ewmaTradeSize = tradeSize,
-            ewmaCancelAheadRate = 0.0,
+            ewmaCancelAheadRate = cancelRate,
             lastTradeTsMs = createdAtMs,
             lastBookTsMs = createdAtMs,
-            expectedFillTimeMs = (qAhead / (rate + EPS)) * 1000.0,
+            expectedFillTimeMs = (qAhead / (rate + 0.5 * cancelRate + EPS)) * 1000.0,
             fillProbability = fillProbability,
             reason = reason,
             isExitOrder = isExitOrder,
@@ -388,6 +401,7 @@ class QueueTracker {
         timestampMs: Long,
         tickSize: Double,
         quoteTtlMs: Long = 3_500L,
+        stepSize: Double = 0.0,
     ): QueueTradeUpdate {
         if (!tradeAmount.isFinite() || tradeAmount <= 0.0 || !tradePrice.isFinite()) {
             return QueueTradeUpdate(order, 0.0, order.orderPrice)
@@ -411,38 +425,30 @@ class QueueTracker {
         var pendingTradeVol = order.pendingTradeVol
         var fillQty = 0.0
 
-        if (order.side == OrderSide.BUY) {
-            val tradesThrough = tradePrice < order.orderPrice - priceEps
-            val tradesAtLevel = abs(tradePrice - order.orderPrice) <= priceEps
-            if (tradesThrough) {
-                pendingTradeVol += tradeAmount
-                qAhead = 0.0
-                fillQty = remaining
-            } else if (tradesAtLevel) {
-                pendingTradeVol += tradeAmount
-                if (qAhead >= tradeAmount) {
-                    qAhead -= tradeAmount
-                } else {
-                    val overflow = tradeAmount - qAhead
-                    qAhead = 0.0
-                    fillQty = min(remaining, overflow)
-                }
-            }
+        val tradesThrough = if (order.side == OrderSide.BUY) {
+            tradePrice < order.orderPrice - priceEps
         } else {
-            val tradesThrough = tradePrice > order.orderPrice + priceEps
-            val tradesAtLevel = abs(tradePrice - order.orderPrice) <= priceEps
-            if (tradesThrough) {
-                pendingTradeVol += tradeAmount
+            tradePrice > order.orderPrice + priceEps
+        }
+        val tradesAtLevel = abs(tradePrice - order.orderPrice) <= priceEps
+
+        if (tradesThrough) {
+            pendingTradeVol += tradeAmount
+            qAhead = 0.0
+            fillQty = remaining
+        } else if (tradesAtLevel) {
+            pendingTradeVol += tradeAmount
+            if (qAhead >= tradeAmount) {
+                qAhead -= tradeAmount
+            } else {
+                val overflow = tradeAmount - qAhead
                 qAhead = 0.0
-                fillQty = remaining
-            } else if (tradesAtLevel) {
-                pendingTradeVol += tradeAmount
-                if (qAhead >= tradeAmount) {
-                    qAhead -= tradeAmount
+                val rawFill = min(remaining, overflow)
+                fillQty = if (stepSize > 0.0) {
+                    val stepped = roundToStep(rawFill, stepSize)
+                    if (stepped > 0.0 && remaining - stepped < stepSize * 0.999) remaining else stepped
                 } else {
-                    val overflow = tradeAmount - qAhead
-                    qAhead = 0.0
-                    fillQty = min(remaining, overflow)
+                    rawFill
                 }
             }
         }

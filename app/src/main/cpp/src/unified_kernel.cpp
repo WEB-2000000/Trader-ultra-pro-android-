@@ -1,0 +1,1330 @@
+#include "unified_kernel.hpp"
+#include "neon_math.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <ctime>
+
+namespace sovereign {
+
+namespace {
+
+inline uint64_t monotonic_now_ns() noexcept {
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+}
+
+constexpr double DEFAULT_TICK_SIZES[N_ACTIVE] = {
+    0.01, 0.01, 0.01, 0.001, 0.01, 0.0001, 0.0001, 0.01, 0.001, 0.0001
+};
+constexpr double DEFAULT_STEP_SIZES[N_ACTIVE] = {
+    0.00001, 0.0001, 0.01, 0.1, 0.001, 0.01, 0.1, 0.01, 0.01, 0.1
+};
+constexpr float PI_F = 3.14159265358979323846f;
+
+} // namespace
+
+UnifiedKernel::UnifiedKernel(double initial_capital_usdt) noexcept {
+    simd::enable_arm64_ftz();
+    reset(initial_capital_usdt);
+}
+
+void UnifiedKernel::reset(double initial_capital_usdt) noexcept {
+    std::memset(&state_, 0, sizeof(state_));
+    state_.initial_capital_usdt = initial_capital_usdt;
+    state_.free_usdt = initial_capital_usdt;
+    state_.locked_usdt = 0.0;
+    state_.realized_pnl_usdt = 0.0;
+    state_.peak_equity_usdt = initial_capital_usdt;
+    state_.max_slots = (initial_capital_usdt >= TWO_SLOT_EQUITY_USDT) ? 2 : 1;
+    state_.h_flow_global = 0.65f;
+    state_.paper_trading = 1;
+    state_.engine_halted = 0;
+    state_.force_trade_mode = 0;
+    state_.warmup_active = 0;
+
+    for (int32_t i = 0; i < N_PAD; ++i) {
+        state_.tick_size[i] = (i < N_ACTIVE) ? DEFAULT_TICK_SIZES[i] : 0.01;
+        state_.step_size[i] = (i < N_ACTIVE) ? DEFAULT_STEP_SIZES[i] : 0.01;
+        state_.min_notional[i] = MIN_NOTIONAL_USDT;
+
+        state_.kf_d0[i] = 1.5f;
+        state_.kf_d1[i] = 4.0f;
+        state_.kf_u[i] = 0.0f;
+        state_.r_base_mx[i] = 1.2f;
+        state_.r_base_bn[i] = 0.8f;
+
+        state_.ema_qty_bid[i] = 10.0f;
+        state_.ema_qty_ask[i] = 10.0f;
+        state_.mean_w_mx[i] = 0.25f;
+        state_.kappa_crit[i] = 0.85f;
+        state_.vpin_bucket_target[i] = 250.0f;
+        state_.vpin_ema_vol[i] = 250.0f;
+        state_.ew_var_t[i] = 0.01f;
+        state_.ew_var_d[i] = 0.01f;
+        state_.ew_var_s[i] = 0.50f;
+        state_.phi_ou[i] = 0.85f;
+        state_.t_exit_s[i] = 10.0f;
+        state_.p_hat_tox[i] = 0.15f;
+
+        // Deterministic Rademacher sketch Omega in {-1, +1}
+        uint32_t rng = 0x9E3779B9U ^ static_cast<uint32_t>(i * 2654435761U + 17U);
+        for (int32_t c = 0; c < RSVD_K; ++c) {
+            rng ^= (rng << 13);
+            rng ^= (rng >> 17);
+            rng ^= (rng << 5);
+            state_.omega_rademacher[i][c] = (rng & 1U) ? 1.0f : -1.0f;
+        }
+    }
+
+    // Initialize sparse hub-and-spoke U_r orthonormal seed
+    for (int32_t r = 0; r < RSVD_R; ++r) {
+        state_.lambda_r[r] = 0.5f - 0.1f * static_cast<float>(r);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            state_.u_r[r][i] = std::cos(static_cast<float>((r + 1) * (i + 1)) * 0.41f) * 0.316f;
+        }
+    }
+
+    // Initialize Compact PULSE Bayesian predictor prior weights & diagonal covariances
+    for (int32_t l = 0; l < PULSE_DELL; ++l) {
+        state_.nu_out[l] = (l % 2 == 0) ? 0.15f : -0.10f;
+        state_.sigma_out[l][l] = 0.25f;
+        for (int32_t m = 0; m < PULSE_M; ++m) {
+            const uint32_t h = static_cast<uint32_t>((l + 1) * 31 + (m + 1) * 17);
+            state_.psi_0[l][m] = (static_cast<float>(h % 19U) - 9.0f) * 0.025f;
+        }
+        for (int32_t d = 0; d < PULSE_D; ++d) {
+            state_.a_proj[l][d] = ((l + d) % 3 == 0) ? 0.12f : -0.06f;
+        }
+    }
+    for (int32_t d = 0; d < PULSE_D; ++d) {
+        state_.mu_sub[d] = 0.0f;
+        state_.gamma_sub[d][d] = 0.25f;
+    }
+
+    state_.hot_hist.reset();
+    state_.snap_hist.reset();
+    state_.ring.reset();
+}
+
+void UnifiedKernel::set_engine_flags(bool halted, bool paper_trading, bool force_trade, bool warmup_active) noexcept {
+    state_.engine_halted = halted ? 1 : 0;
+    state_.paper_trading = paper_trading ? 1 : 0;
+    state_.force_trade_mode = force_trade ? 1 : 0;
+    state_.warmup_active = warmup_active ? 1 : 0;
+    if (halted) {
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            state_.active_bid_px[i] = 0.0;
+            state_.own_bid_px[i] = 0.0;
+            state_.own_bid_qty[i] = 0.0;
+            state_.exec_bid_px[i] = 0.0;
+        }
+    }
+}
+
+void UnifiedKernel::reset_circuit_breaker() noexcept {
+    state_.circuit_breaker_triggered = 0;
+    const double eq = state_.equity_usdt();
+    if (eq > 0.0) state_.peak_equity_usdt = eq;
+}
+
+void UnifiedKernel::set_symbol_rules(int32_t sym, double tick_size, double step_size, double min_notional) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE) return;
+    if (std::isfinite(tick_size) && tick_size > 0.0) state_.tick_size[sym] = tick_size;
+    if (std::isfinite(step_size) && step_size > 0.0) state_.step_size[sym] = step_size;
+    if (std::isfinite(min_notional) && min_notional > 0.0) state_.min_notional[sym] = min_notional;
+}
+
+void UnifiedKernel::set_own_order(int32_t sym, double bid_px, double bid_qty, double ask_px, double ask_qty) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE) return;
+    state_.own_bid_px[sym] = bid_px;
+    state_.own_bid_qty[sym] = (bid_qty > 0.0) ? bid_qty : 0.0;
+    state_.own_ask_px[sym] = ask_px;
+    state_.own_ask_qty[sym] = (ask_qty > 0.0) ? ask_qty : 0.0;
+    state_.active_bid_px[sym] = (bid_qty > 0.0 && bid_px > 0.0) ? bid_px : 0.0;
+    state_.active_ask_px[sym] = (ask_qty > 0.0 && ask_px > 0.0) ? ask_px : 0.0;
+}
+
+void UnifiedKernel::on_binance_book(
+    int32_t sym,
+    double bid_px,
+    double bid_qty,
+    double ask_px,
+    double ask_qty,
+    int64_t now_ns
+) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE) return;
+    if (bid_px <= 0.0 || ask_px <= 0.0 || bid_px >= ask_px) return;
+
+    const uint64_t t0 = monotonic_now_ns();
+    state_.lead_bid[sym] = bid_px;
+    state_.lead_ask[sym] = ask_px;
+    state_.lead_bid_qty[sym] = bid_qty;
+    state_.lead_ask_qty[sym] = ask_qty;
+    state_.lead_valid[sym] = 1;
+    state_.last_bn_ns[sym] = now_ns;
+
+    if (state_.anchor_price[sym] <= 0.0) {
+        state_.anchor_price[sym] = 0.5 * (bid_px + ask_px);
+    }
+    const double anchor = state_.anchor_price[sym];
+    const double micro_bn = (bid_px * ask_qty + ask_px * bid_qty) / (bid_qty + ask_qty + 1e-9);
+    state_.micro_bn_px[sym] = micro_bn;
+    state_.micro_bn_bps[sym] = simd::flush_subnormal_f32(static_cast<float>(((micro_bn - anchor) / anchor) * 1e4));
+
+    // Advance Binance Hawkes state & decay
+    const int64_t prev_ns = state_.last_hawkes_ns[sym];
+    const float dt_s = (prev_ns > 0 && now_ns > prev_ns)
+        ? simd::clampf(static_cast<float>(now_ns - prev_ns) * 1e-9f, 1e-4f, 1.0f)
+        : 0.005f;
+    state_.e_bn[sym] = simd::flush_subnormal_f32(state_.e_bn[sym] * simd::exp_pade_neg(cfg_.beta_bn * dt_s));
+
+    if (state_.book_valid[sym]) {
+        const float raw_basis = state_.micro_bn_bps[sym] - state_.micro_mx_bps[sym];
+        state_.basis_ema_bps[sym] = simd::flush_subnormal_f32(0.05f * raw_basis + 0.95f * state_.basis_ema_bps[sym]);
+        state_.lead_delta_bps[sym] = state_.micro_bn_bps[sym] - state_.basis_ema_bps[sym] - state_.micro_mx_bps[sym];
+    }
+
+    const uint64_t t1 = monotonic_now_ns();
+    state_.hot_hist.record_ns(t1 >= t0 ? (t1 - t0) : 0ULL);
+    state_.total_ticks += 1ULL;
+}
+
+void UnifiedKernel::stage0_rg1_prefilter(
+    int32_t sym,
+    double raw_bid_px,
+    double raw_bid_qty,
+    double raw_ask_px,
+    double raw_ask_qty,
+    int64_t now_ns
+) noexcept {
+    // RG-1 Crossed-Book immediate guard
+    if (!std::isfinite(raw_bid_px) || !std::isfinite(raw_ask_px) ||
+        raw_bid_px <= 0.0 || raw_ask_px <= 0.0 || raw_bid_px >= raw_ask_px) {
+        state_.crossed_book[sym] = 1;
+        state_.resync_required[sym] = 1;
+        state_.crossed_shield_count += 1ULL;
+        state_.exec_bid_px[sym] = 0.0;
+        return;
+    }
+    state_.crossed_book[sym] = 0;
+
+    // RG-1 Own-Order Depth Stripping (breaks endogenous feedback loop)
+    const double half_tick = 0.5 * state_.tick_size[sym];
+    float ext_bid_qty = (state_.own_bid_qty[sym] > 0.0 &&
+                         std::fabs(raw_bid_px - state_.own_bid_px[sym]) < half_tick)
+        ? std::fmax(0.0f, static_cast<float>(raw_bid_qty - state_.own_bid_qty[sym]))
+        : static_cast<float>(raw_bid_qty);
+
+    float ext_ask_qty = (state_.inv_qty[sym] > 0.0 && state_.own_ask_qty[sym] > 0.0 &&
+                         std::fabs(raw_ask_px - state_.own_ask_px[sym]) < half_tick)
+        ? std::fmax(0.0f, static_cast<float>(raw_ask_qty - state_.own_ask_qty[sym]))
+        : static_cast<float>(raw_ask_qty);
+
+    ext_bid_qty = simd::flush_subnormal_f32(ext_bid_qty);
+    ext_ask_qty = simd::flush_subnormal_f32(ext_ask_qty);
+
+    const float prev_b = state_.best_bid_qty[sym] > 0.0 ? static_cast<float>(state_.best_bid_qty[sym]) : ext_bid_qty;
+    const float prev_a = state_.best_ask_qty[sym] > 0.0 ? static_cast<float>(state_.best_ask_qty[sym]) : ext_ask_qty;
+    const double prev_bid_px = state_.best_bid[sym];
+    const double prev_ask_px = state_.best_ask[sym];
+
+    const int64_t prev_ns = state_.last_mx_ns[sym];
+    const float dt_s = (prev_ns > 0 && now_ns > prev_ns)
+        ? simd::clampf(static_cast<float>(now_ns - prev_ns) * 1e-9f, 1e-4f, 1.0f)
+        : 0.005f;
+
+    // Winsorized & Age-Weighted Depth
+    state_.ema_qty_bid[sym] = std::fmax(1e-4f, 0.05f * ext_bid_qty + 0.95f * state_.ema_qty_bid[sym]);
+    state_.ema_qty_ask[sym] = std::fmax(1e-4f, 0.05f * ext_ask_qty + 0.95f * state_.ema_qty_ask[sym]);
+
+    if (ext_bid_qty > cfg_.k_cap * state_.ema_qty_bid[sym]) {
+        state_.dt_stable_bid_s[sym] = 0.0f;
+    } else {
+        state_.dt_stable_bid_s[sym] = std::fmin(5.0f, state_.dt_stable_bid_s[sym] + dt_s);
+    }
+    if (ext_ask_qty > cfg_.k_cap * state_.ema_qty_ask[sym]) {
+        state_.dt_stable_ask_s[sym] = 0.0f;
+    } else {
+        state_.dt_stable_ask_s[sym] = std::fmin(5.0f, state_.dt_stable_ask_s[sym] + dt_s);
+    }
+
+    const float age_w_bid = 1.0f - simd::exp_pade_neg(state_.dt_stable_bid_s[sym] / cfg_.tau_spoof_s);
+    const float age_w_ask = 1.0f - simd::exp_pade_neg(state_.dt_stable_ask_s[sym] / cfg_.tau_spoof_s);
+
+    const float q_clean_bid = simd::flush_subnormal_f32(std::fmin(ext_bid_qty, cfg_.k_cap * state_.ema_qty_bid[sym]) * age_w_bid);
+    const float q_clean_ask = simd::flush_subnormal_f32(std::fmin(ext_ask_qty, cfg_.k_cap * state_.ema_qty_ask[sym]) * age_w_ask);
+
+    // Hybrid Float64 price anchor & clean Stoikov microprice offset (in bps from anchor)
+    const double mid = 0.5 * (raw_bid_px + raw_ask_px);
+    if (state_.anchor_price[sym] <= 0.0) {
+        state_.anchor_price[sym] = mid;
+    } else if (std::fabs(mid - state_.anchor_price[sym]) / state_.anchor_price[sym] > 0.02) {
+        const float shift_bps = static_cast<float>(((mid - state_.anchor_price[sym]) / state_.anchor_price[sym]) * 1e4);
+        state_.anchor_price[sym] = mid;
+        state_.kf_x_bps[sym] -= shift_bps;
+        state_.prev_epoch_x[sym] -= shift_bps;
+        state_.front_prev_x[sym] -= shift_bps;
+        state_.ou_mean_x[sym] -= shift_bps;
+    }
+
+    const double anchor = state_.anchor_price[sym];
+    const float qb_eff = q_clean_bid + 1e-6f;
+    const float qa_eff = q_clean_ask + 1e-6f;
+    const double micro_px = (raw_bid_px * static_cast<double>(qa_eff) +
+                             raw_ask_px * static_cast<double>(qb_eff)) /
+                            static_cast<double>(qb_eff + qa_eff);
+
+    state_.micro_mx_px[sym] = micro_px;
+    state_.prev_micro_mx_bps[sym] = state_.micro_mx_bps[sym];
+    state_.micro_mx_bps[sym] = simd::flush_subnormal_f32(static_cast<float>(((micro_px - anchor) / anchor) * 1e4));
+    state_.spread_bps[sym] = static_cast<float>(((raw_ask_px - raw_bid_px) / raw_bid_px) * 1e4);
+
+    if (state_.lead_valid[sym] && (now_ns - state_.last_bn_ns[sym]) <= 1'500'000'000LL) {
+        const float raw_basis = state_.micro_bn_bps[sym] - state_.micro_mx_bps[sym];
+        state_.basis_ema_bps[sym] = simd::flush_subnormal_f32(0.02f * raw_basis + 0.98f * state_.basis_ema_bps[sym]);
+        state_.lead_delta_bps[sym] = state_.micro_bn_bps[sym] - state_.basis_ema_bps[sym] - state_.micro_mx_bps[sym];
+    } else {
+        state_.basis_ema_bps[sym] *= 0.995f;
+        state_.lead_delta_bps[sym] = 0.0f;
+    }
+
+    // Calibrate adaptive VPIN bucket target against BBO notional so high-notional pairs never saturate on 1 trade
+    const float bbo_notional = static_cast<float>(raw_bid_px * raw_bid_qty + raw_ask_px * raw_ask_qty);
+    const float target_est = std::fmax(250.0f, std::fmin(25000.0f, 0.25f * state_.vpin_ema_vol[sym] + 0.20f * bbo_notional));
+    state_.vpin_bucket_target[sym] = 0.05f * target_est + 0.95f * state_.vpin_bucket_target[sym];
+
+    // External Cont-OFI & Book Erosion
+    const float db = (raw_bid_px > prev_bid_px) ? ext_bid_qty
+                   : (raw_bid_px < prev_bid_px) ? -prev_b
+                                                : (ext_bid_qty - prev_b);
+    const float da = (raw_ask_px < prev_ask_px) ? ext_ask_qty
+                   : (raw_ask_px > prev_ask_px) ? -prev_a
+                                                : (ext_ask_qty - prev_a);
+    const float ofi_raw = db - da;
+    const float norm_denom = state_.ema_qty_bid[sym] + state_.ema_qty_ask[sym] + 1e-4f;
+    const float instant_ofi = simd::clampf(ofi_raw / norm_denom, -2.0f, 2.0f);
+    state_.ofi_norm[sym] = simd::flush_subnormal_f32(0.25f * instant_ofi + 0.75f * state_.ofi_norm[sym]);
+    state_.queue_imb[sym] = simd::clampf((q_clean_bid - q_clean_ask) / (q_clean_bid + q_clean_ask + 1e-4f), -1.0f, 1.0f);
+    state_.d_erode[sym] = simd::flush_subnormal_f32(std::fmax(0.0f, -db / (state_.ema_qty_bid[sym] + 1e-4f)));
+
+    state_.best_bid[sym] = raw_bid_px;
+    state_.best_ask[sym] = raw_ask_px;
+    state_.best_bid_qty[sym] = static_cast<double>(ext_bid_qty);
+    state_.best_ask_qty[sym] = static_cast<double>(ext_ask_qty);
+    state_.prev_raw_bid_qty[sym] = ext_bid_qty;
+    state_.prev_raw_ask_qty[sym] = ext_ask_qty;
+    state_.book_valid[sym] = 1;
+}
+
+void UnifiedKernel::stage1_bierman_kalman(
+    int32_t sym,
+    float dt_s,
+    float y_mx_bps,
+    float y_bn_bps,
+    bool has_bn,
+    bool bn_shock,
+    float r_eff_override
+) noexcept {
+    float q_acc = cfg_.q_acc_base;
+    const float x_prev = state_.kf_x_bps[sym];
+    const float v_prev = state_.kf_vel_bps[sym];
+    const float x_pred = x_prev + v_prev * dt_s;
+    const float v_pred = v_prev;
+
+    const float nu_mx = y_mx_bps - x_pred;
+    const float nu_bn = has_bn ? (y_bn_bps - x_pred) : 0.0f;
+
+    float d0 = std::fmax(1e-6f, state_.kf_d0[sym]);
+    float d1 = std::fmax(1e-6f, state_.kf_d1[sym]);
+    float u = state_.kf_u[sym];
+
+    // Preliminary predicted p00 for shock detection
+    const float d1_pre = d1 + q_acc * dt_s;
+    const float u_pre = ((u + dt_s) * d1 + 0.5f * q_acc * dt_s * dt_s) / d1_pre;
+    const float mid_pre = u + 0.5f * dt_s;
+    const float d0_pre = d0 + (q_acc * d1 * dt_s * (mid_pre * mid_pre + (dt_s * dt_s) / 12.0f) +
+                               (q_acc * q_acc * dt_s * dt_s * dt_s * dt_s) / 12.0f) / d1_pre;
+    const float p00_pre = d0_pre + u_pre * u_pre * d1_pre;
+
+    float r_eff = (r_eff_override > 0.0f) ? r_eff_override : state_.r_base_mx[sym];
+    bool skip_mx = false;
+
+    if (has_bn && r_eff_override <= 0.0f) {
+        const float denom = std::sqrt(std::fmax(1e-6f, p00_pre + state_.r_base_mx[sym] + state_.r_base_bn[sym]));
+        const float d_spoof = std::fabs(nu_mx - nu_bn) / denom;
+        const float z_bn = std::fabs(nu_bn) / std::sqrt(std::fmax(1e-6f, p00_pre + state_.r_base_bn[sym]));
+
+        if (d_spoof > cfg_.z_max) {
+            skip_mx = true;
+        } else if (d_spoof > cfg_.z_hub) {
+            r_eff = state_.r_base_mx[sym] * (d_spoof / cfg_.z_hub) *
+                    simd::exp_pade(cfg_.eta_spoof * (d_spoof - cfg_.z_hub));
+        }
+        if (bn_shock || (z_bn > cfg_.z_bn_shock && d_spoof <= cfg_.z_hub)) {
+            q_acc *= std::fmin(25.0f, z_bn * z_bn);
+        }
+    }
+
+    // Subtraction-Free Time-Update (Predict over dt_s, ZERO subtractions, guaranteed > 0)
+    const float d1_m = d1 + q_acc * dt_s;
+    const float u_m = ((u + dt_s) * d1 + 0.5f * q_acc * dt_s * dt_s) / d1_m;
+    const float mid_term = u + 0.5f * dt_s;
+    const float dt2 = dt_s * dt_s;
+    const float d0_m = d0 + (q_acc * d1 * dt_s * (mid_term * mid_term + dt2 / 12.0f) +
+                             (q_acc * q_acc * dt2 * dt2) / 12.0f) / d1_m;
+    const float p00_m = d0_m + u_m * u_m * d1_m;
+    const float p01_m = u_m * d1_m;
+
+    if (skip_mx) {
+        // Skip corrupted MEXC print; propagate positive UDU^T prediction and use Binance lead if fresh
+        state_.kf_x_bps[sym] = simd::flush_subnormal_f32(x_pred);
+        state_.kf_vel_bps[sym] = simd::flush_subnormal_f32(v_pred);
+        state_.kf_d0[sym] = std::fmax(1e-7f, d0_m);
+        state_.kf_d1[sym] = std::fmax(1e-7f, d1_m);
+        state_.kf_u[sym] = u_m;
+        return;
+    }
+
+    // Measurement Update (Bierman UDU^T for H = [1, 0], ZERO subtractions, ZERO sqrt)
+    const float alpha0 = r_eff + d0_m;
+    const float alpha1 = alpha0 + u_m * u_m * d1_m;
+    const float k0 = p00_m / alpha1;
+    const float k1 = p01_m / alpha1;
+    const float r_ratio = r_eff / alpha0;
+
+    state_.kf_x_bps[sym] = simd::flush_subnormal_f32(x_pred + k0 * nu_mx);
+    state_.kf_vel_bps[sym] = simd::flush_subnormal_f32(v_pred + k1 * nu_mx);
+    state_.kf_d0[sym] = std::fmax(1e-12f, d0_m * r_ratio);
+    state_.kf_d1[sym] = std::fmax(1e-12f, d1_m * (alpha0 / alpha1));
+    state_.kf_u[sym] = u_m * r_ratio;
+
+    // Accumulate into Ping-Pong Front Epoch Buffer
+    state_.front_dp[sym] += (state_.kf_x_bps[sym] - state_.front_prev_x[sym]);
+    state_.front_prev_x[sym] = state_.kf_x_bps[sym];
+    state_.front_ofi[sym] += state_.ofi_norm[sym];
+    state_.front_ticks[sym] += 1;
+}
+
+void UnifiedKernel::force_r_eff_test_step(int32_t sym, float y_mx_bps, float dt_s, float r_eff_override) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE) return;
+    stage1_bierman_kalman(sym, dt_s, y_mx_bps, 0.0f, false, false, r_eff_override);
+}
+
+void UnifiedKernel::stage2_hot_graph_coherence(int32_t sym) noexcept {
+    // Hot path (~40 FMA ops in L1 cache): project current OFI vector onto ZOH top-r=4 eigenvectors U_r
+    alignas(64) float x_ofi[N_PAD]{};
+    float norm2_x = 0.0f;
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        const float val = -state_.ofi_norm[i];
+        x_ofi[i] = val;
+        norm2_x += val * val;
+    }
+
+    float proj_energy = 0.0f;
+    for (int32_t j = 0; j < RSVD_R; ++j) {
+        const float zj = simd::dot_16(state_.u_r[j], x_ofi);
+        proj_energy += state_.lambda_r[j] * zj * zj;
+    }
+    state_.c_graph[sym] = simd::clampf(
+        0.5f * (1.0f + proj_energy / (norm2_x + 1e-6f)),
+        0.0f,
+        1.0f
+    );
+}
+
+void UnifiedKernel::jacobi_sym_8x8(float a[RSVD_K][RSVD_K], float v[RSVD_K][RSVD_K], float evals[RSVD_K]) noexcept {
+    for (int32_t i = 0; i < RSVD_K; ++i) {
+        for (int32_t j = 0; j < RSVD_K; ++j) {
+            v[i][j] = (i == j) ? 1.0f : 0.0f;
+        }
+    }
+    // Fixed 6 sweeps over 8x8 symmetric matrix (~168 rotations, zero allocation)
+    for (int32_t sweep = 0; sweep < 6; ++sweep) {
+        for (int32_t p = 0; p < RSVD_K - 1; ++p) {
+            for (int32_t q = p + 1; q < RSVD_K; ++q) {
+                const float apq = a[p][q];
+                if (std::fabs(apq) < 1e-7f) continue;
+                const float tau = (a[q][q] - a[p][p]) / (2.0f * apq);
+                const float t = (tau >= 0.0f)
+                    ? (1.0f / (tau + std::sqrt(1.0f + tau * tau)))
+                    : (-1.0f / (-tau + std::sqrt(1.0f + tau * tau)));
+                const float c = 1.0f / std::sqrt(1.0f + t * t);
+                const float s = t * c;
+
+                const float app = a[p][p];
+                const float aqq = a[q][q];
+                a[p][p] = app - t * apq;
+                a[q][q] = aqq + t * apq;
+                a[p][q] = 0.0f;
+                a[q][p] = 0.0f;
+
+                for (int32_t r = 0; r < RSVD_K; ++r) {
+                    if (r != p && r != q) {
+                        const float arp = a[r][p];
+                        const float arq = a[r][q];
+                        a[r][p] = c * arp - s * arq;
+                        a[p][r] = a[r][p];
+                        a[r][q] = s * arp + c * arq;
+                        a[q][r] = a[r][q];
+                    }
+                    const float vrp = v[r][p];
+                    const float vrq = v[r][q];
+                    v[r][p] = c * vrp - s * vrq;
+                    v[r][q] = s * vrp + c * vrq;
+                }
+            }
+        }
+    }
+    for (int32_t i = 0; i < RSVD_K; ++i) {
+        evals[i] = a[i][i];
+    }
+}
+
+void UnifiedKernel::stage2_snapshot_rsvd() noexcept {
+    // 1. Freeze/swap Ping-Pong buffers (RG-2 ZOH synchronization)
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        state_.back_dp[i] = state_.front_dp[i];
+        state_.back_ofi[i] = (state_.front_ticks[i] > 0)
+            ? (state_.front_ofi[i] / static_cast<float>(state_.front_ticks[i]))
+            : state_.ofi_norm[i];
+        state_.front_dp[i] = 0.0f;
+        state_.front_ofi[i] = 0.0f;
+        state_.front_ticks[i] = 0;
+    }
+
+    // 2. Update sparse hub-and-spoke Signed Directed Graph H_adj & magnetic Hermitian-real M_mat = I - L_norm
+    // Hub indices: 0 (BTC), 1 (ETH), 2 (SOL), plus direct anti-symmetric lead coupling
+    float deg[N_ACTIVE]{};
+    for (int32_t u = 0; u < N_ACTIVE; ++u) {
+        for (int32_t v = 0; v < N_ACTIVE; ++v) {
+            if (u == v) {
+                state_.h_adj[u][v] = 0.0f;
+                continue;
+            }
+            const bool is_edge = (u <= 2 || v <= 2 || ((u + 1) % N_ACTIVE == v) || ((v + 1) % N_ACTIVE == u));
+            if (!is_edge) {
+                state_.h_adj[u][v] = 0.0f;
+                continue;
+            }
+            const float co = state_.back_ofi[u] * state_.back_ofi[v] +
+                             0.15f * state_.back_dp[u] * state_.back_dp[v];
+            const float lead_asym = 0.20f * (state_.kf_vel_bps[u] - state_.kf_vel_bps[v]);
+            const float w = simd::clampf(0.15f * co + 0.05f * lead_asym, -1.0f, 1.0f);
+            state_.h_adj[u][v] = 0.25f * w + 0.75f * state_.h_adj[u][v];
+            deg[u] += std::fabs(state_.h_adj[u][v]);
+        }
+    }
+
+    for (int32_t u = 0; u < N_ACTIVE; ++u) {
+        for (int32_t v = 0; v < N_ACTIVE; ++v) {
+            if (u == v) {
+                state_.m_mat[u][v] = 1.0f;
+            } else {
+                const float a_uv = state_.h_adj[u][v];
+                const float a_vu = state_.h_adj[v][u];
+                const float sym_w = 0.5f * (a_uv + a_vu);
+                const float phase = std::cos(2.0f * PI_F * cfg_.q_mag * (a_uv - a_vu));
+                const float norm = std::sqrt((deg[u] + 1e-4f) * (deg[v] + 1e-4f));
+                state_.m_mat[u][v] = (sym_w * phase) / norm;
+            }
+        }
+    }
+
+    // 3. Randomized SVD with q = 1 subspace iteration (r=4, p=4, k=8, zero dynamic alloc)
+    alignas(64) float q_mat[N_ACTIVE][RSVD_K]{};
+    alignas(64) float z_mat[N_ACTIVE][RSVD_K]{};
+
+    // Y0 = M * Omega
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        for (int32_t c = 0; c < RSVD_K; ++c) {
+            float acc = 0.0f;
+            for (int32_t j = 0; j < N_ACTIVE; ++j) {
+                acc += state_.m_mat[i][j] * state_.omega_rademacher[j][c];
+            }
+            q_mat[i][c] = acc;
+        }
+    }
+
+    // Modified Gram-Schmidt QR
+    auto mgs_qr = [](float q[N_ACTIVE][RSVD_K]) noexcept {
+        for (int32_t c = 0; c < RSVD_K; ++c) {
+            for (int32_t prev = 0; prev < c; ++prev) {
+                float dot = 0.0f;
+                for (int32_t i = 0; i < N_ACTIVE; ++i) dot += q[i][prev] * q[i][c];
+                for (int32_t i = 0; i < N_ACTIVE; ++i) q[i][c] -= dot * q[i][prev];
+            }
+            float norm2 = 0.0f;
+            for (int32_t i = 0; i < N_ACTIVE; ++i) norm2 += q[i][c] * q[i][c];
+            const float inv_n = (norm2 > 1e-10f) ? (1.0f / std::sqrt(norm2)) : 0.0f;
+            for (int32_t i = 0; i < N_ACTIVE; ++i) q[i][c] *= inv_n;
+        }
+    };
+    mgs_qr(q_mat);
+
+    // q = 1 subspace power iteration: Z = M^T * Q, Y1 = M * Z
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        for (int32_t c = 0; c < RSVD_K; ++c) {
+            float acc = 0.0f;
+            for (int32_t j = 0; j < N_ACTIVE; ++j) {
+                acc += state_.m_mat[j][i] * q_mat[j][c];
+            }
+            z_mat[i][c] = acc;
+        }
+    }
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        for (int32_t c = 0; c < RSVD_K; ++c) {
+            float acc = 0.0f;
+            for (int32_t j = 0; j < N_ACTIVE; ++j) {
+                acc += state_.m_mat[i][j] * z_mat[j][c];
+            }
+            q_mat[i][c] = acc;
+        }
+    }
+    mgs_qr(q_mat);
+
+    // Projected 8x8 symmetric matrix B = Q^T * M * Q
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        for (int32_t c = 0; c < RSVD_K; ++c) {
+            float acc = 0.0f;
+            for (int32_t j = 0; j < N_ACTIVE; ++j) acc += state_.m_mat[i][j] * q_mat[j][c];
+            z_mat[i][c] = acc;
+        }
+    }
+    float b_sym[RSVD_K][RSVD_K]{};
+    for (int32_t a = 0; a < RSVD_K; ++a) {
+        for (int32_t b = a; b < RSVD_K; ++b) {
+            float acc = 0.0f;
+            for (int32_t i = 0; i < N_ACTIVE; ++i) acc += q_mat[i][a] * z_mat[i][b];
+            b_sym[a][b] = acc;
+            b_sym[b][a] = acc;
+        }
+    }
+
+    float v_eig[RSVD_K][RSVD_K]{};
+    float evals[RSVD_K]{};
+    jacobi_sym_8x8(b_sym, v_eig, evals);
+
+    // Select top RSVD_R = 4 eigenvalues
+    int32_t order[RSVD_K]{0, 1, 2, 3, 4, 5, 6, 7};
+    for (int32_t i = 0; i < RSVD_K - 1; ++i) {
+        for (int32_t j = i + 1; j < RSVD_K; ++j) {
+            if (evals[order[j]] > evals[order[i]]) {
+                const int32_t tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+    }
+
+    for (int32_t r = 0; r < RSVD_R; ++r) {
+        const int32_t col = order[r];
+        state_.lambda_r[r] = simd::clampf(evals[col], -1.0f, 2.0f);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            float u_val = 0.0f;
+            for (int32_t c = 0; c < RSVD_K; ++c) {
+                u_val += q_mat[i][c] * v_eig[c][col];
+            }
+            state_.u_r[r][i] = u_val;
+        }
+    }
+}
+
+void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noexcept {
+    const int64_t prev_ns = state_.last_hawkes_ns[sym];
+    const float dt_s = (prev_ns > 0 && now_ns > prev_ns)
+        ? simd::clampf(static_cast<float>(now_ns - prev_ns) * 1e-9f, 1e-4f, 1.0f)
+        : 0.005f;
+    state_.last_hawkes_ns[sym] = now_ns;
+
+    // NEON 4-lane vectorized Hawkes exponential decay across SoA slice containing sym
+    const int32_t base_lane = (sym / 4) * 4;
+    simd::decay_4_lanes(state_.e_mx, cfg_.beta_mx, dt_s, base_lane);
+    simd::decay_4_lanes(state_.e_bn, cfg_.beta_bn, dt_s, base_lane);
+
+    // Downward shock mark: w_k = max(0, -d_micro_bps)/sigma_tick + zeta * max(0, -ofi_norm)
+    const float d_micro = state_.micro_mx_bps[sym] - state_.prev_micro_mx_bps[sym];
+    const float w_k = std::fmax(0.0f, -d_micro) / cfg_.sigma_tick_bps +
+                      cfg_.zeta_ofi * std::fmax(0.0f, -state_.ofi_norm[sym]);
+    if (w_k > 0.0f) {
+        state_.e_mx[sym] += cfg_.alpha_mx * w_k;
+        state_.mean_w_mx[sym] = 0.05f * w_k + 0.95f * state_.mean_w_mx[sym];
+    }
+
+    const float n_br = std::fmin(0.95f, cfg_.alpha_mx * state_.mean_w_mx[sym] / cfg_.beta_mx);
+    const float kappa_crit = 1.0f - n_br;
+    const float kappa_net = cfg_.beta_mx - n_br * cfg_.beta_mx;
+    const float lam_inf = cfg_.mu0 / kappa_crit;
+    state_.kappa_crit[sym] = kappa_crit;
+
+    const float h_hor = cfg_.tau_cxl_s + cfg_.tau_snap_s + cfg_.delta_l_s;
+    const float int_self = (kappa_net > 1e-5f)
+        ? ((1.0f - simd::exp_pade_neg(kappa_net * h_hor)) / kappa_net)
+        : h_hor;
+
+    // Closed-form cross-excitation integral WITH mandatory L'Hôpital resonance guard
+    float int_cross = 0.0f;
+    if (std::fabs(kappa_net - cfg_.beta_bn) < 1e-4f) {
+        // L'Hôpital limit as beta_bn -> kappa_net:
+        // (exp(-kappa*H) - exp(-beta*H)) / (beta - kappa) -> H * exp(-kappa*H)
+        const float term = (1.0f - simd::exp_pade_neg(kappa_net * h_hor)) / std::fmax(1e-5f, kappa_net);
+        int_cross = (term - h_hor * simd::exp_pade_neg(kappa_net * h_hor)) / std::fmax(1e-5f, kappa_net);
+    } else {
+        const float t_k = (1.0f - simd::exp_pade_neg(kappa_net * h_hor)) / std::fmax(1e-5f, kappa_net);
+        const float t_b = (1.0f - simd::exp_pade_neg(cfg_.beta_bn * h_hor)) / cfg_.beta_bn;
+        int_cross = (t_k - t_b) / (cfg_.beta_bn - kappa_net);
+    }
+    if (int_cross < 0.0f) int_cross = 0.0f;
+
+    const float lambda_tox = std::fmax(0.0f,
+        lam_inf * h_hor +
+        state_.e_mx[sym] * int_self +
+        cfg_.alpha_bn * state_.e_bn[sym] * int_cross
+    );
+    state_.p_whale[sym] = simd::clampf(1.0f - simd::exp_pade_neg(lambda_tox), 0.0f, 1.0f);
+
+    // Combine Hawkes p_whale with O(1) VPIN
+    const float t_raw = cfg_.omega_h * state_.p_whale[sym] + (1.0f - cfg_.omega_h) * state_.vpin[sym];
+
+    // RG-3 Exponentially-weighted Welford mean/variance with variance floor
+    const float a = cfg_.ew_alpha;
+    const float delta_t = t_raw - state_.ew_mu_t[sym];
+    state_.ew_mu_t[sym] += a * delta_t;
+    state_.ew_var_t[sym] = (1.0f - a) * (state_.ew_var_t[sym] + a * delta_t * delta_t);
+
+    const float delta_d = state_.d_erode[sym] - state_.ew_mu_d[sym];
+    state_.ew_mu_d[sym] += a * delta_d;
+    state_.ew_var_d[sym] = (1.0f - a) * (state_.ew_var_d[sym] + a * delta_d * delta_d);
+
+    const float sig_t = std::fmax(std::sqrt(std::fmax(0.0f, state_.ew_var_t[sym])), cfg_.sig_min_floor);
+    const float sig_d = std::fmax(std::sqrt(std::fmax(0.0f, state_.ew_var_d[sym])), cfg_.sig_min_floor);
+
+    const float z_t = (t_raw - state_.ew_mu_t[sym]) / sig_t;
+    const float z_d = (state_.d_erode[sym] - state_.ew_mu_d[sym]) / sig_d;
+    const float prev_s = state_.s_t[sym];
+    state_.prev_s_t[sym] = prev_s;
+    const float s_now = std::fmax(z_t, z_d);
+    state_.s_t[sym] = s_now;
+
+    const float delta_s = s_now - state_.ew_mu_s[sym];
+    state_.ew_mu_s[sym] += a * delta_s;
+    state_.ew_var_s[sym] = (1.0f - a) * (state_.ew_var_s[sym] + a * delta_s * delta_s);
+    const float sig_s = std::fmax(std::sqrt(std::fmax(0.0f, state_.ew_var_s[sym])), 0.25f);
+
+    // RG-3 Rising-edge persistence factor pi_real
+    const float pi_real = (s_now > prev_s)
+        ? (state_.c_graph[sym] * (1.0f - kappa_crit))
+        : 0.0f;
+    state_.pi_real[sym] = pi_real;
+
+    // RG-3 Schmitt-Trigger Hysteresis
+    const float delta_hys = cfg_.delta_hys_k * sig_s;
+    int32_t reg = state_.regime[sym];
+    const bool critical_spike = (s_now > cfg_.theta_crit && pi_real >= cfg_.pi_thresh && s_now > prev_s) ||
+                                (kappa_crit <= 0.050f && state_.c_graph[sym] > 0.65f);
+    if (critical_spike) {
+        reg = REGIME_TOXIC_AVALANCHE;
+    } else if (reg == REGIME_TOXIC_AVALANCHE) {
+        if (s_now < cfg_.theta_warn - delta_hys && kappa_crit > 0.12f) {
+            reg = REGIME_BENIGN;
+        } else if (s_now < cfg_.theta_crit - delta_hys && kappa_crit > 0.08f) {
+            reg = REGIME_TRANSIENT_EXPLOIT;
+        }
+    } else if (reg == REGIME_BENIGN) {
+        if (s_now > cfg_.theta_warn) {
+            reg = REGIME_TRANSIENT_EXPLOIT;
+        }
+    } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
+        if (s_now < cfg_.theta_warn - delta_hys) {
+            reg = REGIME_BENIGN;
+        }
+    }
+    state_.regime[sym] = reg;
+}
+
+void UnifiedKernel::stage4_pulse_forward(int32_t sym) noexcept {
+    // x_feat[8] = {kf_vel_bps, c_graph, p_whale, vpin, s_t, h_flow, phi_ou, queue_imb}
+    float* x = state_.last_x[sym];
+    x[0] = simd::clampf(state_.kf_vel_bps[sym] * 0.1f, -3.0f, 3.0f);
+    x[1] = state_.c_graph[sym];
+    x[2] = state_.p_whale[sym];
+    x[3] = state_.vpin[sym];
+    x[4] = simd::clampf(state_.s_t[sym] * 0.25f, -2.0f, 3.0f);
+    x[5] = state_.h_flow_global;
+    x[6] = state_.phi_ou[sym];
+    x[7] = state_.queue_imb[sym];
+
+    float* h = state_.last_h[sym];
+    float* g = state_.last_g[sym];
+    std::memset(g, 0, sizeof(float) * PULSE_D);
+
+    // Compact 8 -> 16 tanh layer parameterized by subspace psi_0 + mu * A
+    float mean_logit = 0.0f;
+    for (int32_t l = 0; l < PULSE_DELL; ++l) {
+        const float base = simd::dot_8(state_.psi_0[l], x);
+        const float sub = simd::dot_8(state_.a_proj[l], state_.mu_sub);
+        const float act = std::tanh(base + sub);
+        h[l] = act;
+        mean_logit += state_.nu_out[l] * act;
+        const float d_act = 1.0f - act * act;
+        for (int32_t d = 0; d < PULSE_D; ++d) {
+            g[d] += state_.nu_out[l] * d_act * state_.a_proj[l][d];
+        }
+    }
+
+    // Probit-Logit predictive variance: h^T Sigma h
+    float quad = 0.0f;
+    for (int32_t i = 0; i < PULSE_DELL; ++i) {
+        const float row_sum = simd::dot_16(state_.sigma_out[i], h);
+        quad += h[i] * row_sum;
+    }
+    const float denom = std::sqrt(1.0f + (PI_F / 8.0f) * std::fmax(0.0f, quad));
+    state_.p_hat_tox[sym] = simd::sigmoidf(mean_logit / denom);
+}
+
+void UnifiedKernel::stage4_pulse_mature_labels(int64_t now_ns) noexcept {
+    // RG-5 Delayed-Label Maturity inside Snapshot Slice (ZERO allocations, rank-1 Sherman-Morrison)
+    while (state_.ring.label_count > 0U) {
+        const PulsePendingLabel& lbl = state_.ring.labels[state_.ring.label_tail];
+        if (!lbl.active || (now_ns - lbl.fill_ts_ns) < PULSE_HORIZON_NS) {
+            break;
+        }
+
+        const int32_t sym = lbl.sym;
+        if (sym >= 0 && sym < N_ACTIVE && state_.book_valid[sym] && lbl.fill_px > 0.0) {
+            const double mark_mid = 0.5 * (state_.best_bid[sym] + state_.best_ask[sym]);
+            const double markout_bps = ((mark_mid - lbl.fill_px) / lbl.fill_px) * 1e4;
+            const float y_n = (markout_bps < -0.5) ? 1.0f : 0.0f;
+
+            // Compute predicted prob from stored hidden vector
+            float logit = 0.0f;
+            float s_h[PULSE_DELL]{};
+            float quad = 0.0f;
+            for (int32_t i = 0; i < PULSE_DELL; ++i) {
+                logit += state_.nu_out[i] * lbl.h[i];
+                s_h[i] = simd::dot_16(state_.sigma_out[i], lbl.h);
+                quad += lbl.h[i] * s_h[i];
+            }
+            const float p_pred = simd::sigmoidf(logit);
+            const float r_i = std::fmax(1e-3f, p_pred * (1.0f - p_pred));
+            const float err = y_n - p_pred;
+
+            // Rank-1 Sherman-Morrison R-VGA update on (nu_out, Sigma_16x16):
+            // Sigma_new = Sigma - (r_i / (1 + r_i * h^T Sigma h)) * (Sigma h)(Sigma h)^T
+            const float inv_denom_out = r_i / (1.0f + r_i * std::fmax(0.0f, quad));
+            for (int32_t i = 0; i < PULSE_DELL; ++i) {
+                state_.nu_out[i] = simd::clampf(state_.nu_out[i] + s_h[i] * err * 0.5f, -4.0f, 4.0f);
+                for (int32_t j = 0; j < PULSE_DELL; ++j) {
+                    state_.sigma_out[i][j] -= inv_denom_out * s_h[i] * s_h[j];
+                }
+                state_.sigma_out[i][i] = std::fmax(1e-4f, state_.sigma_out[i][i]);
+            }
+
+            // Rank-1 Sherman-Morrison update on subspace (mu_sub, Gamma_8x8)
+            float g_g[PULSE_D]{};
+            float quad_g = 0.0f;
+            for (int32_t a = 0; a < PULSE_D; ++a) {
+                g_g[a] = simd::dot_8(state_.gamma_sub[a], lbl.g_z);
+                quad_g += lbl.g_z[a] * g_g[a];
+            }
+            const float inv_denom_sub = r_i / (1.0f + r_i * std::fmax(0.0f, quad_g));
+            for (int32_t a = 0; a < PULSE_D; ++a) {
+                state_.mu_sub[a] = simd::clampf(state_.mu_sub[a] + g_g[a] * err * 0.25f, -2.5f, 2.5f);
+                for (int32_t b = 0; b < PULSE_D; ++b) {
+                    state_.gamma_sub[a][b] -= inv_denom_sub * g_g[a] * g_g[b];
+                }
+                state_.gamma_sub[a][a] = std::fmax(1e-4f, state_.gamma_sub[a][a]);
+            }
+
+            state_.r_vga_updates += 1ULL;
+        }
+
+        state_.ring.label_tail = (state_.ring.label_tail + 1U) & (RING_CAP - 1U);
+        state_.ring.label_count -= 1U;
+    }
+}
+
+void UnifiedKernel::update_ou_persistence(int32_t sym) noexcept {
+    // O(1) Centered EW-RLS OU persistence phi_ou = S_xy / (S_xx + eps) updated on 250ms epoch.
+    // Centering around EWMA ou_mean_x prevents non-zero anchor offsets or sign flips around 0 from falsely locking trending_defense.
+    const float x_now = state_.kf_x_bps[sym];
+    const float prev_mean = state_.ou_mean_x[sym];
+    const float dx_prev = state_.prev_epoch_x[sym] - prev_mean;
+    const float next_mean = 0.05f * x_now + 0.95f * prev_mean;
+    state_.ou_mean_x[sym] = next_mean;
+    const float dx_now = x_now - next_mean;
+
+    state_.s_xx_ou[sym] = 0.92f * state_.s_xx_ou[sym] + dx_prev * dx_prev;
+    state_.s_xy_ou[sym] = 0.92f * state_.s_xy_ou[sym] + dx_prev * dx_now;
+    state_.prev_epoch_x[sym] = x_now;
+
+    if (state_.s_xx_ou[sym] < 0.25f) {
+        state_.phi_ou[sym] = 0.72f;
+        state_.trending_defense[sym] = 0;
+        state_.t_exit_s[sym] = 10.0f;
+        return;
+    }
+
+    const float phi = state_.s_xy_ou[sym] / (state_.s_xx_ou[sym] + 1e-4f);
+    state_.phi_ou[sym] = simd::clampf(phi, 0.05f, 0.999f);
+
+    if (state_.phi_ou[sym] >= 0.992f && std::fabs(state_.kf_vel_bps[sym]) >= 1.5f) {
+        state_.trending_defense[sym] = 1;
+        state_.t_exit_s[sym] = 3.5f;
+    } else {
+        state_.trending_defense[sym] = 0;
+        const float safe_phi = simd::clampf(state_.phi_ou[sym], 0.15f, 0.991f);
+        const float t_half_s = -0.25f * std::log(2.0f) / std::log(safe_phi);
+        state_.t_exit_s[sym] = simd::clampf(2.5f * t_half_s * (1.0f - 0.75f * state_.p_hat_tox[sym]), 3.5f, 25.0f);
+    }
+}
+
+void UnifiedKernel::run_snapshot_slice(int64_t now_ns) noexcept {
+    const uint64_t t0 = monotonic_now_ns();
+    state_.last_epoch_ns = now_ns;
+    state_.epoch_count += 1LL;
+
+    stage2_snapshot_rsvd();
+    stage4_pulse_mature_labels(now_ns);
+
+    float active_imb_sum = 0.0f;
+    int32_t active_cnt = 0;
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        if (state_.book_valid[i]) {
+            update_ou_persistence(i);
+            active_imb_sum += std::fabs(state_.ofi_norm[i]);
+            ++active_cnt;
+        }
+    }
+    state_.h_flow_global = (active_cnt > 0)
+        ? simd::clampf(1.0f - 0.4f * (active_imb_sum / static_cast<float>(active_cnt)), 0.1f, 1.0f)
+        : 0.65f;
+
+    const double eq = state_.equity_usdt();
+    if (eq > state_.peak_equity_usdt) state_.peak_equity_usdt = eq;
+    state_.max_slots = (eq >= TWO_SLOT_EQUITY_USDT) ? 2 : 1;
+
+    if (!state_.circuit_breaker_triggered && state_.peak_equity_usdt > 0.0) {
+        const double dd = (state_.peak_equity_usdt - eq) / state_.peak_equity_usdt;
+        if (dd >= CIRCUIT_BREAKER_DD_RATIO) {
+            trigger_emergency_circuit_breaker(now_ns);
+        }
+    }
+
+    const uint64_t t1 = monotonic_now_ns();
+    const uint64_t dt_ns = (t1 >= t0) ? (t1 - t0) : 0ULL;
+    state_.snap_hist.record_ns(dt_ns);
+    state_.last_snap_us = static_cast<float>(dt_ns) * 1e-3f;
+}
+
+int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_ns) noexcept {
+    // RG-4: NEVER overwrite kf_x_bps (P_fair) with Hawkes/PULSE outputs.
+    const double anchor = state_.anchor_price[sym];
+    const double tick = state_.tick_size[sym];
+    const double b_bid = state_.best_bid[sym];
+    const double b_ask = state_.best_ask[sym];
+    if (anchor <= 0.0 || tick <= 0.0 || b_bid <= 0.0 || b_ask <= b_bid) {
+        state_.exec_bid_px[sym] = 0.0;
+        state_.last_action[sym] = ACTION_NONE;
+        return ACTION_NONE;
+    }
+
+    // Circuit Breaker check -> exclusive COLLAR_IOC permission
+    if (state_.circuit_breaker_triggered) {
+        state_.exec_bid_px[sym] = 0.0;
+        state_.reject_code[sym] = 2;
+        if (state_.inv_qty[sym] > 0.0) {
+            state_.exec_ask_px[sym] = b_bid;
+            state_.exec_qty[sym] = state_.inv_qty[sym];
+            state_.last_action[sym] = ACTION_COLLAR_IOC_EXIT;
+            return ACTION_COLLAR_IOC_EXIT;
+        }
+        state_.last_action[sym] = ACTION_NONE;
+        return ACTION_NONE;
+    }
+
+    // Compute toxicity drift in bps & effective risk aversion gamma_eff
+    const float alpha_tox_bps = -((state_.p_whale[sym] * cfg_.bar_imp_bps) +
+                                  (state_.p_hat_tox[sym] * cfg_.bar_markout_bps)) * state_.c_graph[sym];
+    const float rho_budget = std::fmin(0.90f, state_.last_snap_us / 1000.0f);
+    const float gamma_eff = cfg_.gamma_0 * simd::exp_pade(cfg_.eta_h * state_.h_flow_global * state_.h_flow_global) /
+                            (1.0f - rho_budget);
+
+    const double eq = state_.equity_usdt();
+    const double max_pos_usdt = (eq >= TWO_SLOT_EQUITY_USDT) ? (0.48 * eq) : (0.95 * eq);
+    const double max_qty = std::fmax(1e-8, max_pos_usdt / anchor);
+    const float q_norm = simd::clampf(static_cast<float>(state_.inv_qty[sym] / max_qty), 0.0f, 1.0f);
+    const float sig_rel2 = (cfg_.sig_rel_bps * 1e-4f) * (cfg_.sig_rel_bps * 1e-4f);
+
+    const float r_off_bps = state_.kf_x_bps[sym] -
+                            q_norm * gamma_eff * sig_rel2 * cfg_.tau_ttl_s * 1e4f +
+                            alpha_tox_bps / cfg_.kappa_tox;
+
+    float delta_bid_bps = cfg_.base_as_bps +
+                          cfg_.c_as * cfg_.sig_rel_bps * std::sqrt(cfg_.tau_cxl_s + cfg_.tau_snap_s) +
+                          cfg_.beta_exploit * std::fmax(0.0f, state_.s_t[sym] - cfg_.theta_warn) * cfg_.sig_p_bps;
+    if (state_.regime[sym] == REGIME_TRANSIENT_EXPLOIT) {
+        delta_bid_bps = std::fmin(delta_bid_bps, cfg_.delta_max_bps);
+    }
+
+    state_.r_off_bps[sym] = r_off_bps;
+    state_.delta_bid_bps[sym] = delta_bid_bps;
+
+    // 1. Unified OU-PULSE Spot Exit (inv_qty * P_fair >= $5.00), protecting breakeven up to 25s
+    const double p_fair = anchor * (1.0 + static_cast<double>(state_.kf_x_bps[sym]) * 1e-4);
+    if (state_.inv_qty[sym] * p_fair >= state_.min_notional[sym] - 1e-6) {
+        state_.exec_bid_px[sym] = 0.0;
+        state_.reject_code[sym] = 0;
+        const float held_s = (state_.inv_opened_ns[sym] > 0 && now_ns > state_.inv_opened_ns[sym])
+            ? static_cast<float>(now_ns - state_.inv_opened_ns[sym]) * 1e-9f
+            : 0.0f;
+        const bool above_be = p_fair >= state_.inv_entry_px[sym] * (1.0 + 2.0e-4);
+        const float eff_exit_s = above_be ? std::fmax(state_.t_exit_s[sym], 25.0f) : state_.t_exit_s[sym];
+        const float decay_frac = simd::clampf(held_s / std::fmax(1.0f, eff_exit_s), 0.0f, 1.0f);
+
+        const double tp0_bps = std::fmax(12.0, std::fmin(22.0, static_cast<double>(state_.spread_bps[sym]) * 1.15 + 8.0));
+        const double target_bps = tp0_bps * (1.0 - static_cast<double>(decay_frac));
+        double raw_ask = state_.inv_entry_px[sym] * (1.0 + target_bps * 1e-4);
+        double exec_ask = std::ceil(raw_ask / tick) * tick;
+        const double maker_safe_ask = (std::floor(b_bid / tick + 1e-9) + 1.0) * tick;
+
+        if (held_s >= eff_exit_s ||
+            state_.p_hat_tox[sym] > cfg_.p_cut ||
+            state_.regime[sym] == REGIME_TOXIC_AVALANCHE) {
+            exec_ask = maker_safe_ask;
+        } else {
+            exec_ask = std::fmax(exec_ask, maker_safe_ask);
+        }
+        if (state_.active_ask_px[sym] > 0.0) {
+            // Monotonic maker exit ratchet (only step down toward fill, never chase up above active ask)
+            exec_ask = std::fmin(state_.active_ask_px[sym], exec_ask);
+        }
+        state_.exec_ask_px[sym] = exec_ask;
+        state_.exec_qty[sym] = state_.inv_qty[sym];
+        const int32_t act = (state_.active_ask_px[sym] <= 0.0)
+            ? ACTION_PLACE_MAKER_SELL
+            : (std::fabs(exec_ask - state_.active_ask_px[sym]) >= tick * 0.5 ? ACTION_MODIFY_MAKER_SELL : ACTION_NONE);
+        if (act != ACTION_NONE) {
+            state_.active_ask_px[sym] = exec_ask;
+            state_.own_ask_px[sym] = exec_ask;
+            state_.own_ask_qty[sym] = state_.inv_qty[sym];
+        }
+        state_.last_action[sym] = act;
+        return act;
+    }
+
+    // 2. Entry Side (RG-4 Strict Tick Projection: allowTickImprove = false, 0% LIMIT_MAKER BUY)
+    // Always keep exec_bid_px fresh and strictly <= b_bid (ZERO stale historical bid leak!)
+    const double raw_bid = anchor * (1.0 + static_cast<double>(r_off_bps - delta_bid_bps) * 1e-4);
+    const double floored_bid = std::floor(raw_bid / tick) * tick;
+    const double exec_bid = (floored_bid > 0.0 && floored_bid <= b_bid) ? floored_bid : std::floor(b_bid / tick + 1e-9) * tick;
+    state_.exec_bid_px[sym] = std::fmin(b_bid, exec_bid);
+
+    auto cancel_or_reject = [&](int32_t rej_code, bool is_adverse_cxl) noexcept -> int32_t {
+        state_.reject_code[sym] = rej_code;
+        if (state_.active_bid_px[sym] > 0.0) {
+            state_.active_bid_px[sym] = 0.0;
+            state_.own_bid_px[sym] = 0.0;
+            state_.own_bid_qty[sym] = 0.0;
+            if (is_adverse_cxl) state_.total_adverse_cancels += 1ULL;
+            else state_.total_stale_cancels += 1ULL;
+            state_.last_action[sym] = ACTION_CANCEL_BUY;
+            state_.ring.push_event(ExecEventSlot{
+                now_ns, sym, ACTION_CANCEL_BUY, state_.regime[sym], 0,
+                b_bid, 0.0, state_.p_whale[sym], state_.p_hat_tox[sym],
+                state_.vpin[sym], state_.kf_x_bps[sym], r_off_bps - delta_bid_bps, state_.t_exit_s[sym]
+            });
+            return ACTION_CANCEL_BUY;
+        }
+        state_.last_action[sym] = ACTION_NONE;
+        return ACTION_NONE;
+    };
+
+    if (state_.engine_halted != 0) {
+        return cancel_or_reject(1, false); // OPERATOR_HALT
+    }
+    if (state_.regime[sym] == REGIME_TOXIC_AVALANCHE || state_.trending_defense[sym] != 0) {
+        return cancel_or_reject(10, true); // TOXIC_VETO
+    }
+
+    // Active resting order stays protected by RG-4 downward-only reprice & Hawkes cancel; new entries pass full guards
+    const bool has_resting_buy = state_.active_bid_px[sym] > 0.0;
+
+    if (!has_resting_buy) {
+        if (state_.warmup_active != 0 && state_.force_trade_mode == 0) {
+            state_.reject_code[sym] = 3; // GENESIS_WARMUP
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
+        if ((state_.last_exit_ns[sym] > 0 && (now_ns - state_.last_exit_ns[sym]) < 2'000'000'000LL) ||
+            (state_.sym_loss_cooldown_until_ns[sym] > now_ns)) {
+            state_.reject_code[sym] = 6; // COOLDOWN
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
+        // Physical spread viability guard (>= 1.0 bps floor & >= 1 tick)
+        if ((b_ask - b_bid) < tick * 0.99 || state_.spread_bps[sym] < 1.0f) {
+            state_.reject_code[sym] = 7; // SPREAD_TOO_TIGHT
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
+        // BTC shield guard
+        const bool btc_fresh = state_.book_valid[0] != 0;
+        if (btc_fresh && (state_.kf_vel_bps[0] < -3.0f || state_.lead_delta_bps[0] < -8.0f) && state_.force_trade_mode == 0) {
+            state_.reject_code[sym] = 11; // BTC_SHIELD
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
+        // Binance lead confirmation when dual-lead is fresh
+        const bool has_bn = state_.lead_valid[sym] != 0 && (now_ns - state_.last_bn_ns[sym]) <= 1'500'000'000LL;
+        if (has_bn && state_.force_trade_mode == 0) {
+            const bool lead_ok = state_.lead_delta_bps[sym] >= 0.15f ||
+                                 (state_.lead_delta_bps[sym] >= -0.35f && state_.kf_vel_bps[sym] >= 0.15f);
+            if (!lead_ok) {
+                state_.reject_code[sym] = 21; // LEAD_NOT_POSITIVE
+                state_.last_action[sym] = ACTION_NONE;
+                return ACTION_NONE;
+            }
+        }
+    }
+
+    int32_t active_slots = 0;
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        if (state_.inv_qty[i] > 0.0 || state_.active_bid_px[i] > 0.0) ++active_slots;
+    }
+
+    const double step = state_.step_size[sym];
+    const double sym_throttle = (state_.sym_loss_streak[sym] >= 2) ? 0.50 : 1.0;
+    const double target_notional = std::fmax(state_.min_notional[sym], max_pos_usdt * sym_throttle);
+    const double order_notional = std::fmin(state_.free_usdt * 0.95, target_notional);
+    const double qty = (state_.exec_bid_px[sym] > 0.0 && step > 0.0)
+        ? std::floor((order_notional / state_.exec_bid_px[sym]) / step) * step
+        : 0.0;
+    state_.exec_qty[sym] = qty;
+
+    if (!has_resting_buy) {
+        if (active_slots < state_.max_slots &&
+            qty * state_.exec_bid_px[sym] >= state_.min_notional[sym] - 1e-6 &&
+            state_.free_usdt >= qty * state_.exec_bid_px[sym]) {
+            state_.reject_code[sym] = 0;
+            state_.active_bid_px[sym] = state_.exec_bid_px[sym];
+            state_.active_bid_ts_ns[sym] = now_ns;
+            state_.own_bid_px[sym] = state_.exec_bid_px[sym];
+            state_.own_bid_qty[sym] = qty;
+            state_.total_orders_placed += 1ULL;
+            state_.last_action[sym] = ACTION_PLACE_MAKER_BUY;
+            state_.ring.push_event(ExecEventSlot{
+                now_ns, sym, ACTION_PLACE_MAKER_BUY, state_.regime[sym], 0,
+                state_.exec_bid_px[sym], qty, state_.p_whale[sym], state_.p_hat_tox[sym],
+                state_.vpin[sym], state_.kf_x_bps[sym], r_off_bps - delta_bid_bps, state_.t_exit_s[sym]
+            });
+            return ACTION_PLACE_MAKER_BUY;
+        }
+        state_.reject_code[sym] = 19; // ESCROW_OR_SLOT_GUARD
+        state_.last_action[sym] = ACTION_NONE;
+        return ACTION_NONE;
+    }
+
+    state_.reject_code[sym] = 0;
+    // RG Reprice Hysteresis: downward-only >= 2 ticks AND >= 500 ms (Reprice = 0 upward chase!)
+    const bool downward = state_.exec_bid_px[sym] <= state_.active_bid_px[sym] - 2.0 * tick + 1e-12;
+    const bool hyst_ok = (now_ns - state_.active_bid_ts_ns[sym]) >= REPRICE_HYST_NS;
+    if (downward && hyst_ok && qty * state_.exec_bid_px[sym] >= state_.min_notional[sym] - 1e-6) {
+        state_.active_bid_px[sym] = state_.exec_bid_px[sym];
+        state_.active_bid_ts_ns[sym] = now_ns;
+        state_.own_bid_px[sym] = state_.exec_bid_px[sym];
+        state_.own_bid_qty[sym] = qty;
+        state_.total_stale_cancels += 1ULL;
+        state_.total_orders_placed += 1ULL;
+        state_.last_action[sym] = ACTION_MODIFY_MAKER_BUY;
+        return ACTION_MODIFY_MAKER_BUY;
+    }
+
+    state_.last_action[sym] = ACTION_NONE;
+    return ACTION_NONE;
+}
+
+int32_t UnifiedKernel::on_tick(
+    int32_t sym,
+    double raw_bid_px,
+    double raw_bid_qty,
+    double raw_ask_px,
+    double raw_ask_qty,
+    int64_t now_ns
+) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE) return ACTION_NONE;
+    const uint64_t t0 = monotonic_now_ns();
+
+    const int64_t prev_ns = state_.last_mx_ns[sym];
+    const float dt_s = (prev_ns > 0 && now_ns > prev_ns)
+        ? simd::clampf(static_cast<float>(now_ns - prev_ns) * 1e-9f, 1e-4f, 1.0f)
+        : 0.005f;
+
+    stage0_rg1_prefilter(sym, raw_bid_px, raw_bid_qty, raw_ask_px, raw_ask_qty, now_ns);
+    if (state_.crossed_book[sym] != 0) {
+        state_.last_mx_ns[sym] = now_ns;
+        const uint64_t t1 = monotonic_now_ns();
+        state_.hot_hist.record_ns(t1 >= t0 ? (t1 - t0) : 0ULL);
+        state_.total_ticks += 1ULL;
+        return ACTION_CANCEL_BUY;
+    }
+    state_.last_mx_ns[sym] = now_ns;
+
+    const bool has_bn = state_.lead_valid[sym] != 0 && (now_ns - state_.last_bn_ns[sym] <= 1'500'000'000LL);
+    const float y_bn_bps = state_.micro_bn_bps[sym] - state_.basis_ema_bps[sym];
+
+    stage1_bierman_kalman(sym, dt_s, state_.micro_mx_bps[sym], y_bn_bps, has_bn, false);
+    stage2_hot_graph_coherence(sym);
+    stage3_hawkes_vpin_schmitt(sym, now_ns);
+    stage4_pulse_forward(sym);
+
+    if (state_.last_epoch_ns == 0 || (now_ns - state_.last_epoch_ns) >= EPOCH_NS) {
+        run_snapshot_slice(now_ns);
+    }
+
+    const int32_t act = stage5_rg4_spot_quote_and_exit(sym, now_ns);
+
+    const uint64_t t1 = monotonic_now_ns();
+    state_.hot_hist.record_ns(t1 >= t0 ? (t1 - t0) : 0ULL);
+    state_.total_ticks += 1ULL;
+    return act;
+}
+
+void UnifiedKernel::on_trade(
+    int32_t sym,
+    double price,
+    double qty,
+    bool is_buy_aggressor,
+    bool is_binance,
+    int64_t /*now_ns*/
+) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE || qty <= 0.0 || price <= 0.0) return;
+    const uint64_t t0 = monotonic_now_ns();
+
+    if (is_binance) {
+        if (!is_buy_aggressor) {
+            state_.e_bn[sym] += cfg_.alpha_bn * simd::clampf(static_cast<float>(qty * price) / 1000.0f, 0.05f, 3.0f);
+        }
+        const uint64_t t1 = monotonic_now_ns();
+        state_.hot_hist.record_ns(t1 >= t0 ? (t1 - t0) : 0ULL);
+        state_.total_ticks += 1ULL;
+        return;
+    }
+
+    // O(1) Volume-Synchronized VPIN (B = 50 circular float ring buffer, adaptive bucket target)
+    const float vol_usdt = static_cast<float>(price * qty);
+    state_.vpin_ema_vol[sym] = 0.05f * vol_usdt + 0.95f * state_.vpin_ema_vol[sym];
+    if (is_buy_aggressor) {
+        state_.vpin_bucket_buy[sym] += vol_usdt;
+    } else {
+        state_.vpin_bucket_sell[sym] += vol_usdt;
+    }
+
+    const float v_bar = std::fmax(250.0f, state_.vpin_bucket_target[sym]);
+    const float cur_vol = state_.vpin_bucket_buy[sym] + state_.vpin_bucket_sell[sym];
+    if (cur_vol >= v_bar) {
+        const float imb = std::fabs(state_.vpin_bucket_buy[sym] - state_.vpin_bucket_sell[sym]) / cur_vol;
+        const int32_t ridx = state_.vpin_ring_idx[sym];
+        const float prev_ring = state_.vpin_imb_ring[sym][ridx];
+        state_.vpin_running_sum[sym] = std::fmax(0.0f, state_.vpin_running_sum[sym] - prev_ring + imb);
+        state_.vpin_imb_ring[sym][ridx] = imb;
+        state_.vpin_ring_idx[sym] = (ridx + 1) % VPIN_BUCKETS;
+        state_.vpin[sym] = simd::clampf(state_.vpin_running_sum[sym] / static_cast<float>(VPIN_BUCKETS), 0.0f, 1.0f);
+        state_.vpin_bucket_buy[sym] = 0.0f;
+        state_.vpin_bucket_sell[sym] = 0.0f;
+    }
+
+    // Update Hawkes sell shock if aggressive sell print
+    if (!is_buy_aggressor) {
+        state_.e_mx[sym] += cfg_.alpha_mx * simd::clampf(vol_usdt / 500.0f, 0.05f, 2.5f);
+    }
+
+    const uint64_t t1 = monotonic_now_ns();
+    state_.hot_hist.record_ns(t1 >= t0 ? (t1 - t0) : 0ULL);
+    state_.total_ticks += 1ULL;
+}
+
+bool UnifiedKernel::simulate_fill(int32_t sym, bool is_buy, double fill_px, double fill_qty, int64_t now_ns) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE || fill_px <= 0.0 || fill_qty <= 0.0) return false;
+
+    if (is_buy) {
+        const double cost = fill_px * fill_qty;
+        if (cost > state_.free_usdt + 1e-9) return false;
+        state_.free_usdt -= cost;
+        const double prev_qty = state_.inv_qty[sym];
+        const double prev_cost = state_.inv_cost_usdt[sym];
+        const double new_qty = prev_qty + fill_qty;
+        const double new_cost = prev_cost + cost;
+        state_.inv_qty[sym] = new_qty;
+        state_.inv_cost_usdt[sym] = new_cost;
+        state_.inv_entry_px[sym] = (new_qty > 0.0) ? (new_cost / new_qty) : fill_px;
+        if (prev_qty <= 0.0) state_.inv_opened_ns[sym] = now_ns;
+        state_.active_bid_px[sym] = 0.0;
+        state_.own_bid_px[sym] = 0.0;
+        state_.own_bid_qty[sym] = 0.0;
+        state_.total_orders_filled += 1ULL;
+
+        // RG-5 Enqueue delayed markout context into RingBuffer256 (0 allocation)
+        PulsePendingLabel lbl{};
+        lbl.fill_ts_ns = now_ns;
+        lbl.fill_px = fill_px;
+        lbl.sym = sym;
+        lbl.active = 1;
+        std::memcpy(lbl.x_feat, state_.last_x[sym], sizeof(lbl.x_feat));
+        std::memcpy(lbl.h, state_.last_h[sym], sizeof(lbl.h));
+        std::memcpy(lbl.g_z, state_.last_g[sym], sizeof(lbl.g_z));
+        state_.ring.enqueue_label(lbl);
+        return true;
+    }
+
+    // Spot-only SELL (Invariant 1: inv_qty >= 0.0 always!)
+    const double sell_qty = std::fmin(fill_qty, state_.inv_qty[sym]);
+    if (sell_qty <= 0.0) return false;
+    const double ratio = sell_qty / state_.inv_qty[sym];
+    const double cost_rel = state_.inv_cost_usdt[sym] * ratio;
+    const double proceeds = fill_px * sell_qty; // 0% LIMIT_MAKER fee (FEE_RATE = 0.0)
+    const double pnl = proceeds - cost_rel;
+
+    state_.free_usdt += proceeds;
+    state_.realized_pnl_usdt += pnl;
+    state_.inv_qty[sym] = std::fmax(0.0, state_.inv_qty[sym] - sell_qty);
+    state_.inv_cost_usdt[sym] = std::fmax(0.0, state_.inv_cost_usdt[sym] - cost_rel);
+    if (state_.inv_qty[sym] <= 1e-12) {
+        state_.inv_qty[sym] = 0.0;
+        state_.inv_cost_usdt[sym] = 0.0;
+        state_.inv_entry_px[sym] = 0.0;
+        state_.active_ask_px[sym] = 0.0;
+        state_.own_ask_px[sym] = 0.0;
+        state_.own_ask_qty[sym] = 0.0;
+        state_.inv_opened_ns[sym] = 0;
+        state_.last_exit_ns[sym] = now_ns;
+        if (pnl < -1e-6) {
+            state_.sym_loss_streak[sym] += 1;
+            if (state_.sym_loss_streak[sym] >= 2) {
+                state_.sym_loss_cooldown_until_ns[sym] = now_ns + 15'000'000'000LL;
+            }
+        } else {
+            state_.sym_loss_streak[sym] = 0;
+            state_.sym_loss_cooldown_until_ns[sym] = 0;
+        }
+    }
+    state_.total_orders_filled += 1ULL;
+    return true;
+}
+
+void UnifiedKernel::trigger_emergency_circuit_breaker(int64_t now_ns) noexcept {
+    state_.circuit_breaker_triggered = 1;
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        state_.active_bid_px[i] = 0.0;
+        state_.own_bid_px[i] = 0.0;
+        state_.own_bid_qty[i] = 0.0;
+        if (state_.inv_qty[i] > 0.0 && state_.best_bid[i] > 0.0) {
+            // COLLAR_IOC emergency spot liquidation strictly under 3.00% CB
+            simulate_fill(i, false, state_.best_bid[i], state_.inv_qty[i], now_ns);
+        }
+    }
+}
+
+} // namespace sovereign

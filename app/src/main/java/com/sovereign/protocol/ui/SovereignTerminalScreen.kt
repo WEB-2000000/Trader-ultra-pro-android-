@@ -292,6 +292,7 @@ fun SovereignTerminalScreen(
                                 snapshot = snapshot,
                                 onToggleHalt = viewModel::setHalted,
                                 onToggleForceTrade = viewModel::setForceTradeMode,
+                                onToggleShadowMode = viewModel::setShadowModeEnabled,
                                 onRecalibrateBrain = viewModel::recalibrateBrain,
                                 onClearQuarantines = viewModel::clearAllQuarantines,
                                 onResetCapital = viewModel::resetCapital,

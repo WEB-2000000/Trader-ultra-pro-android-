@@ -67,11 +67,11 @@ fun OverviewTab(
         modifier = modifier
             .fillMaxSize()
             .testTag("overview_tab_list"),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // Status & Regime Ribbon
-        item(key = "status_ribbon") {
+        item(key = "status_ribbon", contentType = "ribbon") {
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -122,7 +122,7 @@ fun OverviewTab(
         }
 
         // Hero Card: 4-Bucket Balance Conservation & Equity
-        item(key = "portfolio_card") {
+        item(key = "portfolio_card", contentType = "hero") {
             val kpi = snapshot.kpis
             val pnlColor = when {
                 kpi.netPnlUsdt > 1e-12 -> SovereignColors.Positive
@@ -267,7 +267,7 @@ fun OverviewTab(
         }
 
         // Profit-Lock Ratchet & Kelly + Bayesian HMM + 6D RLS Brain
-        item(key = "ratchet_and_brain") {
+        item(key = "ratchet_and_brain", contentType = "cards") {
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                 val wide = maxWidth >= 680.dp
                 if (wide) {
@@ -285,7 +285,7 @@ fun OverviewTab(
         }
 
         // Maker Execution Summary Card
-        item(key = "maker_telemetry_card") {
+        item(key = "maker_telemetry_card", contentType = "telemetry") {
             val ex = snapshot.execStats
             GlassCard(modifier = Modifier.testTag("maker_telemetry_card")) {
                 CardSectionHeader(
@@ -367,8 +367,103 @@ fun OverviewTab(
             }
         }
 
+        // C++20 NEON Shadow Kernel Comparison Card
+        item(key = "shadow_kernel_card", contentType = "shadow_kernel") {
+            val sk = snapshot.shadowKernel
+            val skRegimeColor = when (sk.regimeCode) {
+                2 -> SovereignColors.Negative
+                1 -> SovereignColors.Warning
+                else -> if (sk.nativeLoaded && sk.shadowEnabled) SovereignColors.Emerald else SovereignColors.Neutral
+            }
+            val skBadgeText = when {
+                !sk.nativeLoaded -> "JVM FALLBACK"
+                !sk.shadowEnabled -> "KOTLIN FALLBACK"
+                else -> "PRIMARY ${sk.regimeLabel}"
+            }
+            val skDeltaOk = sk.conservationDeltaUsd < 0.001
+
+            GlassCard(
+                modifier = Modifier.testTag("shadow_kernel_card"),
+                borderBrush = if (sk.regimeCode == 2) {
+                    Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
+                } else {
+                    SovereignColors.BorderGlassBrush
+                },
+            ) {
+                CardSectionHeader(
+                    title = stringResource(R.string.card_shadow_kernel_title),
+                    badge = {
+                        StatusPill(
+                            text = skBadgeText,
+                            textColor = skRegimeColor,
+                            pulsingDot = sk.nativeLoaded && sk.shadowEnabled && sk.totalTicks > 0L,
+                        )
+                    },
+                )
+                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MetricCell(
+                            label = stringResource(R.string.label_shadow_parity),
+                            value = String.format(Locale.US, "%.1f%%", sk.parityScorePct),
+                            unit = String.format(Locale.US, "(%.1fbps)", sk.parityAvgBps),
+                            valueColor = if (sk.nativeLoaded && sk.totalTicks > 0L) SovereignColors.Emerald else SovereignColors.Neutral,
+                            numericValue = sk.parityScorePct,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.label_shadow_p99),
+                            value = if (sk.hotP99Ns > 0L) "${sk.hotP99Ns}" else "0",
+                            unit = "ns",
+                            valueColor = if (sk.hotP99Ns in 1L..7_999L) SovereignColors.Emerald else if (sk.hotP99Ns >= 8_000L) SovereignColors.Warning else SovereignColors.Neutral,
+                            numericValue = sk.hotP99Ns.toDouble(),
+                            muteWhenZero = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.label_shadow_snap),
+                            value = String.format(Locale.US, "%.1f", sk.snapshotUs),
+                            unit = "µs",
+                            valueColor = if (sk.snapshotUs > 0.0 && sk.snapshotUs < 1000.0) SovereignColors.Champagne else SovereignColors.Neutral,
+                            numericValue = sk.snapshotUs,
+                            muteWhenZero = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    SubtleDivider()
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MetricCell(
+                            label = stringResource(R.string.label_shadow_tox),
+                            value = String.format(Locale.US, "%.2f / %.2f", sk.maxVpin, sk.maxPTox),
+                            valueColor = if (sk.maxPTox >= 0.72) SovereignColors.Negative else if (sk.maxVpin > 0.0 || sk.maxPTox > 0.0) SovereignColors.TextPrimary else SovereignColors.Neutral,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.label_shadow_rvga),
+                            value = "${sk.rVgaUpdates} / ${sk.totalTicks}",
+                            valueColor = if (sk.totalTicks > 0L) SovereignColors.TextPrimary else SovereignColors.Neutral,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.label_shadow_delta),
+                            value = String.format(Locale.US, "%.4f", sk.conservationDeltaUsd),
+                            valueColor = if (skDeltaOk) SovereignColors.Positive else SovereignColors.Negative,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        }
+
         // Active Spot Positions Header
-        item(key = "positions_header") {
+        item(key = "positions_header", contentType = "header") {
             CardSectionHeader(
                 title = stringResource(R.string.card_active_positions_title),
                 badge = {
@@ -382,7 +477,7 @@ fun OverviewTab(
         }
 
         if (snapshot.positions.isEmpty()) {
-            item(key = "positions_empty") {
+            item(key = "positions_empty", contentType = "empty") {
                 EmptyStateCard(
                     icon = Icons.Outlined.AccountBalanceWallet,
                     iconContentDescription = stringResource(R.string.cd_empty_state_icon),
@@ -392,7 +487,7 @@ fun OverviewTab(
                 )
             }
         } else {
-            items(snapshot.positions, key = { it.symbol }) { pos ->
+            items(snapshot.positions, key = { it.symbol }, contentType = { "position" }) { pos ->
                 ActivePositionCard(pos)
             }
         }
@@ -457,6 +552,7 @@ private fun ProfitLockCard(snapshot: EngineSnapshot, modifier: Modifier) {
                 StatusPill(
                     text = String.format(Locale.US, "Γ_vel %.2fx", pl.velocityMultiplier),
                     textColor = SovereignColors.Emerald,
+                    uppercase = false,
                 )
             },
         )

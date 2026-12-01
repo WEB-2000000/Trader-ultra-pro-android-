@@ -340,6 +340,7 @@ class Bar1mIndicatorBank(
     }
 
     fun getAtr1m(idx: Int): Double? = if (idx in 0 until count && atrReady[idx]) atrValue[idx] else null
+    fun getAtr1mPrimitive(idx: Int): Double = if (idx in 0 until count && atrReady[idx]) atrValue[idx] else Double.NaN
     fun getAtrFast1m(idx: Int): Double? = if (idx in 0 until count && atrFastReady[idx]) atrFastValue[idx] else null
     fun getAtrSlow1m(idx: Int): Double? = if (idx in 0 until count && atrSlowReady[idx]) atrSlow1m[idx] else null
     fun getEma200(idx: Int): Double? = if (idx in 0 until count && emaReady[idx]) emaValue[idx] else null

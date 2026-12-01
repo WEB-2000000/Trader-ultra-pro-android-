@@ -181,6 +181,54 @@ data class ExecutionStatsSnapshot(
 )
 
 @Immutable
+data class ShadowSymbolTelemetry(
+    val symbolIndex: Int = 0,
+    val regimeCode: Int = 0,
+    val lastActionCode: Int = 0,
+    val resyncRequired: Boolean = false,
+    val trendingDefense: Boolean = false,
+    val kfXBps: Double = 0.0,
+    val pWhale: Double = 0.0,
+    val vpin: Double = 0.0,
+    val pHatTox: Double = 0.0,
+    val cGraph: Double = 0.0,
+    val sT: Double = 0.0,
+    val tExitS: Double = 10.0,
+    val execBidPx: Double = 0.0,
+    val execAskPx: Double = 0.0,
+    val invQty: Double = 0.0,
+    val parityDiffBps: Double = 0.0,
+)
+
+@Immutable
+data class ShadowKernelUiSnapshot(
+    val nativeLoaded: Boolean = false,
+    val shadowEnabled: Boolean = true,
+    val regimeCode: Int = 0,
+    val regimeLabel: String = "BENIGN",
+    val hotMeanUs: Double = 0.0,
+    val hotP99Us: Double = 0.0,
+    val hotP99Ns: Long = 0L,
+    val snapshotUs: Double = 0.0,
+    val equityUsdt: Double = 10.0,
+    val conservationDeltaUsd: Double = 0.0,
+    val totalTicks: Long = 0L,
+    val ordersPlaced: Long = 0L,
+    val ordersFilled: Long = 0L,
+    val adverseCancels: Long = 0L,
+    val fillRatePct: Double = 0.0,
+    val adverseCancelRatePct: Double = 0.0,
+    val rVgaUpdates: Long = 0L,
+    val maxSlots: Int = 1,
+    val circuitBreakerTriggered: Boolean = false,
+    val maxVpin: Double = 0.0,
+    val maxPTox: Double = 0.0,
+    val parityAvgBps: Double = 0.0,
+    val parityScorePct: Double = 100.0,
+    val perSym: List<ShadowSymbolTelemetry> = emptyList(),
+)
+
+@Immutable
 data class EngineSnapshot(
     val version: Int = 2,
     val connected: Boolean = false,
@@ -215,6 +263,7 @@ data class EngineSnapshot(
     val kpis: EngineKpiSnapshot = EngineKpiSnapshot(),
     val execStats: ExecutionStatsSnapshot = ExecutionStatsSnapshot(),
     val readiness: ReadinessStatusSnapshot = ReadinessStatusSnapshot(),
+    val shadowKernel: ShadowKernelUiSnapshot = ShadowKernelUiSnapshot(),
     val waveWins: Int = 0,
     val waveLosses: Int = 0,
     val maxWaveCapturePct: Double = 0.0,

@@ -4,43 +4,43 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import com.sovereign.protocol.engine.ApiCredentialsConfig
 import com.sovereign.protocol.engine.EngineSnapshot
-import com.sovereign.protocol.engine.FastBrainActor
-import com.sovereign.protocol.storage.SovereignStateStore
+import com.sovereign.protocol.engine.SovereignEngineService
 import kotlinx.coroutines.flow.StateFlow
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val stateStore = SovereignStateStore(application.filesDir)
-    private val actor = FastBrainActor(
+    private val engineService = SovereignEngineService(
         rootDir = application.filesDir,
         connectNetwork = true,
     )
 
-    val snapshotFlow: StateFlow<EngineSnapshot> = actor.snapshotFlow
+    val snapshotFlow: StateFlow<EngineSnapshot> = engineService.snapshotFlow
 
     init {
-        actor.start()
+        engineService.startEngine()
     }
 
-    fun getCurrentApiConfig(): ApiCredentialsConfig = stateStore.loadApiConfig()
+    fun getCurrentApiConfig(): ApiCredentialsConfig = engineService.getCurrentApiConfig()
 
-    fun setHalted(halt: Boolean) = actor.setHalted(halt)
+    fun setHalted(halt: Boolean) = engineService.setHalted(halt)
 
-    fun setForceTradeMode(enabled: Boolean) = actor.setForceTradeMode(enabled)
+    fun setForceTradeMode(enabled: Boolean) = engineService.setForceTradeMode(enabled)
 
-    fun recalibrateBrain() = actor.recalibrateBrain()
+    fun setShadowModeEnabled(enabled: Boolean) = engineService.setShadowModeEnabled(enabled)
 
-    fun clearAllQuarantines() = actor.clearAllQuarantines()
+    fun recalibrateBrain() = engineService.recalibrateBrain()
 
-    fun resetCapital() = actor.resetCapital()
+    fun clearAllQuarantines() = engineService.clearAllQuarantines()
 
-    fun resetCircuitBreaker() = actor.resetCircuitBreaker()
+    fun resetCapital() = engineService.resetCapital()
 
-    fun emergencyFlatten() = actor.emergencyFlatten()
+    fun resetCircuitBreaker() = engineService.resetCircuitBreaker()
 
-    fun applyApiCredentials(config: ApiCredentialsConfig) = actor.applyApiCredentials(config)
+    fun emergencyFlatten() = engineService.emergencyFlatten()
+
+    fun applyApiCredentials(config: ApiCredentialsConfig) = engineService.applyApiCredentials(config)
 
     override fun onCleared() {
         super.onCleared()
-        actor.shutdown()
+        engineService.shutdownEngine()
     }
 }

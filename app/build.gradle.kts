@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "com.sovereign.protocol"
     compileSdk = 36
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.sovereign.protocol"
@@ -15,6 +16,33 @@ android {
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf(
+                    "-std=c++20",
+                    "-O3",
+                    "-fno-exceptions",
+                    "-fno-rtti",
+                    "-ffp-contract=fast",
+                    "-fstrict-aliasing",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                )
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.31.6"
+        }
     }
 
     signingConfigs {
@@ -88,6 +116,10 @@ tasks.register("syncApkToAppFolder") {
         val dst = projectDir.resolve("SovereignProtocol.apk")
         src.copyTo(dst, overwrite = true)
     }
+}
+
+tasks.matching { it.name == "assembleDebug" }.configureEach {
+    finalizedBy("syncApkToAppFolder")
 }
 
 

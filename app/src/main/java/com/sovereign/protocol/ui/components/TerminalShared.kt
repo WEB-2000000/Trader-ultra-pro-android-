@@ -82,6 +82,7 @@ import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 import com.sovereign.protocol.ui.theme.SovereignShapeTokens
 import kotlinx.coroutines.delay
+import java.math.BigDecimal
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -239,20 +240,26 @@ fun StatusPill(
     borderColor: Color = textColor.copy(alpha = 0.40f),
     pulsingDot: Boolean = false,
     dotColor: Color = SovereignColors.EmeraldBright,
+    uppercase: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val effectiveBg = if (bgColor.alpha > 0.20f) textColor.copy(alpha = 0.14f) else bgColor
-    val effectiveBorder = textColor.copy(alpha = 0.40f)
-    val pulseTransition = rememberInfiniteTransition(label = "pill_pulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2500, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "pill_pulse_alpha",
-    )
+    val effectiveBorder = if (borderColor == textColor.copy(alpha = 0.40f)) textColor.copy(alpha = 0.40f) else borderColor
+    val pulseAlpha = if (pulsingDot) {
+        val pulseTransition = rememberInfiniteTransition(label = "pill_pulse")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2500, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "pill_pulse_alpha",
+        )
+        animated
+    } else {
+        1.0f
+    }
 
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
         Row(
@@ -273,7 +280,7 @@ fun StatusPill(
                 )
             }
             Text(
-                text = text.uppercase(Locale.US),
+                text = if (uppercase) text.uppercase(Locale.US) else text,
                 color = textColor,
                 fontFamily = JetBrainsMonoFamily,
                 fontWeight = FontWeight.SemiBold,
@@ -297,6 +304,7 @@ fun LtrNumber(
     muteWhenZero: Boolean = true,
     flashOnChange: Boolean = true,
     fontSize: TextUnit = 15.sp,
+    minFontSize: TextUnit = 9.sp,
     fontWeight: FontWeight = FontWeight.Medium,
     textAlign: TextAlign = TextAlign.Start,
 ) {
@@ -326,8 +334,10 @@ fun LtrNumber(
         label = "ltr_number_flash",
     )
 
+    var fittedFontSize by remember(text, unit, fontSize) { mutableStateOf(fontSize) }
+
     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        val annotated = remember(text, unit, animatedColor, fontSize) {
+        val annotated = remember(text, unit, fittedFontSize) {
             buildAnnotatedString {
                 append(text)
                 if (!unit.isNullOrBlank()) {
@@ -335,7 +345,7 @@ fun LtrNumber(
                     withStyle(
                         SpanStyle(
                             color = SovereignColors.TextSecondary,
-                            fontSize = fontSize * 0.70f,
+                            fontSize = fittedFontSize * 0.70f,
                             fontWeight = FontWeight.Normal,
                         ),
                     ) {
@@ -350,11 +360,18 @@ fun LtrNumber(
             color = animatedColor,
             fontFamily = JetBrainsMonoFamily,
             fontWeight = fontWeight,
-            fontSize = fontSize,
+            fontSize = fittedFontSize,
             textAlign = textAlign,
             maxLines = 1,
             softWrap = false,
-            overflow = TextOverflow.Clip,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layoutResult ->
+                if ((layoutResult.didOverflowWidth || layoutResult.hasVisualOverflow) &&
+                    fittedFontSize.value > minFontSize.value
+                ) {
+                    fittedFontSize = (fittedFontSize.value - 1f).coerceAtLeast(minFontSize.value).sp
+                }
+            },
             style = TextStyle(
                 fontFeatureSettings = "tnum",
                 textDirection = TextDirection.Ltr,
@@ -373,6 +390,8 @@ fun MetricCell(
     numericValue: Double? = null,
     muteWhenZero: Boolean = false,
     alignEnd: Boolean = false,
+    fontSize: TextUnit = 15.sp,
+    minFontSize: TextUnit = 9.sp,
 ) {
     Column(
         modifier = modifier,
@@ -396,7 +415,8 @@ fun MetricCell(
             numericValue = numericValue,
             baseColor = valueColor,
             muteWhenZero = muteWhenZero,
-            fontSize = 15.sp,
+            fontSize = fontSize,
+            minFontSize = minFontSize,
             fontWeight = FontWeight.Medium,
             textAlign = if (alignEnd) TextAlign.End else TextAlign.Start,
         )
@@ -807,6 +827,20 @@ fun fmtNum(v: Double?, decimals: Int = 2, signed: Boolean = false): String {
     if (v == null || !v.isFinite()) return "—"
     val fmt = if (signed) "%+.${decimals}f" else "%.${decimals}f"
     return String.format(Locale.US, fmt, v)
+}
+
+fun fmtSpreadBps(v: Double?): String {
+    if (v == null || !v.isFinite()) return "—"
+    return if (abs(v) > 0.0 && abs(v) < 0.05) {
+        String.format(Locale.US, "%.3f", v)
+    } else {
+        String.format(Locale.US, "%.2f", v)
+    }
+}
+
+fun fmtTickSize(tick: Double): String {
+    if (!tick.isFinite() || tick <= 0.0) return "0"
+    return BigDecimal.valueOf(tick).stripTrailingZeros().toPlainString()
 }
 
 fun fmtTimeHms(tsMs: Long): String {

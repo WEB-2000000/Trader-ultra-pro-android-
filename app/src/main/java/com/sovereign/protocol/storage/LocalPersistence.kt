@@ -526,6 +526,12 @@ class SovereignStateStore(rootDir: File?) {
             circuitBreakerTriggered = obj["circuitBreakerTriggered"]?.asBool(false) ?: false,
             positions = positions,
             closedTrades = closedTrades,
+            totalOrdersPlaced = obj["totalOrdersPlaced"]?.asInt(0) ?: 0,
+            totalFilledOrders = obj["totalFilledOrders"]?.asInt(0) ?: 0,
+            totalAdverseCancels = obj["totalAdverseCancels"]?.asInt(0) ?: 0,
+            totalStaleCancels = obj["totalStaleCancels"]?.asInt(0) ?: 0,
+            totalBenignRequotes = obj["totalBenignRequotes"]?.asInt(0) ?: 0,
+            totalSlippageBpsSum = obj["totalSlippageBpsSum"]?.asDouble(0.0) ?: 0.0,
         )
     }
 
@@ -544,6 +550,12 @@ class SovereignStateStore(rootDir: File?) {
             append(",\"lastLossAtMs\":").append(p.lastLossAtMs)
             append(",\"tradeCount\":").append(p.tradeCount)
             append(",\"circuitBreakerTriggered\":").append(p.circuitBreakerTriggered)
+            append(",\"totalOrdersPlaced\":").append(p.totalOrdersPlaced)
+            append(",\"totalFilledOrders\":").append(p.totalFilledOrders)
+            append(",\"totalAdverseCancels\":").append(p.totalAdverseCancels)
+            append(",\"totalStaleCancels\":").append(p.totalStaleCancels)
+            append(",\"totalBenignRequotes\":").append(p.totalBenignRequotes)
+            append(",\"totalSlippageBpsSum\":").append(MiniJson.fmtNum(p.totalSlippageBpsSum))
             append(",\"positions\":[")
             p.positions.forEachIndexed { idx, pos ->
                 if (idx > 0) append(',')

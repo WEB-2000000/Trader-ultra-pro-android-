@@ -188,6 +188,7 @@ object BayesianMath {
         val eps0 = 0.05
         val lb = if (lambdaBuy.isFinite() && lambdaBuy > 0.0) lambdaBuy else 0.0
         val ls = if (lambdaSell.isFinite() && lambdaSell > 0.0) lambdaSell else 0.0
+        if (abs(lb - ls) <= 1e-12) return 1.0
         val denom = lb + ls + 2.0 * eps0
         val pB = clip((lb + eps0) / denom, 1e-12, 1.0 - 1e-12)
         val pS = 1.0 - pB

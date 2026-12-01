@@ -67,24 +67,31 @@ fun ExecutionsTab(
     modifier: Modifier = Modifier,
 ) {
     var selectedSymbol by remember { mutableStateOf("ALL") }
+    var fillsOnly by remember { mutableStateOf(false) }
 
-    val filteredExecutions = remember(snapshot.recentExecutions, selectedSymbol) {
+    val symbolFiltered = remember(snapshot.recentExecutions, selectedSymbol) {
         if (selectedSymbol == "ALL") {
             snapshot.recentExecutions
         } else {
             snapshot.recentExecutions.filter { it.symbol == selectedSymbol }
         }
     }
+    val fillCountMatchingSymbol = remember(symbolFiltered) {
+        symbolFiltered.count { isExecutedFillAction(it.action) }
+    }
+    val filteredExecutions = remember(symbolFiltered, fillsOnly) {
+        if (!fillsOnly) symbolFiltered else symbolFiltered.filter { isExecutedFillAction(it.action) }
+    }
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
             .testTag("executions_tab"),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         // Sub-8us Hot-Path StageProfiler Card
-        item(key = "stage_profiler_card") {
+        item(key = "stage_profiler_card", contentType = "profiler") {
             val withinTarget = snapshot.meanTickUs <= SovereignConfig.HOT_PATH_TARGET_US
             GlassCard(
                 modifier = Modifier.testTag("stage_profiler_card"),
@@ -271,47 +278,70 @@ fun ExecutionsTab(
             }
         }
 
-        // Pair Filter Chips
-        item(key = "pair_filter_chips") {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                LuxuryFilterChip(
-                    label = stringResource(R.string.filter_all),
-                    selected = selectedSymbol == "ALL",
-                    onClick = { selectedSymbol = "ALL" },
-                    modifier = Modifier.testTag("filter_chip_all"),
-                )
-                SovereignConfig.TRADING_PAIRS.forEachIndexed { i, sym ->
-                    val shortSym = SovereignConfig.BASE_ASSETS[i]
+        // Event Mode Toggle (ALL EVENTS vs EXECUTED FILLS) + Pair Filter Chips
+        item(key = "pair_filter_chips", contentType = "filters") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     LuxuryFilterChip(
-                        label = shortSym,
-                        selected = selectedSymbol == sym,
-                        onClick = { selectedSymbol = sym },
-                        modifier = Modifier.testTag("filter_chip_$shortSym"),
+                        label = stringResource(R.string.filter_all_events),
+                        selected = !fillsOnly,
+                        onClick = { fillsOnly = false },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("filter_mode_all"),
                     )
+                    LuxuryFilterChip(
+                        label = "${stringResource(R.string.filter_executed_fills)} ($fillCountMatchingSymbol)",
+                        selected = fillsOnly,
+                        onClick = { fillsOnly = true },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("filter_mode_fills"),
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LuxuryFilterChip(
+                        label = stringResource(R.string.filter_all),
+                        selected = selectedSymbol == "ALL",
+                        onClick = { selectedSymbol = "ALL" },
+                        modifier = Modifier.testTag("filter_chip_all"),
+                    )
+                    SovereignConfig.TRADING_PAIRS.forEachIndexed { i, sym ->
+                        val shortSym = SovereignConfig.BASE_ASSETS[i]
+                        LuxuryFilterChip(
+                            label = shortSym,
+                            selected = selectedSymbol == sym,
+                            onClick = { selectedSymbol = sym },
+                            modifier = Modifier.testTag("filter_chip_$shortSym"),
+                        )
+                    }
                 }
             }
         }
 
         // Execution Ring Header
-        item(key = "ring_header") {
+        item(key = "ring_header", contentType = "header") {
             CardSectionHeader(
                 title = stringResource(R.string.executions_ring_title),
                 badge = {
                     StatusPill(
-                        text = "${filteredExecutions.size} ENTRIES",
-                        textColor = if (filteredExecutions.isNotEmpty()) SovereignColors.Emerald else SovereignColors.TextSecondary,
+                        text = "$fillCountMatchingSymbol FILLS / ${symbolFiltered.size}",
+                        textColor = if (fillCountMatchingSymbol > 0) SovereignColors.Emerald else SovereignColors.TextSecondary,
                     )
                 },
             )
         }
 
         if (filteredExecutions.isEmpty()) {
-            item(key = "empty_exec_card") {
+            item(key = "empty_exec_card", contentType = "empty") {
                 EmptyStateCard(
                     icon = Icons.AutoMirrored.Outlined.ReceiptLong,
                     iconContentDescription = stringResource(R.string.cd_empty_state_icon),
@@ -321,14 +351,14 @@ fun ExecutionsTab(
                 )
             }
         } else {
-            items(filteredExecutions, key = { it.id }) { entry ->
+            items(filteredExecutions, key = { it.id }, contentType = { "execution_row" }) { entry ->
                 ExecutionEntryRow(entry)
             }
         }
 
         // Recent Engine Event Console
         if (snapshot.recentEvents.isNotEmpty()) {
-            item(key = "event_console_card") {
+            item(key = "event_console_card", contentType = "console") {
                 GlassCard(modifier = Modifier.testTag("event_console_card")) {
                     CardSectionHeader(title = "Actor Event Console")
                     RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
@@ -395,38 +425,75 @@ private fun LuxuryFilterChip(
     }
 }
 
+private fun isExecutedFillAction(action: String): Boolean =
+    action == "BUY_FILLED" ||
+        action == "TP0_PLACED" ||
+        action == "EXIT_FILLED" ||
+        action == "CIRCUIT_BREAKER" ||
+        action == "DWARF_RECYCLE"
+
 @Composable
 private fun ExecutionEntryRow(entry: ExecutionLogUiEntry) {
     val isBuy = entry.side == "BUY"
     val isCollar = entry.orderType == "COLLAR_IOC"
     val sideColor = if (isBuy) SovereignColors.Champagne else SovereignColors.Emerald
+    val (lifecycleLabel, lifecycleColor) = when (entry.action) {
+        "QUOTE_PLACED" -> "PLACED BID" to SovereignColors.TextSecondary
+        "TOPUP_PLACED" -> "TOP-UP BID" to SovereignColors.Champagne
+        "BUY_FILLED" -> "FILLED BUY" to SovereignColors.EmeraldBright
+        "TP0_PLACED" -> "TP0 TRAP" to SovereignColors.Champagne
+        "EXIT_FILLED" -> "FILLED SELL" to SovereignColors.Emerald
+        "ADVERSE_CANCEL" -> "EVICTED" to SovereignColors.Warning
+        "STALE_CANCEL" -> "EXPIRED" to SovereignColors.TextMuted
+        "BENIGN_REQUOTE" -> "REQUOTED" to SovereignColors.TextSecondary
+        "EXIT_REQUOTE" -> "EXIT RATCHET" to SovereignColors.Emerald
+        "DWARF_RECYCLE" -> "FAST RECYCLE" to SovereignColors.Warning
+        "CIRCUIT_BREAKER" -> "CB COLLAR" to SovereignColors.Negative
+        "HARVEST_LOCK" -> "HARVEST 1-SLOT" to SovereignColors.GoldSoft
+        else -> (if (isCollar) "COLLAR_IOC" else "0% MAKER") to SovereignColors.Emerald
+    }
+    val borderBrush = when (entry.action) {
+        "BUY_FILLED", "EXIT_FILLED" -> Brush.linearGradient(
+            listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.28f)),
+        )
+        "CIRCUIT_BREAKER" -> Brush.linearGradient(
+            listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.28f)),
+        )
+        else -> SovereignColors.BorderGlassBrush
+    }
     val pnlColor = when {
         entry.profitUsdt > 1e-12 -> SovereignColors.Positive
         entry.profitUsdt < -1e-12 -> SovereignColors.Negative
         else -> SovereignColors.Neutral
     }
-    GlassCard {
+    GlassCard(borderBrush = borderBrush) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
             ) {
                 StatusPill(entry.side, sideColor)
                 Text(
                     text = entry.symbol,
                     fontFamily = JetBrainsMonoFamily,
                     fontWeight = FontWeight.SemiBold,
-                    fontSize = 14.sp,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     color = SovereignColors.TextPrimary,
                     style = TextStyle(textDirection = TextDirection.Ltr),
                 )
                 StatusPill(
-                    text = if (isCollar) "COLLAR_IOC" else "0% MAKER",
-                    textColor = if (isCollar) SovereignColors.Negative else SovereignColors.Emerald,
+                    text = lifecycleLabel,
+                    textColor = lifecycleColor,
+                    pulsingDot = entry.action == "BUY_FILLED" || entry.action == "EXIT_FILLED",
                 )
             }
             Text(
@@ -465,6 +532,14 @@ private fun ExecutionEntryRow(entry: ExecutionLogUiEntry) {
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     textAlign = TextAlign.End,
+                )
+            } else {
+                Text(
+                    text = if (isCollar) "COLLAR_IOC" else "0% MAKER",
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.sp,
+                    color = if (isCollar) SovereignColors.Negative else SovereignColors.TextMuted,
+                    style = TextStyle(textDirection = TextDirection.Ltr),
                 )
             }
         }

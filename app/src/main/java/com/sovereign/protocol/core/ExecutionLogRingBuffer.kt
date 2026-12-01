@@ -30,6 +30,15 @@ class ExecutionLogRingBuffer {
         const val ACTION_DWARF_RECYCLE: Int = 10
         const val ACTION_HARVEST_LOCK: Int = 11
 
+        const val SUB_NONE: Int = 0
+        const val SUB_CANCEL_LEAD: Int = 1
+        const val SUB_CANCEL_HAZARD: Int = 2
+        const val SUB_CANCEL_SPOOF: Int = 3
+        const val SUB_CANCEL_FLOW_FLIP: Int = 4
+        const val SUB_CANCEL_QUEUE: Int = 5
+        const val SUB_CANCEL_SPREAD: Int = 6
+        const val SUB_CANCEL_TTL: Int = 7
+
         val ACTION_LABELS: Array<String> = arrayOf(
             "QUOTE_PLACED",
             "BUY_FILLED",
@@ -52,6 +61,7 @@ class ExecutionLogRingBuffer {
     private val sides: IntArray = IntArray(CAPACITY)
     private val orderTypes: IntArray = IntArray(CAPACITY)
     private val actionCodes: IntArray = IntArray(CAPACITY)
+    private val subCodes: IntArray = IntArray(CAPACITY)
     private val prices: DoubleArray = DoubleArray(CAPACITY)
     private val quantities: DoubleArray = DoubleArray(CAPACITY)
     private val profitUsdts: DoubleArray = DoubleArray(CAPACITY)
@@ -74,6 +84,7 @@ class ExecutionLogRingBuffer {
         profitPct: Double = 0.0,
         feeUsdt: Double = 0.0,
         metricBps: Double = 0.0,
+        subCode: Int = SUB_NONE,
     ): Long {
         val seq = ++totalCount
         val slot = writeCursor
@@ -83,6 +94,7 @@ class ExecutionLogRingBuffer {
         sides[slot] = side
         orderTypes[slot] = orderType
         actionCodes[slot] = actionCode.coerceIn(0, ACTION_LABELS.size - 1)
+        subCodes[slot] = subCode
         prices[slot] = price
         quantities[slot] = quantity
         profitUsdts[slot] = profitUsdt
@@ -97,6 +109,15 @@ class ExecutionLogRingBuffer {
     fun getTotalWritten(): Long = totalCount
 
     /**
+     * Off-hot-path UI snapshot read returning the most recent entry without allocating a list.
+     */
+    fun readLatestSnapshot(): ExecutionLogUiEntry? {
+        if (totalCount <= 0L) return null
+        val idx = (writeCursor - 1) and (CAPACITY - 1)
+        return buildUiEntry(idx)
+    }
+
+    /**
      * Off-hot-path UI snapshot read returning newest-first entries (up to [limit]).
      */
     fun readRecentSnapshots(limit: Int = 40): List<ExecutionLogUiEntry> {
@@ -105,51 +126,65 @@ class ExecutionLogRingBuffer {
         val list = ArrayList<ExecutionLogUiEntry>(count)
         for (i in 0 until count) {
             val idx = (writeCursor - 1 - i) and (CAPACITY - 1)
-            val act = actionCodes[idx]
-            val symIdx = symbolIndices[idx]
-            val orderTypeStr = if (orderTypes[idx] == ORDER_COLLAR_IOC) "COLLAR_IOC" else "LIMIT_MAKER"
-            val sideStr = if (sides[idx] == SIDE_SELL) "SELL" else "BUY"
-            val metric = reasonMetricsBps[idx]
-            val actionName = ACTION_LABELS[act]
-            val detail = when (act) {
-                ACTION_QUOTE_PLACED -> "Resting 0% LIMIT_MAKER Bid @ ${formatCompact(prices[idx])}"
-                ACTION_BUY_FILLED -> "Spot 1x Filled Qty=${formatQty(quantities[idx])} @ ${formatCompact(prices[idx])}"
-                ACTION_TP0_PLACED -> "Pre-Positioned TP0 Trap (+${String.format(java.util.Locale.US, "%.1f", metric)} bps)"
-                ACTION_EXIT_FILLED -> "Closed @ ${formatCompact(prices[idx])} (${String.format(java.util.Locale.US, "%+.2f", profitPcts[idx])}%)"
-                ACTION_ADVERSE_CANCEL -> "0% Early Toxic/Lead Evict (${String.format(java.util.Locale.US, "%.1f", metric)} bps)"
-                ACTION_STALE_CANCEL -> "0% Calm TTL Expiry (${String.format(java.util.Locale.US, "%.0f", metric)}ms)"
-                ACTION_BENIGN_REQUOTE -> "Queue Preemption / Benign Refresh"
-                ACTION_EXIT_REQUOTE -> "Monotonic Maker Exit Ratchet @ ${formatCompact(prices[idx])}"
-                ACTION_TOPUP_PLACED -> "Dwarf Top-Up Bid @ ${formatCompact(prices[idx])}"
-                ACTION_CIRCUIT_BREAKER -> "3.00% Equity DD Collar Protection"
-                ACTION_DWARF_RECYCLE -> "Dwarf Fast-Recycle (+${String.format(java.util.Locale.US, "%.1f", metric)} bps)"
-                else -> "Harvest 1-Slot Ratchet Guard"
-            }
-            list.add(
-                ExecutionLogUiEntry(
-                    id = "tx-${seqIds[idx]}",
-                    seq = seqIds[idx],
-                    symbol = SovereignConfig.TRADING_PAIRS[symIdx],
-                    side = sideStr,
-                    orderType = orderTypeStr,
-                    action = actionName,
-                    detail = detail,
-                    timestampMs = timestampsMs[idx],
-                    price = prices[idx],
-                    quantity = quantities[idx],
-                    profitUsdt = profitUsdts[idx],
-                    profitPct = profitPcts[idx],
-                    feeUsdt = feeUsdts[idx],
-                )
-            )
+            list.add(buildUiEntry(idx))
         }
         return list
+    }
+
+    private fun buildUiEntry(idx: Int): ExecutionLogUiEntry {
+        val act = actionCodes[idx]
+        val sub = subCodes[idx]
+        val symIdx = symbolIndices[idx]
+        val orderTypeStr = if (orderTypes[idx] == ORDER_COLLAR_IOC) "COLLAR_IOC" else "LIMIT_MAKER"
+        val sideStr = if (sides[idx] == SIDE_SELL) "SELL" else "BUY"
+        val metric = reasonMetricsBps[idx]
+        val actionName = ACTION_LABELS[act]
+        val detail = when (act) {
+            ACTION_QUOTE_PLACED -> "Resting 0% LIMIT_MAKER Bid @ ${formatCompact(prices[idx])}"
+            ACTION_BUY_FILLED -> "Spot 1x Filled Qty=${formatQty(quantities[idx])} @ ${formatCompact(prices[idx])}"
+            ACTION_TP0_PLACED -> "Pre-Positioned TP0 Trap (+${String.format(java.util.Locale.US, "%.1f", metric)} bps)"
+            ACTION_EXIT_FILLED -> "Closed @ ${formatCompact(prices[idx])} (${String.format(java.util.Locale.US, "%+.2f", profitPcts[idx])}%)"
+            ACTION_ADVERSE_CANCEL -> when (sub) {
+                SUB_CANCEL_LEAD -> "0% Lead Escape (${String.format(java.util.Locale.US, "%+.1f", metric)} bps)"
+                SUB_CANCEL_HAZARD -> "0% Toxic Hazard Pull (hBuy=${String.format(java.util.Locale.US, "%.2f", metric)})"
+                SUB_CANCEL_SPOOF -> "0% Spoof Evict (score=${String.format(java.util.Locale.US, "%.2f", metric)})"
+                SUB_CANCEL_QUEUE -> "0% Queue Collapse (${String.format(java.util.Locale.US, "%.0f", metric.coerceIn(0.0, 100.0))}% depth)"
+                SUB_CANCEL_FLOW_FLIP -> "0% Adverse Flow Flip (OFI=${String.format(java.util.Locale.US, "%+.2f", metric)})"
+                else -> "0% Early Toxic/Lead Evict (${String.format(java.util.Locale.US, "%+.1f", metric)} bps)"
+            }
+            ACTION_STALE_CANCEL -> when (sub) {
+                SUB_CANCEL_SPREAD -> "Spread Compression (< 2t: ${String.format(java.util.Locale.US, "%.1f", metric)}t)"
+                else -> "0% Calm TTL Expiry (${String.format(java.util.Locale.US, "%.0f", kotlin.math.max(0.0, metric))}ms)"
+            }
+            ACTION_BENIGN_REQUOTE -> "Queue Preemption / Benign Refresh"
+            ACTION_EXIT_REQUOTE -> "Monotonic Maker Exit Ratchet @ ${formatCompact(prices[idx])}"
+            ACTION_TOPUP_PLACED -> "Dwarf Top-Up Bid @ ${formatCompact(prices[idx])}"
+            ACTION_CIRCUIT_BREAKER -> "3.00% Equity DD Collar Protection"
+            ACTION_DWARF_RECYCLE -> "Dwarf Fast-Recycle (+${String.format(java.util.Locale.US, "%.1f", metric)} bps)"
+            else -> "Harvest 1-Slot Ratchet Guard"
+        }
+        return ExecutionLogUiEntry(
+            id = "tx-${seqIds[idx]}",
+            seq = seqIds[idx],
+            symbol = SovereignConfig.TRADING_PAIRS[symIdx],
+            side = sideStr,
+            orderType = orderTypeStr,
+            action = actionName,
+            detail = detail,
+            timestampMs = timestampsMs[idx],
+            price = prices[idx],
+            quantity = quantities[idx],
+            profitUsdt = profitUsdts[idx],
+            profitPct = profitPcts[idx],
+            feeUsdt = feeUsdts[idx],
+        )
     }
 
     fun clear() {
         writeCursor = 0
         totalCount = 0L
         seqIds.fill(0L)
+        subCodes.fill(SUB_NONE)
     }
 
     private fun formatCompact(v: Double): String = when {

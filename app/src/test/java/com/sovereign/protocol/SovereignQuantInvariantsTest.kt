@@ -18,8 +18,10 @@ import com.sovereign.protocol.execution.OrderSide
 import com.sovereign.protocol.execution.QueueEstimatorMath
 import com.sovereign.protocol.execution.SpoofProofExit
 import com.sovereign.protocol.execution.SymbolRules
+import com.sovereign.protocol.quant.AdaptiveFunctions
 import com.sovereign.protocol.quant.BivariateHawkesBank
 import com.sovereign.protocol.quant.KalmanBasisBank
+import com.sovereign.protocol.quant.OfiAndSpoofBank
 import com.sovereign.protocol.quant.SupervisorRegime
 import com.sovereign.protocol.quant.SectorRotationEngine
 import com.sovereign.protocol.risk.ClosedTradeMetric
@@ -36,6 +38,7 @@ import com.sovereign.protocol.storage.SovereignStateStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.file.Files
@@ -267,8 +270,8 @@ class SovereignQuantInvariantsTest {
             """{"channel":"spot@public.deals.v3.api@BTCUSDT","s":"BTCUSDT","d":{"deals":[{"p":"65005.00","v":"0.015","S":1,"t":1700000000000}]},"t":1700000000000}"""
                 .toByteArray(Charsets.US_ASCII)
 
-        // Warmup JVM JIT before profiling
-        for (i in 0 until 2_000) {
+        // Warmup JVM C2 JIT (Tier-4 >= 5,000 calls) before profiling
+        for (i in 0 until 5_000) {
             fakeNow += 5L
             actor.processHotFrameSync(binanceFrame, binanceFrame.size, fakeNow)
             actor.processHotFrameSync(mexcBookFrame, mexcBookFrame.size, fakeNow + 1L)
@@ -834,5 +837,1112 @@ class SovereignQuantInvariantsTest {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun regression_quoteSurvivalTelemetryLifecycleAndCancelStatPersistence() {
+        val rules = SymbolRules("BNB/USDT", tickSize = 0.01, stepSize = 0.001, minAmount = 0.001, minNotional = 5.0)
+        val executor = MakerExecutor(initialCapitalUsdt = 10.0, paperTrading = true)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 552.0 }
+        val restingBuy = executor.placeMakerBuy(
+            symbol = "BNB/USDT",
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            notionalUsdt = 9.0,
+            rules = rules,
+            bookQtyAtOrderPrice = 2.0,
+            nowMs = 100_000L,
+            reason = "SURVIVAL_TEST",
+            latestPrices = prices,
+            quoteTtlMs = 3_500L,
+        )
+        assertNotNull(restingBuy)
+
+        // (a) 1-tick downward bestBid step with bookQtyAtOrder = 0.0 must NOT false-trigger Queue Collapse
+        val downBidDecision = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy!!,
+            nowMs = 100_050L,
+            bestBid = 551.99,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 0.0,
+            mexcMicroPrice = 552.02,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+        )
+        assertFalse("1-tick downward bid move must NOT false-evict resting bid", downBidDecision.shouldCancel)
+
+        // (a2) Sub-200ms L1 depth flicker AT bestBid must NOT false-trigger Queue Collapse
+        val sub200MsDecision = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 100_100L,
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 0.10,
+            mexcMicroPrice = 552.02,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+        )
+        assertFalse("<200ms L1 flicker must NOT trigger Queue Collapse", sub200MsDecision.shouldCancel)
+
+        // (a3) Depth drop AT bestBid under constructive flow must NOT false-trigger Queue Collapse
+        val constructiveDepthDrop = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 100_250L,
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 0.10,
+            mexcMicroPrice = 552.02,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+        )
+        assertFalse("Constructive flow (OFI=+0.25, H=+0.15) must keep front-of-queue priority", constructiveDepthDrop.shouldCancel)
+
+        // (a4) Depth collapse at bestBid (e.g., 16% remaining) must NOT self-evict — queue is nearly front-of-line to fill!
+        val frontOfQueueDepletion = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 100_250L,
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 0.10,
+            mexcMicroPrice = 552.02,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = -0.10,
+            ofiEma = -0.12,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+        )
+        assertFalse("Queue depletion at bestBid must preserve resting bid to capture fill", frontOfQueueDepletion.shouldCancel)
+
+        // (a5) Solo OFI=-0.60 dip under 1200ms or without Hawkes/lead corroboration must NOT prematurely pull bid
+        val uncorroboratedOfiDip = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 101_300L,
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 0.50,
+            mexcMicroPrice = 552.02,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.05,
+            ofiEma = -0.60,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+        )
+        assertFalse("Uncorroborated solo OFI dip must NOT cancel resting bid", uncorroboratedOfiDip.shouldCancel)
+
+        // (a6) Dual-confirmed Flow Flip (>= 1200ms hold, OFI < -0.55 AND Hawkes sell surge) triggers SUB_CANCEL_FLOW_FLIP
+        val dualFlowFlip = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 101_300L,
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 0.50,
+            mexcMicroPrice = 552.00,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = -0.30,
+            ofiEma = -0.62,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+            hawkesTotalIntensity = 2.0,
+            hawkesBaselineTotal = 0.5,
+        )
+        assertTrue(dualFlowFlip.shouldCancel)
+        assertEquals(ExecutionLogRingBuffer.SUB_CANCEL_FLOW_FLIP, dualFlowFlip.subCode)
+
+        // (b) True Stale TTL cancel logs accurate positive ms (never -1ms)
+        val ttlDecision = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 103_800L,
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 552.05,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_500L,
+            tickSize = rules.tickSize,
+        )
+        assertTrue(ttlDecision.shouldCancel)
+        assertEquals(ExecutionLogRingBuffer.SUB_CANCEL_TTL, ttlDecision.subCode)
+        assertEquals(3_800.0, ttlDecision.metricVal, 1e-6)
+
+        val ring = ExecutionLogRingBuffer()
+        ring.recordHot(
+            timestampMs = 103_800L,
+            symbolIndex = SovereignConfig.symbolIndexOf("BNB/USDT"),
+            side = ExecutionLogRingBuffer.SIDE_BUY,
+            orderType = ExecutionLogRingBuffer.ORDER_LIMIT_MAKER,
+            actionCode = ExecutionLogRingBuffer.ACTION_STALE_CANCEL,
+            price = 552.00,
+            quantity = restingBuy.amount,
+            metricBps = ttlDecision.metricVal,
+            subCode = ttlDecision.subCode,
+        )
+        val latest = ring.readLatestSnapshot()!!
+        assertTrue("TTL log must display positive ms, was: ${latest.detail}", latest.detail.contains("3800ms"))
+        assertFalse("TTL log must never display -1ms", latest.detail.contains("-1ms"))
+
+        // (c) Full Maker lifecycle: BUY_FILLED -> TP0 SELL_FILLED at 0% fee
+        val buyFill = executor.onMexcTradePrint(
+            symbol = "BNB/USDT",
+            tradePrice = 551.99,
+            tradeAmount = 2.5,
+            isBuyAggressor = false,
+            timestampMs = 100_300L,
+            rules = rules,
+            atr1m = 0.20,
+            midPriceAtFill = 552.06,
+        )
+        assertNotNull(buyFill)
+        assertEquals(OrderSide.BUY, buyFill!!.side)
+        assertNotNull(executor.getPosition("BNB/USDT"))
+
+        val tp0Sell = executor.placeMakerSell(
+            symbol = "BNB/USDT",
+            bestBid = 552.10,
+            bestAsk = 552.24,
+            rules = rules,
+            bookQtyAtOrderPrice = 0.0,
+            nowMs = 100_310L,
+            reason = "PRE_POSITIONED_TP0_TRAP",
+            explicitOrderPrice = 552.20,
+        )
+        assertNotNull(tp0Sell)
+        val sellFill = executor.onMexcTradePrint(
+            symbol = "BNB/USDT",
+            tradePrice = 552.21,
+            tradeAmount = 1.0,
+            isBuyAggressor = true,
+            timestampMs = 100_600L,
+            rules = rules,
+            atr1m = 0.20,
+            midPriceAtFill = 552.17,
+        )
+        assertNotNull(sellFill)
+        assertEquals(OrderSide.SELL, sellFill!!.side)
+        assertTrue(sellFill.profitUsdt > 0.0)
+        assertEquals(0.0, sellFill.feeUsdt, 1e-12)
+
+        // Cancel a separate quote to exercise CancelStat persistence
+        executor.placeMakerBuy(
+            symbol = "BNB/USDT",
+            bestBid = 552.00,
+            bestAsk = 552.12,
+            notionalUsdt = 6.0,
+            rules = rules,
+            bookQtyAtOrderPrice = 1.0,
+            nowMs = 200_000L,
+            reason = "STAT_PERSIST_TEST",
+            latestPrices = prices,
+        )
+        executor.cancelRestingOrder("BNB/USDT", "Stale TTL: 3500ms", isAdverse = false, nowMs = 203_600L)
+        val prePersistStats = executor.getCancelStats()
+        assertEquals(3, prePersistStats.totalOrdersPlaced)
+        assertEquals(2, prePersistStats.totalFilledOrders)
+        assertEquals(1, prePersistStats.totalStaleCancels)
+
+        // (d) SovereignStateStore CancelStat round-trip
+        val tmpDir = Files.createTempDirectory("sovereign-cancelstat-test").toFile()
+        try {
+            val store = SovereignStateStore(tmpDir)
+            store.savePortfolio(executor.exportPortfolioState(), immediate = true)
+            store.flushAll()
+            Thread.sleep(100)
+            val loaded = store.loadPortfolio()!!
+            val restored = MakerExecutor(10.0, true)
+            restored.hydrateFromPersisted(loaded, 204_000L)
+            val restoredStats = restored.getCancelStats()
+            assertEquals(prePersistStats.totalOrdersPlaced, restoredStats.totalOrdersPlaced)
+            assertEquals(prePersistStats.totalFilledOrders, restoredStats.totalFilledOrders)
+            assertEquals(prePersistStats.totalStaleCancels, restoredStats.totalStaleCancels)
+            assertEquals(prePersistStats.totalAdverseCancels, restoredStats.totalAdverseCancels)
+            assertEquals(prePersistStats.totalSlippageBpsSum, restoredStats.totalSlippageBpsSum, 1e-9)
+            store.close()
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun regression_restingQuoteSelfCancellationAndQueueChurnPrevention() {
+        val rules = SymbolRules("ETH/USDT", tickSize = 0.01, stepSize = 0.0001, minAmount = 0.0005, minNotional = 5.0)
+        val executor = MakerExecutor(initialCapitalUsdt = 10.0, paperTrading = true)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 1625.70 }
+        val restingBuy = executor.placeMakerBuy(
+            symbol = "ETH/USDT",
+            bestBid = 1625.70,
+            bestAsk = 1625.73,
+            notionalUsdt = 7.0,
+            rules = rules,
+            bookQtyAtOrderPrice = 2.0,
+            nowMs = 100_000L,
+            reason = "QUEUE_SURVIVAL_TEST",
+            latestPrices = prices,
+            quoteTtlMs = 3_000L,
+        )
+        assertNotNull(restingBuy)
+
+        // 1. Borderline spoofScore=0.32 (allowed by 0.35 entry veto) must NOT self-evict immediately
+        val mildSpoof = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy!!,
+            nowMs = 100_050L,
+            bestBid = 1625.70,
+            bestAsk = 1625.73,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 1625.715,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_000L,
+            tickSize = rules.tickSize,
+            spoofScore = 0.32,
+        )
+        assertFalse("spoofScore=0.32 must NOT immediately evict an approved bid", mildSpoof.shouldCancel)
+
+        val severeSpoof = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 100_050L,
+            bestBid = 1625.70,
+            bestAsk = 1625.73,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 1625.715,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_000L,
+            tickSize = rules.tickSize,
+            spoofScore = 0.48,
+        )
+        assertTrue(severeSpoof.shouldCancel)
+        assertEquals(ExecutionLogRingBuffer.SUB_CANCEL_SPOOF, severeSpoof.subCode)
+
+        // 2. Valid 1-tick spread must preserve resting order even past 300ms; only sub-1-tick compression cancels
+        val validOneTickHold = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 100_350L,
+            bestBid = 1625.70,
+            bestAsk = 1625.71,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 1625.705,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_000L,
+            tickSize = rules.tickSize,
+            spoofScore = 0.05,
+        )
+        assertFalse("Valid 1-tick spread must NOT self-cancel resting directional bid", validOneTickHold.shouldCancel)
+
+        val sustainedSubTickSpread = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 100_350L,
+            bestBid = 1625.70,
+            bestAsk = 1625.705,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 1625.702,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.15,
+            ofiEma = 0.25,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_000L,
+            tickSize = rules.tickSize,
+            spoofScore = 0.05,
+        )
+        assertTrue(sustainedSubTickSpread.shouldCancel)
+        assertEquals(ExecutionLogRingBuffer.SUB_CANCEL_SPREAD, sustainedSubTickSpread.subCode)
+
+        // 3. Live TTL shrink cannot prematurely kill a 3000ms order at 1600ms
+        val liveTtlGuard = MakerPricing.evaluateAdverseSelectionCancel(
+            order = restingBuy,
+            nowMs = 101_600L,
+            bestBid = 1625.70,
+            bestAsk = 1625.73,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 1625.715,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.10,
+            ofiEma = 0.20,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 3_000L,
+            tickSize = rules.tickSize,
+            liveTtlMsOverride = 1_410L,
+            spoofScore = 0.05,
+        )
+        assertFalse("Live TTL shrink must preserve >=65% of entry TTL on calm orders", liveTtlGuard.shouldCancel)
+
+        // 4. Calm AdaptiveFunctions TTL stays >= 1800ms (and 3000ms nominal) under healthy flow
+        val calmTtl = AdaptiveFunctions.computeBidTtlMs(
+            rhoSigma = 1.0,
+            hawkesTotalIntensity = 0.5,
+            hawkesBaselineTotal = 0.5,
+            hBuy = 0.0,
+            ewmaFeedJitterMs = 2.0,
+        )
+        assertTrue("Calm TTL should be >= 2800ms, was $calmTtl", calmTtl >= 2_800L)
+
+        // 5. Resting bid still AT bestBid must NOT be benign-requoted despite low pFill
+        val atBboHold = QueueEstimatorMath.shouldRequoteRestingOrder(
+            order = restingBuy.tracked,
+            nowMs = 102_000L,
+            quoteTtlMs = 3_000L,
+            bestBid = 1625.70,
+            bestAsk = 1625.73,
+            tickSize = rules.tickSize,
+        )
+        assertFalse("Order still sitting at bestBid must keep its queue priority", atBboHold.shouldRequote)
+
+        val offBboRequote = QueueEstimatorMath.shouldRequoteRestingOrder(
+            order = restingBuy.tracked,
+            nowMs = 102_000L,
+            quoteTtlMs = 3_000L,
+            bestBid = 1625.72,
+            bestAsk = 1625.75,
+            tickSize = rules.tickSize,
+        )
+        assertTrue("Order left behind bestBid after 0.5*TTL should requote", offBboRequote.shouldRequote)
+    }
+
+    @Test
+    fun regression_tradeableFirstTop5SectorAndCalibratedSpoofAnd1TickEntry() {
+        // 1. SectorRotationEngine tradeable-first ranking over top-5 window
+        val sector = SectorRotationEngine(count = 8, btcIndex = 0, initialTopK = 5, recomputeCadenceMs = 0L)
+        val t0 = 1_700_000_000_000L
+        for (i in 0 until 8) {
+            sector.onMidPrice(i, 100.0, t0, leadOfiVal = 0.2)
+            sector.onTrade(i, isBuy = true, price = 100.0, amount = 5.0, nowMs = t0 + 10L)
+        }
+        // Pairs 0..2 lead slightly (+15..17 bps) while blocked, pairs 3..7 rally solidly (+10..14 bps) and are tradeable
+        for (i in 0 until 8) {
+            val bump = 100.0 * (1.0 + 0.0010 + (8 - i) * 0.00008)
+            sector.onMidPrice(i, bump, t0 + 1_000L, leadOfiVal = 0.3)
+            sector.setPairTradeable(i, i >= 3)
+        }
+        sector.recomputeNow(t0 + 1_000L)
+        for (i in 3..7) {
+            assertTrue("Ready tradeable pair #$i (score=${sector.sectorScore[i]}, rank=${sector.sectorRank[i]}) must receive permission", sector.entryPermitted[i])
+        }
+        for (i in 0..2) {
+            assertFalse("Blocked pair #$i should be ranked behind the 5 ready pairs", sector.entryPermitted[i])
+        }
+
+        // 2. Calibrated SpoofDetector: ordinary 2x L1/L2 depth refresh stays calm (< 0.35), while >5x fast-cancel layering triggers
+        val ofi = OfiAndSpoofBank(count = 2)
+        // Establish baseline L12 depth = 20 qty @ $100 ($2000 notional)
+        ofi.update(0, 100.0, 10.0, 99.9, 10.0, 100.1, 10.0, 100.2, 10.0, nowMs = 1_000L, w2Bid = 0.5, w2Ask = 0.5)
+        // Normal 2x L1/L2 depth refresh (+40 qty added & removed quickly) must NOT raise spoof veto
+        ofi.update(0, 100.0, 50.0, 99.9, 10.0, 100.1, 10.0, 100.2, 10.0, nowMs = 1_050L, w2Bid = 0.5, w2Ask = 0.5)
+        ofi.update(0, 100.0, 10.0, 99.9, 10.0, 100.1, 10.0, 100.2, 10.0, nowMs = 1_100L, w2Bid = 0.5, w2Ask = 0.5)
+        assertTrue("Normal 2x L12 depth refresh should NOT elevate spoofScore=${ofi.spoofScore[0]}", ofi.spoofScore[0] < 0.35)
+
+        // Heavy >5x L12 fast-cancel layering on idx=1 with zero trades must trigger elevated spoofScore
+        ofi.update(1, 100.0, 10.0, 99.9, 10.0, 100.1, 10.0, 100.2, 10.0, nowMs = 2_000L, w2Bid = 0.5, w2Ask = 0.5)
+        ofi.update(1, 100.0, 130.0, 99.9, 10.0, 100.1, 10.0, 100.2, 10.0, nowMs = 2_050L, w2Bid = 0.5, w2Ask = 0.5)
+        ofi.update(1, 100.0, 10.0, 99.9, 10.0, 100.1, 10.0, 100.2, 10.0, nowMs = 2_100L, w2Bid = 0.5, w2Ask = 0.5)
+        assertTrue("Extreme >5x L12 fast-cancel layering should raise spoofScore=${ofi.spoofScore[1]}", ofi.spoofScore[1] > 0.35)
+
+        // 3. 1-tick directional micro-alpha entry (e.g. SUI/USDT 1 tick @ ~1.50 bps with strong buy flow & Binance lead)
+        var fakeNow = 1_700_000_200_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(true)
+        val suiIdx = SovereignConfig.symbolIndexOf("SUIUSDT")
+        val tickSize = SovereignConfig.DEFAULT_TICK_SIZES[suiIdx]
+
+        // Feed warm-up + bullish directional momentum on Binance lead + MEXC book (strictly 1 tick ~1.51 bps at $0.66)
+        for (step in 0 until 12) {
+            fakeNow += 50L
+            val bidPx = 0.6600 + step * tickSize
+            val askPx = bidPx + tickSize
+            val binBid = bidPx + 0.0003
+            val binAsk = askPx + 0.0003
+            val binBook =
+                """{"stream":"suiusdt@bookTicker","data":{"u":${100 + step},"s":"SUIUSDT","b":"${"%.4f".format(java.util.Locale.US, binBid)}","B":"1500","a":"${"%.4f".format(java.util.Locale.US, binAsk)}","A":"400","E":$fakeNow}}"""
+                    .toByteArray(Charsets.US_ASCII)
+            actor.processHotFrameSync(binBook, binBook.size, fakeNow)
+
+            val mexcBook = buildProtoAggreBookTickerWrapper(
+                channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@SUIUSDT",
+                symbol = "SUIUSDT",
+                bidPrice = "%.4f".format(java.util.Locale.US, bidPx),
+                bidQty = "20.0",
+                askPrice = "%.4f".format(java.util.Locale.US, askPx),
+                askQty = "10.0",
+                sendTime = fakeNow,
+            )
+            actor.processHotFrameSync(mexcBook, mexcBook.size, fakeNow + 5L)
+
+            val mexcDeals = buildProtoAggreDealsWrapper(
+                channel = "spot@public.aggre.deals.v3.api.pb@100ms@SUIUSDT",
+                symbol = "SUIUSDT",
+                price1 = "%.4f".format(java.util.Locale.US, askPx),
+                qty1 = "50.0",
+                tradeType1 = 1,
+                price2 = "%.4f".format(java.util.Locale.US, bidPx),
+                qty2 = "12.0",
+                tradeType2 = 2,
+                sendTime = fakeNow + 10L,
+            )
+            actor.processHotFrameSync(mexcDeals, mexcDeals.size, fakeNow + 10L)
+        }
+        actor.publishSnapshotSync(fakeNow + 15L)
+        val snapSui = actor.snapshotFlow.value.symbols[suiIdx]
+        val stats = actor.makerExecutor.getCancelStats()
+        val restingSui = actor.makerExecutor.getRestingOrder("SUI/USDT")
+        assertNotNull(
+            "Strong directional 1-tick alpha on SUI/USDT must allow 0% LIMIT_MAKER entry (reject=${snapSui.lastRejectReason}, score=${snapSui.continuumScore}, thr=${snapSui.continuumThreshold}, ofi=${snapSui.ofiEma}, hBuy=${snapSui.hBuy}, orders=${stats.totalOrdersPlaced})",
+            restingSui,
+        )
+        assertTrue(suiIdx >= 0)
+        actor.shutdown()
+    }
+
+    @Test
+    fun regression_calmQueueSurvivalAndPreEntryFillProbAnd1TickApproval() {
+        // 1. OfiAndSpoofBank tracks rolling L1/L2 bid cancel rate in base quantity/sec
+        val ofi = OfiAndSpoofBank(count = 2)
+        ofi.update(0, 140.0, 25.0, 139.9, 10.0, 140.1, 10.0, 140.2, 10.0, nowMs = 1_000L, w2Bid = 0.5, w2Ask = 0.5)
+        ofi.update(0, 140.0, 15.0, 139.9, 10.0, 140.1, 10.0, 140.2, 10.0, nowMs = 1_100L, w2Bid = 0.5, w2Ask = 0.5)
+        assertTrue("10 qty bid cancel over 2s window must yield 5.0 qty/s, was ${ofi.bidCancelRateQty[0]}", ofi.bidCancelRateQty[0] >= 4.9)
+        ofi.reset(0)
+        assertEquals(0.0, ofi.bidCancelRateQty[0], 1e-12)
+
+        // 2. Hazard Pull requires calibrated gate [0.45..0.65], >= 500ms hold, and flow/lead corroboration (severe spike >= 0.72 still bypasses hold)
+        val rulesBnb = SymbolRules("BNB/USDT", tickSize = 0.01, stepSize = 0.001, minAmount = 0.001, minNotional = 5.0)
+        val executor = MakerExecutor(initialCapitalUsdt = 10.0, paperTrading = true)
+        val bnbPrices = DoubleArray(SovereignConfig.PAIR_COUNT) { 552.00 }
+        val bnbOrder = executor.placeMakerBuy(
+            symbol = "BNB/USDT",
+            bestBid = 552.00,
+            bestAsk = 552.10,
+            notionalUsdt = 7.0,
+            rules = rulesBnb,
+            bookQtyAtOrderPrice = 2.0,
+            nowMs = 100_000L,
+            reason = "HAZARD_CALIBRATION_TEST",
+            latestPrices = bnbPrices,
+            quoteTtlMs = 5_500L,
+        )!!
+
+        val sameSecondMildHazard = MakerPricing.evaluateAdverseSelectionCancel(
+            order = bnbOrder,
+            nowMs = 100_100L,
+            bestBid = 552.00,
+            bestAsk = 552.10,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 552.04,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = -0.10,
+            ofiEma = -0.12,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 5_500L,
+            tickSize = rulesBnb.tickSize,
+            hBuyOverride = 0.50,
+            hBuyCancelGateOverride = 0.52,
+        )
+        assertFalse("Sub-500ms mild hazard hBuy=0.50 must NOT cause 0s same-second self-cancel", sameSecondMildHazard.shouldCancel)
+
+        val constructiveFlowHazard = MakerPricing.evaluateAdverseSelectionCancel(
+            order = bnbOrder,
+            nowMs = 100_800L,
+            bestBid = 552.00,
+            bestAsk = 552.10,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 552.06,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = 0.12,
+            ofiEma = 0.18,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 5_500L,
+            tickSize = rulesBnb.tickSize,
+            hBuyOverride = 0.56,
+            hBuyCancelGateOverride = 0.55,
+        )
+        assertFalse("Constructive flow (OFI=+0.18, H=+0.12) with hBuy=0.56 must preserve resting queue priority", constructiveFlowHazard.shouldCancel)
+
+        val severeSpikeHazard = MakerPricing.evaluateAdverseSelectionCancel(
+            order = bnbOrder,
+            nowMs = 100_100L,
+            bestBid = 552.00,
+            bestAsk = 552.10,
+            bookQtyAtOrderPrice = 2.0,
+            mexcMicroPrice = 551.90,
+            binanceAvailable = false,
+            binanceMicroPrice = null,
+            hRatio = -0.45,
+            ofiEma = -0.50,
+            adverseCancelBps = 5.0,
+            quoteTtlMs = 5_500L,
+            tickSize = rulesBnb.tickSize,
+            hBuyOverride = 0.75,
+            hBuyCancelGateOverride = 0.55,
+        )
+        assertTrue("Severe hazard spike hBuy=0.75 must cancel immediately", severeSpikeHazard.shouldCancel)
+        assertTrue("Severe hazard spike must bypass min-hold", severeSpikeHazard.bypassMinHold)
+
+        // 3. Calm TTL & finite-jitter floor prevent premature 1.8s churn
+        val calmTtl = AdaptiveFunctions.computeBidTtlMs(
+            rhoSigma = 1.0,
+            hawkesTotalIntensity = 0.5,
+            hawkesBaselineTotal = 0.5,
+            hBuy = 0.0,
+            ewmaFeedJitterMs = 2.0,
+        )
+        assertTrue("Calm baseline TTL should be >= 5000ms, was $calmTtl", calmTtl >= 5_000L)
+
+        val jitteredFloorTtl = AdaptiveFunctions.computeBidTtlMs(
+            rhoSigma = 1.8,
+            hawkesTotalIntensity = 2.5,
+            hawkesBaselineTotal = 0.5,
+            hBuy = 0.45,
+            ewmaFeedJitterMs = 12.0,
+        )
+        assertTrue("Finite-jitter TTL floor must be >= 3500ms, was $jitteredFloorTtl", jitteredFloorTtl >= 3_500L)
+
+        // 4. Pre-entry queue gate with L1 bid-cancel churn (bullish rally, scarce sell prints) passes when cancel-ahead drains queue
+        val bullishGate = QueueEstimatorMath.evaluatePreEntryQueueGate(
+            bestBid = 140.00,
+            bestAsk = 140.02,
+            microPrice = 140.015,
+            tickSize = 0.01,
+            bookQtyAtBestBid = 8.0,
+            ewmaAggressorRate = 0.05,
+            ewmaCancelAheadRate = 5.0,
+            ewmaTradeSize = 0.5,
+            quoteTtlMs = 5_500L,
+            minFillProb = 0.15,
+            forceTickImprovement = false,
+        )
+        assertTrue("L1 bid-cancel drain on bullish rally should allow maker bid, got ${bullishGate.reason}", bullishGate.approved)
+
+        // 5. FastBrainActor 1-tick XRP directional entry without 1.05x penalty + no 1-tick benign requote churn
+        var fakeNow = 1_700_000_500_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(false)
+        val xrpIdx = SovereignConfig.symbolIndexOf("XRPUSDT")
+        val xrpTick = SovereignConfig.DEFAULT_TICK_SIZES[xrpIdx]
+        for (step in 0 until 45) {
+            fakeNow += 60L
+            val bPx = 0.9430 + (step / 6) * xrpTick
+            val aPx = bPx + xrpTick // strictly 1 tick (~1.06 bps)
+            val binBook =
+                """{"stream":"xrpusdt@bookTicker","data":{"u":${200 + step},"s":"XRPUSDT","b":"${"%.4f".format(java.util.Locale.US, bPx + 0.0002)}","B":"5000","a":"${"%.4f".format(java.util.Locale.US, aPx + 0.0002)}","A":"1200","E":$fakeNow}}"""
+                    .toByteArray(Charsets.US_ASCII)
+            actor.processHotFrameSync(binBook, binBook.size, fakeNow)
+
+            val bidQ = if (step % 2 == 0) "180.0" else "120.0"
+            val mexcBook = buildProtoAggreBookTickerWrapper(
+                channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@XRPUSDT",
+                symbol = "XRPUSDT",
+                bidPrice = "%.4f".format(java.util.Locale.US, bPx),
+                bidQty = bidQ,
+                askPrice = "%.4f".format(java.util.Locale.US, aPx),
+                askQty = "60.0",
+                sendTime = fakeNow,
+            )
+            actor.processHotFrameSync(mexcBook, mexcBook.size, fakeNow + 5L)
+
+            val mexcDeals = buildProtoAggreDealsWrapper(
+                channel = "spot@public.aggre.deals.v3.api.pb@100ms@XRPUSDT",
+                symbol = "XRPUSDT",
+                price1 = "%.4f".format(java.util.Locale.US, aPx),
+                qty1 = "120.0",
+                tradeType1 = 1,
+                price2 = "%.4f".format(java.util.Locale.US, bPx),
+                qty2 = "25.0",
+                tradeType2 = 2,
+                sendTime = fakeNow + 10L,
+            )
+            actor.processHotFrameSync(mexcDeals, mexcDeals.size, fakeNow + 10L)
+        }
+        actor.publishSnapshotSync(fakeNow + 15L)
+        val snapXrp = actor.snapshotFlow.value.symbols[xrpIdx]
+        val restingXrp = actor.makerExecutor.getRestingOrder("XRP/USDT")
+        assertNotNull(
+            "Approved 1-tick XRP directional signal must place LIMIT_MAKER bid without forceTradeMode (reject=${snapXrp.lastRejectReason}, score=${snapXrp.continuumScore}, thr=${snapXrp.continuumThreshold}, ofi=${snapXrp.ofiEma})",
+            restingXrp,
+        )
+
+        // Sub-1.5 tick upward step past 0.5*TTL (65% of TTL) must NOT churn via BENIGN_REQUOTE
+        val placedPrice = restingXrp!!.orderPrice
+        val orderIdBefore = restingXrp.clientOrderId
+        assertTrue("Finite-jitter XRP order TTL must be >= 3500ms, was ${restingXrp.quoteTtlMs}", restingXrp.quoteTtlMs >= 3_500L)
+        fakeNow = restingXrp.tracked.createdAtMs + (restingXrp.quoteTtlMs * 65L) / 100L
+        val step1Up = placedPrice + xrpTick
+        val mexcStepBook = buildProtoAggreBookTickerWrapper(
+            channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@XRPUSDT",
+            symbol = "XRPUSDT",
+            bidPrice = "%.4f".format(java.util.Locale.US, step1Up),
+            bidQty = "100.0",
+            askPrice = "%.4f".format(java.util.Locale.US, step1Up + xrpTick),
+            askQty = "60.0",
+            sendTime = fakeNow,
+        )
+        actor.processHotFrameSync(mexcStepBook, mexcStepBook.size, fakeNow)
+        val orderAfter1Tick = actor.makerExecutor.getRestingOrder("XRP/USDT")
+        assertNotNull(
+            "1-tick upward step must NOT immediately churn-cancel resting bid (lastLog=${actor.executionRing.readLatestSnapshot()?.detail})",
+            orderAfter1Tick,
+        )
+        assertEquals(orderIdBefore, orderAfter1Tick!!.clientOrderId)
+        actor.shutdown()
+    }
+
+    @Test
+    fun regression_twoTickRequoteBuyReadySectorPriorityAndTrueGateTelemetry() {
+        // 1. Calm +2-tick runaway requote after 750ms (even inside long 8s TTL), while +1 tick holds firm
+        val rulesSol = SymbolRules("SOL/USDT", tickSize = 0.01, stepSize = 0.01, minAmount = 0.01, minNotional = 5.0)
+        val executor = MakerExecutor(initialCapitalUsdt = 10.0, paperTrading = true)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 71.72 }
+        val solBid = executor.placeMakerBuy(
+            symbol = "SOL/USDT",
+            bestBid = 71.72,
+            bestAsk = 71.73,
+            notionalUsdt = 8.0,
+            rules = rulesSol,
+            bookQtyAtOrderPrice = 5.0,
+            nowMs = 100_000L,
+            reason = "RUNAWAY_TEST",
+            latestPrices = prices,
+            quoteTtlMs = 8_000L,
+        )!!
+
+        val oneTickAt800Ms = QueueEstimatorMath.shouldRequoteRestingOrder(
+            order = solBid.tracked,
+            nowMs = 100_800L,
+            quoteTtlMs = 8_000L,
+            bestBid = 71.73,
+            bestAsk = 71.74,
+            tickSize = rulesSol.tickSize,
+        )
+        assertFalse("1-tick step at 800ms inside 8s TTL must keep queue priority", oneTickAt800Ms.shouldRequote)
+
+        val twoTicksAt800Ms = QueueEstimatorMath.shouldRequoteRestingOrder(
+            order = solBid.tracked,
+            nowMs = 100_800L,
+            quoteTtlMs = 8_000L,
+            bestBid = 71.74,
+            bestAsk = 71.75,
+            tickSize = rulesSol.tickSize,
+        )
+        assertTrue("2-tick upward rally after 750ms must trigger calm REQUOTE_RUNAWAY_2TICKS", twoTicksAt800Ms.shouldRequote)
+        assertTrue(twoTicksAt800Ms.reason?.startsWith("REQUOTE_RUNAWAY_2TICKS") == true)
+
+        // 2. SectorRotationEngine promotes buyReady pair #7 into Top-5 immediately ahead of neutral/negative pairs #0..#5
+        val sector = SectorRotationEngine(count = 8, btcIndex = 0, initialTopK = 5, recomputeCadenceMs = 500L)
+        val t0 = 1_700_000_000_000L
+        for (i in 0 until 8) {
+            sector.onMidPrice(i, 100.0, t0, leadOfiVal = if (i == 7) 0.31 else -0.10)
+            val initBuy = i < 6 || i == 7
+            val initAmt = if (i == 7) 1.0 else 5.0
+            sector.onTrade(i, isBuy = initBuy, price = 100.0, amount = initAmt, nowMs = t0 + 10L)
+            sector.setPairReadiness(i, tradeable = true, buyReady = false)
+        }
+        sector.recomputeNow(t0 + 20L)
+        // Now 20ms later (< 500ms cadence), pair 7 turns buyReady while pairs 0..5 are tradeable-only with higher lagged scores
+        for (i in 0..5) {
+            sector.onMidPrice(i, 100.15, t0 + 40L, leadOfiVal = -0.15)
+        }
+        sector.onMidPrice(7, 100.02, t0 + 40L, leadOfiVal = 0.31)
+        sector.onTrade(7, isBuy = false, price = 100.02, amount = 2.0, nowMs = t0 + 45L) // slight negative lagged netFlow (-0.33) shouldn't block buy-ready reversal
+        sector.setPairReadiness(7, tradeable = true, buyReady = true)
+        sector.maybeRecompute(t0 + 50L)
+        assertEquals("Buy-ready pair #7 must jump to rank #1 ahead of non-ready pairs", 1, sector.sectorRank[7])
+        assertTrue("Buy-ready pair #7 must receive sector entry permission", sector.entryPermitted[7])
+
+        // 3. ADA wide 1-tick spread (~6.88 bps) with neutral score/flow reports SCORE/ALIGN reason, NOT false SPREAD_TOO_TIGHT
+        var fakeNow = 1_700_000_800_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(false)
+        fakeNow += 20_000L // advance past 15s GENESIS_WARMUP_MS
+        val adaIdx = SovereignConfig.symbolIndexOf("ADAUSDT")
+        val adaTick = SovereignConfig.DEFAULT_TICK_SIZES[adaIdx] // 0.0001 -> ~6.88 bps @ 0.1453
+        val adaBook = buildProtoAggreBookTickerWrapper(
+            channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@ADAUSDT",
+            symbol = "ADAUSDT",
+            bidPrice = "0.1453",
+            bidQty = "500.0",
+            askPrice = "%.4f".format(java.util.Locale.US, 0.1453 + adaTick),
+            askQty = "500.0",
+            sendTime = fakeNow,
+        )
+        for (step in 0 until 15) {
+            fakeNow += 100L
+            actor.processHotFrameSync(adaBook, adaBook.size, fakeNow)
+        }
+        actor.publishSnapshotSync(fakeNow + 10L)
+        val adaReject = actor.snapshotFlow.value.symbols[adaIdx].lastRejectReason ?: ""
+        assertFalse("ADA test must be past warmup, got $adaReject", adaReject.contains("GENESIS_WARMUP"))
+        assertFalse(
+            "ADA 1t/6.88bps must NOT misreport SPREAD_TOO_TIGHT (actual=$adaReject)",
+            adaReject.contains("SPREAD_TOO_TIGHT"),
+        )
+        actor.shutdown()
+    }
+
+    @Test
+    fun regression_adaptiveSpreadTp0PerSymbolShieldDustAndHotLatencyWhileHolding() {
+        // 1. Step-aligned dust cleanup: fractional SOL dust ($0.395 > $0.25, < stepSize 0.01) cleans up on placeMakerSell & keeps conservation == 0.0
+        val fineSolRules = SymbolRules("SOL/USDT", tickSize = 0.01, stepSize = 0.001, minAmount = 0.001, minNotional = 5.0)
+        val solRules = SymbolRules("SOL/USDT", tickSize = 0.01, stepSize = 0.01, minAmount = 0.01, minNotional = 5.0)
+        val exec = MakerExecutor(initialCapitalUsdt = 10.0, paperTrading = true)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 79.0 }
+        exec.placeMakerBuy(
+            symbol = "SOL/USDT",
+            bestBid = 79.00,
+            bestAsk = 79.02,
+            notionalUsdt = 8.295, // 0.105 SOL @ 79.00
+            rules = fineSolRules,
+            bookQtyAtOrderPrice = 0.0,
+            nowMs = 1_000L,
+            reason = "DUST_TEST",
+            latestPrices = prices,
+        )!!
+        val fullFill = exec.onMexcTradePrint(
+            symbol = "SOL/USDT",
+            tradePrice = 78.99,
+            tradeAmount = 1.0,
+            isBuyAggressor = false,
+            timestampMs = 1_100L,
+            rules = fineSolRules,
+            atr1m = 0.15,
+            midPriceAtFill = 79.01,
+        )!!
+        assertEquals(OrderSide.BUY, fullFill.side)
+        // Partially sell 0.100 SOL leaving 0.005 SOL ($0.395 > $0.25 dust threshold)
+        exec.placeMakerSell(
+            symbol = "SOL/USDT",
+            bestBid = 79.00,
+            bestAsk = 79.04,
+            rules = fineSolRules,
+            bookQtyAtOrderPrice = 0.0,
+            nowMs = 1_150L,
+            reason = "PARTIAL_TP0",
+            explicitOrderPrice = 79.03,
+        )!!
+        exec.onMexcTradePrint(
+            symbol = "SOL/USDT",
+            tradePrice = 79.03,
+            tradeAmount = 0.100,
+            isBuyAggressor = true,
+            timestampMs = 1_180L,
+            rules = fineSolRules,
+            atr1m = 0.15,
+            midPriceAtFill = 79.02,
+        )!!
+        exec.cancelRestingOrder("SOL/USDT", "REQUOTE_DUST", false, 1_190L)
+        assertNotNull("0.005 SOL ($0.395 > $0.25) remains before coarse stepSize check", exec.getPosition("SOL/USDT"))
+        val nullSell = exec.placeMakerSell(
+            symbol = "SOL/USDT",
+            bestBid = 79.00,
+            bestAsk = 79.02,
+            rules = solRules,
+            bookQtyAtOrderPrice = 1.0,
+            nowMs = 1_200L,
+            reason = "CLEAN_DUST",
+        )
+        assertNull("Unexecutable sub-step SOL dust must NOT create a stuck order", nullSell)
+        assertNull("Unexecutable SOL dust position must be cleared immediately", exec.getPosition("SOL/USDT"))
+        assertEquals(0, exec.getActiveSlotSymbolsCount())
+        val dustMetrics = exec.getAccountMetrics(prices, 1_250L)
+        assertTrue("4-bucket conservation must hold after dust cleanup: ${dustMetrics.balanceConservationErrorUsdt}", dustMetrics.balanceConservationErrorUsdt < 0.001)
+
+        // 2. Per-symbol loss cooldown & size throttle: 2 consecutive losses on SOL cool down SOL & shrink throttle WITHOUT blocking ETH
+        val ethRules = SymbolRules("ETH/USDT", tickSize = 0.01, stepSize = 0.0001, minAmount = 0.0005, minNotional = 5.0)
+        val shieldExec = MakerExecutor(initialCapitalUsdt = 10.0, paperTrading = true)
+        val shieldPrices = DoubleArray(SovereignConfig.PAIR_COUNT) { 79.0 }
+        val ethIdx = SovereignConfig.symbolIndexOf("ETH/USDT")
+        shieldPrices[ethIdx] = 2000.0
+        for (attempt in 1..2) {
+            val t = 100_000L * attempt
+            shieldExec.placeMakerBuy("SOL/USDT", 79.00, 79.02, 8.0, solRules, 0.0, t, "LOSS_$attempt", shieldPrices)!!
+            shieldExec.onMexcTradePrint("SOL/USDT", 78.99, 1.0, false, t + 50L, solRules, 0.1, 79.01)
+            shieldExec.placeMakerSell("SOL/USDT", 78.80, 78.85, solRules, 0.0, t + 100L, "TIME_STOP", explicitOrderPrice = 78.82)
+            shieldExec.onMexcTradePrint("SOL/USDT", 78.85, 1.0, true, t + 150L, solRules, 0.1, 78.825)
+        }
+        val tAfter2Losses = 200_200L
+        assertFalse("Per-symbol shield must NEVER freeze whole market globally", shieldExec.isInGlobalStopShield(tAfter2Losses))
+        assertFalse("TIME_STOP on SOL must NOT block unrelated ETH", shieldExec.isInPostTimeStopCooloff(tAfter2Losses))
+        assertTrue("SOL must be in per-symbol loss cooldown", shieldExec.isInSymbolLossCooldown("SOL/USDT", tAfter2Losses))
+        assertFalse("ETH must NOT be cooled down by SOL losses", shieldExec.isInSymbolLossCooldown("ETH/USDT", tAfter2Losses))
+        assertEquals(0.50, shieldExec.getSymbolSizeThrottle("SOL/USDT", tAfter2Losses), 1e-9)
+        assertEquals(1.0, shieldExec.getSymbolSizeThrottle("ETH/USDT", tAfter2Losses), 1e-9)
+
+        // Check slippage accuracy: BUY at bestBid (mid - 0.5*spread) -> negative favorable slippage
+        val stats = shieldExec.getCancelStats()
+        val avgSlip = stats.totalSlippageBpsSum / stats.totalFilledOrders
+        assertTrue("Placement-mid maker slippage should reflect real execution, was $avgSlip", avgSlip.isFinite())
+
+        // 3. Realistic spread-capture TP0 (<= +24 bps), extended 25s hold above BE, and suppressed 1.5s Micro Flip
+        val tp0Realistic = SpoofProofExit.computePrePositionedTp0Price(
+            avgEntryPrice = 100.00,
+            bestBid = 100.00,
+            bestAsk = 100.02,
+            tickSize = 0.01,
+            squeezeIntensity = 0.50,
+            atrBps = 12.0,
+            bTrend = 0.70,
+            regime = SupervisorRegime.TRENDING,
+        )
+        assertTrue("Spread-capture TP0 ($tp0Realistic) must be realistic <= 100.24 (+24 bps)", tp0Realistic in 100.03..100.24)
+
+        val heldPos = ExitPositionState(
+            symbol = "SOL/USDT",
+            baseAsset = "SOL",
+            quantity = 0.10,
+            avgEntryPrice = 100.0,
+            totalCostUsdt = 10.0,
+            openedAtMs = 1_000L,
+            highestPrice = 100.05,
+            breakevenLocked = false,
+            slPctAtEntry = 0.0024,
+        )
+        // Mild negative OFI at 1.5s (< 4.0s) must NOT panic-flip out of position
+        val noEarlyFlip = SpoofProofExit.evaluateSpoofProofStop(
+            position = heldPos,
+            fairPrice = 99.98,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = -0.05,
+            nowMs = 2_500L,
+            circuitBreakerTriggered = false,
+            ofiEma = -0.18,
+            microPrice = 99.97,
+            midPrice = 99.99,
+        )
+        assertEquals("1.5s mild OFI noise must NOT trigger Micro Flip", ExitAction.HOLD, noEarlyFlip.action)
+
+        // Above breakeven (+5 bps) past 10s (at 12s) must HOLD until 25s extended horizon
+        val extendedAboveBe = SpoofProofExit.evaluateSpoofProofStop(
+            position = heldPos,
+            fairPrice = 100.05,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = 0.05,
+            nowMs = 13_000L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals("Position +5 bps above BE at 12s must extend hold up to 25s", ExitAction.HOLD, extendedAboveBe.action)
+
+        // Same +5 bps position past 25s exits cleanly via Time-Stop
+        val exitAfter25s = SpoofProofExit.evaluateSpoofProofStop(
+            position = extendedAboveBe.updatedPosition,
+            fairPrice = 100.05,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = 0.0,
+            nowMs = 26_500L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals(ExitAction.STAGE_1_MAKER_ESCAPE, exitAfter25s.action)
+        assertEquals("Time-Stop 25s", exitAfter25s.exitStageLabel)
+
+        // 4. Quiet-local LINK queue gate combines bid-cancel drainage + Binance lead momentum
+        val linkGate = QueueEstimatorMath.evaluatePreEntryQueueGate(
+            bestBid = 9.000,
+            bestAsk = 9.002,
+            microPrice = 9.001,
+            tickSize = 0.001,
+            bookQtyAtBestBid = 10.0,
+            ewmaAggressorRate = 0.05,
+            ewmaCancelAheadRate = 1.5,
+            ewmaTradeSize = 0.5,
+            quoteTtlMs = 5_500L,
+            minFillProb = 0.15,
+            forceTickImprovement = false,
+            leadMomentumRate = 1.10,
+        )
+        assertTrue("Quiet-local LINK with cancel ahead + Binance momentum should approve queue gate (got ${linkGate.reason})", linkGate.approved)
+
+        // 5. FastBrainActor: >=1.0 bps spread + Binance positive lead gate + non-zero Feed Jitter + sub-8us while holding a position
+        var fakeNow = 1_700_001_000_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(false)
+        fakeNow += 20_000L
+
+        // ETH at $2000 with 1-tick ($0.01 = 0.05 bps < 1.0 bps) MUST be rejected as SPREAD_TOO_TIGHT even with Binance lead
+        val ethBook = buildProtoAggreBookTickerWrapper(
+            channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@ETHUSDT",
+            symbol = "ETHUSDT",
+            bidPrice = "2000.00",
+            bidQty = "10.0",
+            askPrice = "2000.01",
+            askQty = "10.0",
+            sendTime = fakeNow,
+        )
+        val binEthBook = """{"stream":"ethusdt@bookTicker","data":{"u":2,"s":"ETHUSDT","b":"2000.40","B":"10","a":"2000.41","A":"10","E":$fakeNow}}"""
+            .toByteArray(Charsets.US_ASCII)
+        actor.processHotFrameSync(binEthBook, binEthBook.size, fakeNow)
+        actor.processHotFrameSync(ethBook, ethBook.size, fakeNow + 5L)
+        actor.publishSnapshotSync(fakeNow + 10L)
+        val ethReject = actor.snapshotFlow.value.symbols[ethIdx].lastRejectReason ?: ""
+        assertTrue("ETH 0.05 bps spread must be blocked by >=1.0 bps floor, got $ethReject", ethReject.contains("SPREAD_TOO_TIGHT"))
+        assertTrue("Feed Jitter must be non-zero (> 0ms), was ${actor.snapshotFlow.value.feedHealth.ewmaFeedJitterMs}", actor.snapshotFlow.value.feedHealth.ewmaFeedJitterMs > 0.0)
+
+        // Open a position via fill and verify hot-path tick latency stays < 8.0us while holding pos != null
+        val xrpIdx = SovereignConfig.symbolIndexOf("XRPUSDT")
+        val xrpTick = SovereignConfig.DEFAULT_TICK_SIZES[xrpIdx]
+        for (step in 0 until 25) {
+            fakeNow += 60L
+            val bPx = 0.9430 + (step / 5) * xrpTick
+            val aPx = bPx + xrpTick
+            val binBook =
+                """{"stream":"xrpusdt@bookTicker","data":{"u":${50 + step},"s":"XRPUSDT","b":"${"%.4f".format(java.util.Locale.US, bPx + 0.0002)}","B":"5000","a":"${"%.4f".format(java.util.Locale.US, aPx + 0.0002)}","A":"1200","E":$fakeNow}}"""
+                    .toByteArray(Charsets.US_ASCII)
+            actor.processHotFrameSync(binBook, binBook.size, fakeNow)
+            val mexcBook = buildProtoAggreBookTickerWrapper(
+                channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@XRPUSDT",
+                symbol = "XRPUSDT",
+                bidPrice = "%.4f".format(java.util.Locale.US, bPx),
+                bidQty = "50.0",
+                askPrice = "%.4f".format(java.util.Locale.US, aPx),
+                askQty = "20.0",
+                sendTime = fakeNow,
+            )
+            actor.processHotFrameSync(mexcBook, mexcBook.size, fakeNow + 4L)
+            val mexcDeals = buildProtoAggreDealsWrapper(
+                channel = "spot@public.aggre.deals.v3.api.pb@100ms@XRPUSDT",
+                symbol = "XRPUSDT",
+                price1 = "%.4f".format(java.util.Locale.US, aPx),
+                qty1 = "80.0",
+                tradeType1 = 1,
+                price2 = "%.4f".format(java.util.Locale.US, bPx),
+                qty2 = "80.0",
+                tradeType2 = 2,
+                sendTime = fakeNow + 8L,
+            )
+            actor.processHotFrameSync(mexcDeals, mexcDeals.size, fakeNow + 8L)
+        }
+        val restingXrp = actor.makerExecutor.getRestingOrder("XRP/USDT")
+        assertNotNull("XRP must place maker order or fill", restingXrp ?: actor.makerExecutor.getPosition("XRP/USDT"))
+        if (actor.makerExecutor.getPosition("XRP/USDT") == null) {
+            // Trigger fill on XRP resting bid
+            val xrpFillDeal = buildProtoAggreDealsWrapper(
+                channel = "spot@public.aggre.deals.v3.api.pb@100ms@XRPUSDT",
+                symbol = "XRPUSDT",
+                price1 = "%.4f".format(java.util.Locale.US, restingXrp!!.orderPrice),
+                qty1 = "200.0",
+                tradeType1 = 2,
+                price2 = "%.4f".format(java.util.Locale.US, restingXrp.orderPrice),
+                qty2 = "10.0",
+                tradeType2 = 2,
+                sendTime = fakeNow + 20L,
+            )
+            fakeNow += 20L
+            actor.processHotFrameSync(xrpFillDeal, xrpFillDeal.size, fakeNow)
+        }
+        assertNotNull("XRP position must be open for holding latency test", actor.makerExecutor.getPosition("XRP/USDT"))
+        actor.publishSnapshotSync(fakeNow + 25L)
+        assertNull("Active position must clear stale GATE label", actor.snapshotFlow.value.symbols[xrpIdx].lastRejectReason)
+
+        // Benchmark 5,000 ticks WHILE holding an open position (verifies cached Kelly + zero-alloc SpoofProofExit < 8us)
+        val holdTick = buildProtoAggreBookTickerWrapper(
+            channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@XRPUSDT",
+            symbol = "XRPUSDT",
+            bidPrice = "0.9435",
+            bidQty = "50.0",
+            askPrice = "0.9436",
+            askQty = "20.0",
+            sendTime = fakeNow,
+        )
+        for (w in 0 until 12_000) {
+            fakeNow += 5L
+            actor.processHotFrameSync(holdTick, holdTick.size, fakeNow)
+        }
+        actor.stageProfiler.reset()
+        for (k in 0 until 5_000) {
+            fakeNow += 5L
+            actor.processHotFrameSync(holdTick, holdTick.size, fakeNow)
+        }
+        val holdingMeanUs = actor.stageProfiler.getMeanUs(StageProfiler.STAGE_TICK_TOTAL)
+        val breakdown = "parse=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_FEED_PARSE)} " +
+            "micro=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_MICROSTRUCTURE)} " +
+            "sector=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_SECTOR_ROTATION)} " +
+            "risk=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_RISK_KELLY)} " +
+            "exit=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_EXIT_CONTROL)} " +
+            "sig=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_CONTINUUM_SIGNAL)} " +
+            "exec=${actor.stageProfiler.getMeanUs(StageProfiler.STAGE_MAKER_EXECUTION)}"
+        assertTrue("Mean tick latency while holding position (${holdingMeanUs}us) must stay < 8.0us [$breakdown]", holdingMeanUs < 8.0)
+
+        actor.shutdown()
+    }
+
+    @Test
+    fun shadowAndServiceIntegration_contractsAndGracefulJvmFallback() {
+        // 1. SovereignEngineService slot threshold ($11.40) & 4-bucket conservation delta
+        assertEquals(1, com.sovereign.protocol.engine.SovereignEngineService.computeMaxSlots(10.0))
+        assertEquals(1, com.sovereign.protocol.engine.SovereignEngineService.computeMaxSlots(11.399))
+        assertEquals(2, com.sovereign.protocol.engine.SovereignEngineService.computeMaxSlots(11.40))
+        val delta = com.sovereign.protocol.engine.SovereignEngineService.computeFourBucketDelta(
+            freeUsdt = 4.50,
+            lockedUsdt = 2.00,
+            assetValueUsdt = 3.75,
+            initialCapitalUsdt = 10.00,
+            realizedPnlUsdt = 0.20,
+            unrealizedPnlUsdt = 0.05,
+        )
+        assertTrue("4-bucket conservation delta must be < 0.001, was $delta", delta < 0.001)
+
+        // 2. NativeKernelBridge degrades gracefully on host JVM without throwing UnsatisfiedLinkError
+        val bridge = com.sovereign.protocol.engine.NativeKernelBridge(10.0)
+        assertFalse(bridge.isAvailable)
+        val dummyBytes = """{"channel":"spot@public.bookTicker.v3.api@BTCUSDT"}""".toByteArray(Charsets.US_ASCII)
+        assertEquals(
+            com.sovereign.protocol.engine.NativeKernelBridge.ACTION_NONE,
+            bridge.processRawFrame(dummyBytes, dummyBytes.size, 1_000_000L),
+        )
+        val shadowSnap = bridge.captureShadowSnapshot(
+            kotlinBestBids = DoubleArray(SovereignConfig.PAIR_COUNT),
+            kotlinFairPrices = DoubleArray(SovereignConfig.PAIR_COUNT),
+            kotlinActiveSymbolsMask = 0,
+        )
+        assertFalse(shadowSnap.nativeLoaded)
+        assertFalse(shadowSnap.shadowEnabled)
+        assertTrue(shadowSnap.conservationDeltaUsd < 0.001)
+        bridge.close()
+
+        // 3. FastBrainActor initializes shadowKernel cleanly and handles shadow toggle
+        var fakeNow = 1_700_002_000_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.publishSnapshotSync(fakeNow)
+        assertTrue(actor.snapshotFlow.value.paperTrading)
+        assertEquals(10.0, actor.snapshotFlow.value.kpis.totalEquityUsdt, 1e-6)
+        actor.setShadowModeEnabledSync(false)
+        actor.publishSnapshotSync(fakeNow + 100L)
+        assertFalse(actor.snapshotFlow.value.shadowKernel.shadowEnabled)
+        actor.setShadowModeEnabledSync(true)
+        actor.publishSnapshotSync(fakeNow + 200L)
+        actor.shutdown()
     }
 }

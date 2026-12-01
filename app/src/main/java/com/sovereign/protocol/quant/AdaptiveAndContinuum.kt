@@ -49,10 +49,11 @@ data class SupervisorParams(
 }
 
 object AdaptiveFunctions {
-    const val NIMBLE_BASE_BID_TTL_MS: Long = 1_800L
+    const val NIMBLE_BASE_BID_TTL_MS: Long = 5_500L
     const val MIN_BID_TTL_MS: Long = 250L
-    const val MAX_BID_TTL_MS: Long = 3_000L
+    const val MAX_BID_TTL_MS: Long = 6_500L
 
+    @JvmStatic
     fun computeBuyHazard(
         ofiEma: Double,
         hawkesHRatio: Double,
@@ -60,23 +61,35 @@ object AdaptiveFunctions {
         hasLeadDelta: Boolean,
         adverseCancelBps: Double = 3.5,
     ): Double {
-        val ofiTerm = if (ofiEma.isFinite()) tanh(max(0.0, -ofiEma) / 1.5) else 0.0
+        val ofiTerm = if (ofiEma.isFinite() && ofiEma < 0.0) {
+            val x = -ofiEma / 1.5
+            if (x >= 4.97) 1.0 else if (x > 3.2) {
+                val e = exp(-2.0 * x)
+                (1.0 - e) / (1.0 + e)
+            } else {
+                val x2 = x * x
+                (x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))) /
+                    (135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2)))
+            }
+        } else 0.0
         val hawkesTerm = if (hawkesHRatio.isFinite()) 0.5 * max(0.0, -hawkesHRatio) else 0.0
         val denom = max(1.0, if (adverseCancelBps.isFinite()) adverseCancelBps else 3.5)
         val leadTerm = if (hasLeadDelta && leadDeltaBps.isFinite()) 0.5 * max(0.0, -leadDeltaBps / denom) else 0.0
         return ofiTerm + hawkesTerm + leadTerm
     }
 
+    @JvmStatic
     fun computeHBuyCancelGate(rhoSigma: Double, pAdv: Double = 0.40, isSniper: Boolean = false): Double {
         val rho = clip(if (rhoSigma.isFinite()) rhoSigma else 1.0, 0.5, 2.5)
         val pA = clip(if (pAdv.isFinite()) pAdv else 0.40, 0.0, 1.0)
         return clip(
-            0.42 - 0.10 * max(0.0, rho - 1.0) - 0.25 * max(0.0, pA - 0.45) - (if (isSniper) 0.08 else 0.0),
-            0.28,
-            0.52,
+            0.55 - 0.08 * max(0.0, rho - 1.0) - 0.20 * max(0.0, pA - 0.45) - (if (isSniper) 0.08 else 0.0),
+            0.45,
+            0.65,
         )
     }
 
+    @JvmStatic
     fun computeBidTtlMs(
         rhoSigma: Double,
         hawkesTotalIntensity: Double,
@@ -86,17 +99,16 @@ object AdaptiveFunctions {
         ewmaFeedJitterMs: Double = Double.NaN,
     ): Long {
         val hasJitter = ewmaFeedJitterMs.isFinite()
-        val maxTtl = if (hasJitter) 8_000.0 else MAX_BID_TTL_MS.toDouble()
-        val minTtl = if (hasJitter) max(1_000.0, roundToLongDouble(3.5 * max(0.0, ewmaFeedJitterMs))) else MIN_BID_TTL_MS.toDouble()
+        val maxTtl = if (hasJitter) 10_000.0 else MAX_BID_TTL_MS.toDouble()
+        val minTtl = if (hasJitter) max(3_500.0, roundToLongDouble(3.5 * max(0.0, ewmaFeedJitterMs))) else MIN_BID_TTL_MS.toDouble()
         val ttl0 = clip(baseTtlMs, 500.0, maxTtl)
         val rho = clip(if (rhoSigma.isFinite()) rhoSigma else 1.0, 0.5, 2.5)
         val mu0 = max(0.05, if (hawkesBaselineTotal > 0.0) hawkesBaselineTotal else 0.5)
         val lambdaTotal = max(mu0, if (hawkesTotalIntensity > 0.0) hawkesTotalIntensity else mu0)
         val hSafe = if (hBuy.isFinite()) max(0.0, hBuy) else 0.0
-        val rhoRoot4 = sqrt(sqrt(rho))
-        val rhoNeg125 = 1.0 / (rho * rhoRoot4)
-        val hawkesScale = sqrt(sqrt(mu0 / lambdaTotal))
-        val raw = ttl0 * rhoNeg125 * hawkesScale * exp(-2.6 * hSafe)
+        val scale4 = sqrt(sqrt(mu0 / (lambdaTotal * rho)))
+        val hExp = if (hSafe > 1e-9) exp(-1.4 * hSafe) else 1.0
+        val raw = (ttl0 / rho) * scale4 * hExp
         return clip(raw, minTtl, maxTtl).roundToLong()
     }
 
@@ -142,8 +154,8 @@ class AdaptiveParamBank(private val count: Int = SovereignConfig.PAIR_COUNT) {
     val regimeScore = DoubleArray(count)
     val sigmaOfi = DoubleArray(count) { 0.08 }
     val hBuy = DoubleArray(count)
-    val hBuyCancelGate = DoubleArray(count) { 0.42 }
-    val hBuyEntryGate = DoubleArray(count) { 0.72 * 0.42 }
+    val hBuyCancelGate = DoubleArray(count) { 0.55 }
+    val hBuyEntryGate = DoubleArray(count) { 0.72 * 0.55 }
     val quoteTtlMs = LongArray(count) { AdaptiveFunctions.NIMBLE_BASE_BID_TTL_MS }
     val ofiGate = DoubleArray(count) { 0.164 }
     val hawkesGate = DoubleArray(count) { 0.195 }
@@ -212,7 +224,9 @@ class AdaptiveParamBank(private val count: Int = SovereignConfig.PAIR_COUNT) {
             hasLeadDelta = hasLeadDelta,
             adverseCancelBps = advCancel,
         )
-        hBuy[idx] = hb
+        val prevHb = hBuy[idx]
+        val smoothedHb = if (prevHb > 0.0) 0.35 * hb + 0.65 * prevHb else hb
+        hBuy[idx] = smoothedHb
 
         val cancelGate = AdaptiveFunctions.computeHBuyCancelGate(rho, pAdv, false)
         hBuyCancelGate[idx] = cancelGate
@@ -225,7 +239,7 @@ class AdaptiveParamBank(private val count: Int = SovereignConfig.PAIR_COUNT) {
             rhoSigma = rho,
             hawkesTotalIntensity = hawkesTotalIntensity,
             hawkesBaselineTotal = hawkesBaselineTotal,
-            hBuy = hb,
+            hBuy = smoothedHb,
             baseTtlMs = AdaptiveFunctions.NIMBLE_BASE_BID_TTL_MS * supTtlMult,
             ewmaFeedJitterMs = ewmaFeedJitterMs,
         )
@@ -313,8 +327,8 @@ class AdaptiveParamBank(private val count: Int = SovereignConfig.PAIR_COUNT) {
         initializedVol[idx] = false
         initializedOfi[idx] = false
         hBuy[idx] = 0.0
-        hBuyCancelGate[idx] = 0.42
-        hBuyEntryGate[idx] = 0.72 * 0.42
+        hBuyCancelGate[idx] = 0.55
+        hBuyEntryGate[idx] = 0.72 * 0.55
         quoteTtlMs[idx] = AdaptiveFunctions.NIMBLE_BASE_BID_TTL_MS
         ofiGate[idx] = 0.164
         hawkesGate[idx] = 0.195
@@ -343,6 +357,26 @@ class MutableContinuumResult {
 object ContinuumConvictionEngine {
     private fun pos(x: Double): Double = if (x > 0.0) x else 0.0
 
+    // Padé [7/6] approximation of tanh(x), max error < 5e-9 on [-3.2, 3.2], saturates smoothly to +-1
+    private fun fastTanh(x: Double): Double {
+        if (x == 0.0) return 0.0
+        if (x >= 4.97) return 1.0
+        if (x <= -4.97) return -1.0
+        if (x > 3.2) {
+            val e = exp(-2.0 * x)
+            return (1.0 - e) / (1.0 + e)
+        }
+        if (x < -3.2) {
+            val e = exp(2.0 * x)
+            return (e - 1.0) / (e + 1.0)
+        }
+        val x2 = x * x
+        val num = x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
+        val den = 135135.0 + x2 * (62370.0 + x2 * (3150.0 + 28.0 * x2))
+        return num / den
+    }
+
+    @JvmStatic
     fun computeInto(
         symbolIndex: Int,
         ofiEma: Double,
@@ -406,20 +440,21 @@ object ContinuumConvictionEngine {
         val sqz = clip(if (squeezeIntensity.isFinite()) squeezeIntensity else 0.0, 0.0, 1.0)
 
         val hasLead = binanceFresh && hasLeadDelta && leadDeltaBps.isFinite()
-        val leadTerm = if (hasLead) tanh(leadDeltaBps / advBps) else 0.0
+        val leadTerm = if (hasLead) fastTanh(leadDeltaBps / advBps) else 0.0
         val uLead = leadTerm
 
         val microSkewNorm = clip((micro - mid) / skewDenom, -1.0, 1.0)
         val uSkew = if (binanceFresh) 0.55 * microSkewNorm + 0.45 * leadTerm else microSkewNorm
-        val uOfi = tanh(oEma / oGate)
+        val uOfi = fastTanh(oEma / oGate)
 
         val baseTot = max(0.05, if (hawkesBaselineTotal.isFinite() && hawkesBaselineTotal > 0.0) hawkesBaselineTotal else 0.5)
         val totInt = max(0.0, if (hawkesTotalIntensity.isFinite()) hawkesTotalIntensity else baseTot)
-        val uHawkes = clip(tanh(hRatio / hGate) * min(1.20, sqrt(totInt / baseTot)), -1.0, 1.0)
+        val hawkesGain = if (abs(totInt - baseTot) < 1e-12) 1.0 else min(1.20, sqrt(totInt / baseTot))
+        val uHawkes = clip(fastTanh(hRatio / hGate) * hawkesGain, -1.0, 1.0)
 
         val spill = clip(if (leaderSpillover.isFinite()) leaderSpillover else 0.0, 0.0, 1.0)
         val uSqz = sqz * clip(oEma / 0.12, 0.0, 1.0)
-        val uSec = clip(0.42 * (2.0 * rScore - 1.0) + 0.30 * tanh(secScore / 1.2) + 0.14 * reboundBoost + 0.14 * spill, -1.0, 1.0)
+        val uSec = clip(0.42 * (2.0 * rScore - 1.0) + 0.30 * fastTanh(secScore / 1.2) + 0.14 * reboundBoost + 0.14 * spill, -1.0, 1.0)
 
         val absorptionBonus = if (absorptionReboundOk) 0.08 * clip(oEma / 0.25, 0.0, 1.0) else 0.0
         val sRaw = 0.30 * pos(uOfi) +
@@ -455,7 +490,13 @@ object ContinuumConvictionEngine {
         } else {
             uSkew > 0.04 && oEma >= 0.08 && velZ >= minVelZFloor
         }
-        val fairValueEdgeOk = if (hasFairValueEdge && fairValueEdgeBps.isFinite()) fairValueEdgeBps >= 1.0 else true
+        val sprBps = (spr / mid) * 1e4
+        val minFairEdgeBps = if (sprBps >= 0.50 && sprBps <= 2.0 && oEma >= 0.12 && uSkew > 0.0) {
+            min(1.0, max(0.35, 0.45 * sprBps))
+        } else {
+            1.0
+        }
+        val fairValueEdgeOk = if (hasFairValueEdge && fairValueEdgeBps.isFinite()) fairValueEdgeBps >= minFairEdgeBps else true
         val impulseExpanded = (sqz >= 0.35 && oEma >= 0.16) || (velZ >= 0.45 && oEma >= 0.18)
         val btcVelOk = if (btcKalmanVelocityZ.isFinite()) btcKalmanVelocityZ >= -0.55 else true
         val btcDriftOk = if (hasBtcLeadDrift && btcLeadDriftBps.isFinite()) btcLeadDriftBps >= -8.0 else true

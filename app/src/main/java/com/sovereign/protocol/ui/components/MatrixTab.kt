@@ -30,6 +30,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sovereign.protocol.R
 import com.sovereign.protocol.engine.EngineSnapshot
+import com.sovereign.protocol.engine.NativeKernelBridge
+import com.sovereign.protocol.engine.ShadowSymbolTelemetry
 import com.sovereign.protocol.engine.SymbolEngineStatus
 import com.sovereign.protocol.engine.SymbolMicrostructureSnapshot
 import com.sovereign.protocol.engine.SymbolStrategyLabel
@@ -50,19 +52,32 @@ fun MatrixTab(
             .testTag("matrix_tab"),
     ) {
         val twoColumns = maxWidth >= 720.dp
+        val listPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 28.dp)
+        val shadowList = snapshot.shadowKernel.perSym
+        val shadowActive = snapshot.shadowKernel.nativeLoaded && snapshot.shadowKernel.shadowEnabled
         if (twoColumns) {
             val rows = snapshot.symbols.chunked(2)
             LazyColumn(
-                contentPadding = PaddingValues(16.dp),
+                contentPadding = listPadding,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                item(key = "matrix_hdr") { MatrixHeader(snapshot) }
-                items(rows, key = { it.first().symbol }) { pairRow ->
+                item(key = "matrix_hdr", contentType = "header") { MatrixHeader(snapshot) }
+                items(rows, key = { it.first().symbol }, contentType = { "matrix_pair_row" }) { pairRow ->
                     Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
-                        SymbolMatrixCard(pairRow[0], Modifier.weight(1f))
+                        val s0 = pairRow[0]
+                        SymbolMatrixCard(
+                            s = s0,
+                            shadow = if (shadowActive) shadowList.getOrNull(s0.index) else null,
+                            modifier = Modifier.weight(1f),
+                        )
                         if (pairRow.size > 1) {
-                            SymbolMatrixCard(pairRow[1], Modifier.weight(1f))
+                            val s1 = pairRow[1]
+                            SymbolMatrixCard(
+                                s = s1,
+                                shadow = if (shadowActive) shadowList.getOrNull(s1.index) else null,
+                                modifier = Modifier.weight(1f),
+                            )
                         } else {
                             Spacer(Modifier.weight(1f))
                         }
@@ -71,13 +86,17 @@ fun MatrixTab(
             }
         } else {
             LazyColumn(
-                contentPadding = PaddingValues(16.dp),
+                contentPadding = listPadding,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                item(key = "matrix_hdr") { MatrixHeader(snapshot) }
-                items(snapshot.symbols, key = { it.symbol }) { item ->
-                    SymbolMatrixCard(item, Modifier.fillMaxWidth())
+                item(key = "matrix_hdr", contentType = "header") { MatrixHeader(snapshot) }
+                items(snapshot.symbols, key = { it.symbol }, contentType = { "matrix_card" }) { item ->
+                    SymbolMatrixCard(
+                        s = item,
+                        shadow = if (shadowActive) shadowList.getOrNull(item.index) else null,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
         }
@@ -129,6 +148,7 @@ private fun MatrixHeader(snapshot: EngineSnapshot) {
 @Composable
 private fun SymbolMatrixCard(
     s: SymbolMicrostructureSnapshot,
+    shadow: ShadowSymbolTelemetry? = null,
     modifier: Modifier = Modifier,
 ) {
     val stratColor = when (s.strategy) {
@@ -185,7 +205,7 @@ private fun SymbolMatrixCard(
                 Spacer(Modifier.height(2.dp))
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
                     Text(
-                        text = "${s.assetName} • tick=${s.rules.tickSize} min=$${fmtNum(s.rules.minNotional, 1)}",
+                        text = "${s.assetName} • tick=${fmtTickSize(s.rules.tickSize)} min=$${fmtNum(s.rules.minNotional, 1)}",
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = InterFamily,
                             fontSize = 12.sp,
@@ -207,8 +227,8 @@ private fun SymbolMatrixCard(
         Spacer(Modifier.height(12.dp))
 
         RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
-            // 4x2 aligned grid: right-aligned tabular monospace numbers
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            // 4x2 aligned grid: widened Bid/Ask & S_t/θ weights + auto-scaling tabular numbers
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MetricCell(
                     label = stringResource(R.string.label_best_bid),
                     value = fmtPrice(s.bestBid),
@@ -216,7 +236,9 @@ private fun SymbolMatrixCard(
                     numericValue = s.bestBid,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(1.18f),
                 )
                 MetricCell(
                     label = stringResource(R.string.label_best_ask),
@@ -225,17 +247,21 @@ private fun SymbolMatrixCard(
                     numericValue = s.bestAsk,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(1.18f),
                 )
                 MetricCell(
                     label = stringResource(R.string.label_spread),
-                    value = s.spreadBps?.let { fmtNum(it, 2) } ?: "—",
+                    value = fmtSpreadBps(s.spreadBps),
                     unit = if (s.spreadBps != null) "bps" else null,
                     valueColor = if (s.spreadBps != null && s.spreadBps > 0.0) SovereignColors.Champagne else SovereignColors.Neutral,
                     numericValue = s.spreadBps,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(0.84f),
                 )
                 MetricCell(
                     label = stringResource(R.string.label_basis),
@@ -249,13 +275,15 @@ private fun SymbolMatrixCard(
                     numericValue = s.basisBps,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(0.80f),
                 )
             }
             Spacer(Modifier.height(10.dp))
             SubtleDivider()
             Spacer(Modifier.height(10.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 val ofiVal = s.ofiEma ?: 0.0
                 val velVal = s.kalmanVelocityZ ?: 0.0
                 val hVal = s.hawkesHRatio ?: 0.0
@@ -271,7 +299,9 @@ private fun SymbolMatrixCard(
                     numericValue = ofiVal,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(0.88f),
                 )
                 MetricCell(
                     label = stringResource(R.string.label_vel_z),
@@ -285,7 +315,9 @@ private fun SymbolMatrixCard(
                     numericValue = velVal,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(0.88f),
                 )
                 MetricCell(
                     label = stringResource(R.string.label_hawkes),
@@ -299,7 +331,9 @@ private fun SymbolMatrixCard(
                     numericValue = hVal,
                     muteWhenZero = true,
                     alignEnd = true,
-                    modifier = Modifier.weight(1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(0.92f),
                 )
                 MetricCell(
                     label = "S_t / θ",
@@ -312,7 +346,9 @@ private fun SymbolMatrixCard(
                     numericValue = s.continuumScore,
                     muteWhenZero = false,
                     alignEnd = true,
-                    modifier = Modifier.weight(1.1f),
+                    fontSize = 14.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier.weight(1.32f),
                 )
             }
         }
@@ -339,6 +375,36 @@ private fun SymbolMatrixCard(
                 style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
                 modifier = Modifier.padding(top = 10.dp),
             )
+            if (shadow != null) {
+                val bidStr = if (shadow.execBidPx > 0.0) fmtPrice(shadow.execBidPx) else "-"
+                val actStr = NativeKernelBridge.actionName(shadow.lastActionCode)
+                val regStr = NativeKernelBridge.regimeName(shadow.regimeCode)
+                val shadowColor = when (shadow.regimeCode) {
+                    NativeKernelBridge.REGIME_TOXIC_AVALANCHE -> SovereignColors.Negative
+                    NativeKernelBridge.REGIME_TRANSIENT_EXPLOIT -> SovereignColors.Warning
+                    else -> SovereignColors.Champagne
+                }
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "NEON [%s]: VPIN=%.2f P_tox=%.2f c_g=%.2f t_ex=%.1fs Bid=%s [%s]",
+                        regStr,
+                        shadow.vpin,
+                        shadow.pHatTox,
+                        shadow.cGraph,
+                        shadow.tExitS,
+                        bidStr,
+                        actStr,
+                    ),
+                    fontFamily = JetBrainsMonoFamily,
+                    fontSize = 10.5.sp,
+                    color = shadowColor,
+                    style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+                    modifier = Modifier
+                        .padding(top = 4.dp)
+                        .testTag("matrix_pair_shadow_${s.index}"),
+                )
+            }
         }
     }
 }
