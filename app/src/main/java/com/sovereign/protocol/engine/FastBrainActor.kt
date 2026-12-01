@@ -3,7 +3,12 @@ package com.sovereign.protocol.engine
 import com.sovereign.protocol.ai.SlowSupervisor
 import com.sovereign.protocol.ai.SupervisorPairStat
 import com.sovereign.protocol.ai.SupervisorTelemetrySummary
+import com.sovereign.protocol.config.DataState
+import com.sovereign.protocol.config.EntryGateRegime
+import com.sovereign.protocol.config.RestingQuoteUiSnapshot
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.config.SovereignGateTelemetry
+import com.sovereign.protocol.config.SovereignTelemetryConfig
 import com.sovereign.protocol.core.AsciiByteScanner
 import com.sovereign.protocol.core.ExecutionLogRingBuffer
 import com.sovereign.protocol.core.ExecutionLogUiEntry
@@ -170,6 +175,15 @@ class FastBrainActor(
     private val pairOrderCount = IntArray(N)
     private val pairAdverseCancelCount = IntArray(N)
 
+    // Pre-allocated dynamic entry-gate telemetry arrays (zero hot-path allocations)
+    private val lastDynamicMinSpreadBps = DoubleArray(N) { 1.50 }
+    private val lastEffectiveLeadFloorBps = DoubleArray(N) { -3.50 }
+    private val lastClampedKellyNotional = DoubleArray(N)
+    private val lastVpinProxy = FloatArray(N)
+    private val lastPhiOu = FloatArray(N) { 0.72f }
+    private val lastEntryRegimeCode = IntArray(N)
+    private var lastCappedKellyFraction: Double = 0.25
+
     private val staleReason = Array<String?>(N) { "WARMUP" }
     private val lastRejectReason = Array<String?>(N) { null }
     private val lastRejectCode = IntArray(N)
@@ -253,9 +267,9 @@ class FastBrainActor(
     private val nativeDealPx = DoubleArray(16)
     private val nativeDealQty = DoubleArray(16)
     private val nativeDealBuy = IntArray(16)
-    private val fullScalarOut = DoubleArray(12)
+    private val fullScalarOut = DoubleArray(16)
     private val fullLongOut = LongArray(12)
-    private val fullSymDoubleOut = DoubleArray(N * 20)
+    private val fullSymDoubleOut = DoubleArray(N * 26)
     private val fullSymIntOut = IntArray(N * 8)
     private var lastSyncedHalted: Boolean? = null
     private var lastSyncedPaper: Boolean? = null
@@ -346,6 +360,9 @@ class FastBrainActor(
 
     private val _snapshotFlow = MutableStateFlow(EngineSnapshot.initial())
     val snapshotFlow: StateFlow<EngineSnapshot> = _snapshotFlow.asStateFlow()
+
+    private val _dataStateFlow = MutableStateFlow(SovereignTelemetryConfig.initialDataState())
+    val dataStateFlow: StateFlow<DataState> = _dataStateFlow.asStateFlow()
 
     init {
         wsHub?.let { hub ->
@@ -934,6 +951,9 @@ class FastBrainActor(
                     staleReason[idx] = "CROSSED_BOOK_SHIELD"
                     crossedShieldCount++
                     makerExecutor.cancelRestingOrder(sym, "CROSSED_BOOK_SHIELD", isAdverse = false, nowMs = receivedAtMs)
+                    shadowLastBidPx[idx] = 0.0
+                    shadowLastQty[idx] = 0.0
+                    emitImmediateQuotesAndPositions(receivedAtMs)
                     wsHub?.triggerDepthResync(idx)
                 } else {
                     val bp = nativeFrameDouble[2]
@@ -1043,6 +1063,8 @@ class FastBrainActor(
                 val activeBuy = makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.BUY)
                 if (activeBuy != null && activeBuy.state != OrderLifecycleState.PENDING_CANCEL) {
                     makerExecutor.cancelRestingOrder(sym, "NEON_TOXIC_CANCEL", isAdverse = true, nowMs = nowMs)
+                    shadowLastBidPx[idx] = 0.0
+                    shadowLastQty[idx] = 0.0
                     pairAdverseCancelCount[idx]++
                     recordHotAndNdjson(
                         nowMs = nowMs,
@@ -1053,6 +1075,7 @@ class FastBrainActor(
                         price = activeBuy.orderPrice,
                         qty = activeBuy.amount - activeBuy.filled,
                     )
+                    emitImmediateQuotesAndPositions(nowMs)
                 }
             }
             NativeKernelBridge.ACTION_PLACE_MAKER_BUY,
@@ -1093,6 +1116,8 @@ class FastBrainActor(
                         pairOrderCount[idx]++
                         lastRejectCode[idx] = REJECT_NONE
                         lastRejectReason[idx] = null
+                        shadowLastBidPx[idx] = placed.orderPrice
+                        shadowLastQty[idx] = placed.amount
                         shadowBridge.setOwnOrder(idx, placed.orderPrice, placed.amount, 0.0, 0.0)
                         recordHotAndNdjson(
                             nowMs = nowMs,
@@ -1103,7 +1128,10 @@ class FastBrainActor(
                             price = placed.orderPrice,
                             qty = placed.amount,
                         )
+                        emitImmediateQuotesAndPositions(nowMs)
                     } else {
+                        shadowLastBidPx[idx] = 0.0
+                        shadowLastQty[idx] = 0.0
                         shadowBridge.setOwnOrder(idx, 0.0, 0.0, 0.0, 0.0)
                         lastRejectCode[idx] = REJECT_ESCROW_GUARD
                     }
@@ -1135,6 +1163,7 @@ class FastBrainActor(
                         quoteTtlMs = 3_500L,
                     )
                     if (replaced != null) {
+                        shadowLastAskPx[idx] = replaced.orderPrice
                         shadowBridge.setOwnOrder(idx, 0.0, 0.0, replaced.orderPrice, replaced.amount)
                         recordHotAndNdjson(
                             nowMs = nowMs,
@@ -1145,6 +1174,7 @@ class FastBrainActor(
                             price = replaced.orderPrice,
                             qty = replaced.amount,
                         )
+                        emitImmediateQuotesAndPositions(nowMs)
                     }
                 } else if (activeSell == null) {
                     val sold = makerExecutor.placeMakerSell(
@@ -1160,6 +1190,7 @@ class FastBrainActor(
                         quoteTtlMs = 3_500L,
                     )
                     if (sold != null) {
+                        shadowLastAskPx[idx] = sold.orderPrice
                         shadowBridge.setOwnOrder(idx, 0.0, 0.0, sold.orderPrice, sold.amount)
                         recordHotAndNdjson(
                             nowMs = nowMs,
@@ -1170,6 +1201,7 @@ class FastBrainActor(
                             price = sold.orderPrice,
                             qty = sold.amount,
                         )
+                        emitImmediateQuotesAndPositions(nowMs)
                     }
                 }
             }
@@ -1348,6 +1380,9 @@ class FastBrainActor(
             staleReason[idx] = "CROSSED_BOOK_SHIELD"
             crossedShieldCount++
             makerExecutor.cancelRestingOrder(sym, "CROSSED_BOOK_SHIELD", isAdverse = false, nowMs = nowMs)
+            shadowLastBidPx[idx] = 0.0
+            shadowLastQty[idx] = 0.0
+            emitImmediateQuotesAndPositions(nowMs)
             wsHub?.triggerDepthResync(idx)
             stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
             return
@@ -1499,11 +1534,40 @@ class FastBrainActor(
 
         // STAGE 2: Sector Rotation (Tiered: genuinely buy-ready > tradeable > spread/cooldown blocked)
         val spreadNow = stoikovBank.spread[idx]
-        val spreadTicksNow = if (rules.tickSize > 0.0) spreadNow / rules.tickSize else 0.0
-        val spreadTradeableNow = rules.tickSize > 0.0 && (
-            (spreadTicksNow >= SovereignConfig.MIN_SPREAD_TICKS - 1e-4 && spreadBps >= SovereignConfig.MIN_SPREAD_BPS) ||
-                (spreadTicksNow >= 1.0 - 1e-4 && spreadBps >= 1.0)
-            )
+        val supEntropy = lastOrderflowEntropy[idx].toFloat()
+        val sellImb = if (hawkesTotal > EPS) max(0.0, (lamS - lamB) / hawkesTotal) else max(0.0, -ofiBank.normalizedOfi[idx])
+        val vpinProxyF = SovereignTelemetryConfig.clampUnit(
+            max(sellImb, max(ofiBank.spoofScore[idx], lastLiquidityVacuum[idx])).toFloat(),
+        )
+        lastVpinProxy[idx] = vpinProxyF
+        val phiOuF = SovereignTelemetryConfig.derivePhiOuProxy(
+            supervisorRegime = supParamsNow.regime,
+            macroRegime = barBank.regime[idx],
+            trendElasticity = barBank.trendElasticity[idx],
+        )
+        lastPhiOu[idx] = phiOuF
+        val entryRegimeNow = SovereignTelemetryConfig.classifyKotlinEntryRegime(
+            supervisorRegime = supParamsNow.regime,
+            macroRegime = barBank.regime[idx],
+            toxicVeto = ofiBank.spoofBlocked[idx],
+            phiOu = phiOuF,
+        )
+        lastEntryRegimeCode[idx] = entryRegimeNow.code
+        lastEffectiveLeadFloorBps[idx] = SovereignTelemetryConfig.computeEffectiveLeadFloorBps(
+            entryRegimeNow,
+            vpinProxyF,
+        ).toDouble()
+
+        val spreadTradeableNow = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+            bestBid = bPrice,
+            bestAsk = aPrice,
+            tickSize = rules.tickSize,
+            vpin = vpinProxyF,
+            flowEntropy = supEntropy,
+            phiOu = phiOuF,
+            dynamicMinSpreadBpsOut = lastDynamicMinSpreadBps,
+            symIdx = idx,
+        )
         val cooldownFreeNow = !makerExecutor.isInPostExitCooldown(sym, nowMs) &&
             !makerExecutor.isInCancelBackoff(sym, nowMs) &&
             !makerExecutor.isInSymbolLossCooldown(sym, nowMs)
@@ -2024,6 +2088,7 @@ class FastBrainActor(
                         ExecutionLogRingBuffer.ACTION_EXIT_REQUOTE
                     }
                     recordHotAndNdjson(nowMs, idx, ExecutionLogRingBuffer.SIDE_SELL, ExecutionLogRingBuffer.ORDER_LIMIT_MAKER, actCode, sold.orderPrice, sold.amount)
+                    emitImmediateQuotesAndPositions(nowMs)
                 }
             } else if (activeSell.orderPrice > bPrice + rules.tickSize * 1.25) {
                 val req = sellRequoteScratch
@@ -2060,6 +2125,7 @@ class FastBrainActor(
                     )
                     if (replaced != null) {
                         recordHotAndNdjson(nowMs, idx, ExecutionLogRingBuffer.SIDE_SELL, ExecutionLogRingBuffer.ORDER_LIMIT_MAKER, ExecutionLogRingBuffer.ACTION_EXIT_REQUOTE, replaced.orderPrice, replaced.amount)
+                        emitImmediateQuotesAndPositions(nowMs)
                     }
                 }
             }
@@ -2141,6 +2207,7 @@ class FastBrainActor(
                     metricBps = cancelMetric,
                     subCode = cancelDec.subCode,
                 )
+                emitImmediateQuotesAndPositions(nowMs)
                 return
             }
 
@@ -2166,6 +2233,7 @@ class FastBrainActor(
                 lastBenignRequoteMs[idx] = nowMs
                 benignRequoteCountOnSignal[idx]++
                 recordHotAndNdjson(nowMs, idx, ExecutionLogRingBuffer.SIDE_BUY, ExecutionLogRingBuffer.ORDER_LIMIT_MAKER, ExecutionLogRingBuffer.ACTION_BENIGN_REQUOTE, activeBuy.orderPrice, activeBuy.amount)
+                emitImmediateQuotesAndPositions(nowMs)
                 if (makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.BUY) != null) {
                     return
                 }
@@ -2208,24 +2276,53 @@ class FastBrainActor(
             return
         }
 
-        // Guard #1: Physical spread viability (>= 1.0 bps floor, no sub-1-bps BTC/ETH bypass)
-        val spread = aPrice - bPrice
-        val spreadTicks = if (rules.tickSize > 0.0) spread / rules.tickSize else 0.0
-        val spreadBps = if (bPrice > 0.0) (spread / bPrice) * 1e4 else 0.0
-        val wideEnoughStandard = spreadTicks >= SovereignConfig.MIN_SPREAD_TICKS - 1e-4 && spreadBps >= SovereignConfig.MIN_SPREAD_BPS
-        val oneTickPhysicallyViable = spreadTicks >= 1.0 - 1e-4 && spreadBps >= 1.0
-        if (!wideEnoughStandard && !oneTickPhysicallyViable) {
+        // Guard #1: Dynamic Flow-Entropy-coupled breakeven spread gate (Float32 hot path)
+        val spreadBps = if (bPrice > 0.0 && aPrice > bPrice) {
+            SovereignTelemetryConfig.computeSpreadBps(
+                bPrice.toFloat(),
+                aPrice.toFloat(),
+                (0.5 * (bPrice + aPrice)).toFloat(),
+            ).toDouble()
+        } else 0.0
+        val vpinF = lastVpinProxy[idx]
+        val phiOuF = lastPhiOu[idx]
+        val spreadGateOk = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+            bestBid = bPrice,
+            bestAsk = aPrice,
+            tickSize = rules.tickSize,
+            vpin = vpinF,
+            flowEntropy = lastOrderflowEntropy[idx].toFloat(),
+            phiOu = phiOuF,
+            dynamicMinSpreadBpsOut = lastDynamicMinSpreadBps,
+            symIdx = idx,
+        )
+        if (!spreadGateOk) {
             lastRejectCode[idx] = REJECT_SPREAD_TIGHT
-            lastRejectVal1[idx] = spreadTicks
-            lastRejectVal2[idx] = spreadBps
+            lastRejectVal1[idx] = spreadBps
+            lastRejectVal2[idx] = lastDynamicMinSpreadBps[idx]
             return
         }
 
-        val binVelZGate = if (hasLead) kalmanBank.getVelocityZScore(N + idx) else 0.0
-        val binanceConfirmOk = !hasLead || forceTradeMode || leadDeltaBps >= 0.20 || (leadDeltaBps >= -0.35 && binVelZGate >= 0.15)
+        // Guard #2: Regime-aware toxic momentum floor for Binance lead drift
+        val entryRegime = SovereignTelemetryConfig.classifyKotlinEntryRegime(
+            supervisorRegime = supParams.regime,
+            macroRegime = barBank.regime[idx],
+            toxicVeto = sig.toxicVeto,
+            phiOu = phiOuF,
+        )
+        lastEntryRegimeCode[idx] = entryRegime.code
+        val leadGateOk = SovereignTelemetryConfig.isLeadDriftPermitted(
+            regime = entryRegime,
+            leadDriftBps = leadDeltaBps.toFloat(),
+            vpin = vpinF,
+            effectiveLeadFloorBpsOut = lastEffectiveLeadFloorBps,
+            symIdx = idx,
+        )
+        val binanceConfirmOk = !hasLead || forceTradeMode || leadGateOk
         if (!binanceConfirmOk) {
             lastRejectCode[idx] = REJECT_LEAD_NOT_POSITIVE
             lastRejectVal1[idx] = leadDeltaBps
+            lastRejectVal2[idx] = lastEffectiveLeadFloorBps[idx]
             return
         }
 
@@ -2247,11 +2344,6 @@ class FastBrainActor(
                     lastRejectVal2[idx] = sig.threshold
                 }
             }
-            return
-        }
-
-        if (!wideEnoughStandard && ofiBank.ofiEma[idx] < 0.10) {
-            lastRejectCode[idx] = REJECT_DIRECTION_ALIGN
             return
         }
 
@@ -2355,16 +2447,57 @@ class FastBrainActor(
                 harvestModeActive = harvestModeActive,
             )
             if (!sizing.approved) {
+                lastCappedKellyFraction = sizing.cappedKellyFraction
+                lastClampedKellyNotional[idx] = 0.0
                 lastRejectCode[idx] = REJECT_KELLY_SIZING
                 lastRejectReason[idx] = sizing.rejectReason?.name
                 return
             }
+            lastCappedKellyFraction = sizing.cappedKellyFraction
             notionalUsdt = sizing.notionalUsdt
         }
 
         val symThrottle = makerExecutor.getSymbolSizeThrottle(sym, nowMs)
-        val throttledNotional = if (!isTopUp && symThrottle < 0.999) {
-            max(rules.minNotional, notionalUsdt * symThrottle)
+        val throttledNotional = if (!isTopUp) {
+            val rawHint = if (effectiveMaxSlots >= 2) (0.95f / effectiveMaxSlots.toFloat()) else 0.95f
+            val slotHint = rawHint * symThrottle.toFloat()
+            val kellyFloorMapped = SovereignTelemetryConfig.computeClampedKellyNotional(
+                equityUsdt = accountScalarsScratch.totalEquityUsdt,
+                rawKelly = lastCappedKellyFraction.toFloat(),
+                pBayes = if (lastCappedKellyFraction > 0.0) (lastCappedKellyFraction / 0.50).coerceIn(0.05, 0.95).toFloat() else 0.50f,
+                slotFractionHint = slotHint,
+                freeUsdt = accountScalarsScratch.freeUsdt,
+                minNotionalUsdt = rules.minNotional,
+                stepSize = rules.stepSize,
+                execBidPx = bPrice,
+            )
+            val scaled = if (symThrottle < 0.999) max(rules.minNotional, notionalUsdt * symThrottle) else notionalUsdt
+            val cappedTarget = if (kellyFloorMapped >= rules.minNotional - 1e-9) {
+                min(scaled, kellyFloorMapped)
+            } else {
+                0.0
+            }
+            val bounded = if (cappedTarget >= rules.minNotional - 1e-9 && rules.stepSize > 0.0 && bPrice > 0.0) {
+                val steppedNotional = com.sovereign.protocol.core.MathUtils.roundToStep(cappedTarget / bPrice, rules.stepSize) * bPrice
+                if (steppedNotional >= rules.minNotional - 1e-9) {
+                    cappedTarget
+                } else if (kellyFloorMapped >= rules.minNotional - 1e-9 &&
+                    kellyFloorMapped <= accountScalarsScratch.freeUsdt + 1e-9
+                ) {
+                    kellyFloorMapped
+                } else {
+                    0.0
+                }
+            } else {
+                cappedTarget
+            }
+            lastClampedKellyNotional[idx] = bounded
+            if (bounded < rules.minNotional - 1e-9) {
+                lastRejectCode[idx] = REJECT_KELLY_SIZING
+                lastRejectReason[idx] = "BELOW_EXCHANGE_MIN_NOTIONAL"
+                return
+            }
+            bounded
         } else {
             notionalUsdt
         }
@@ -2411,6 +2544,7 @@ class FastBrainActor(
                 qty = placed.amount,
                 metricBps = sig.score * 100.0,
             )
+            emitImmediateQuotesAndPositions(nowMs)
         } else {
             lastRejectCode[idx] = REJECT_ESCROW_GUARD
         }
@@ -2483,6 +2617,7 @@ class FastBrainActor(
                     )
                 }
             }
+            emitImmediateQuotesAndPositions(nowMs)
             return
         }
 
@@ -2535,6 +2670,7 @@ class FastBrainActor(
             profitPct = ev.profitPct,
             feeUsdt = ev.feeUsdt,
         )
+        emitImmediateQuotesAndPositions(nowMs)
         saveBrainBundleSync(nowMs, immediate = false)
     }
 
@@ -2808,16 +2944,6 @@ class FastBrainActor(
             previousFloorUsdt = pl.lockedProfitFloorUsdt,
         )
 
-        val cs = makerExecutor.getCancelStats()
-        val avgSlip = if (cs.totalFilledOrders > 0) cs.totalSlippageBpsSum / cs.totalFilledOrders else 0.0
-        val readinessSnap = readinessMonitor.getStatus(
-            totalOrdersPlaced = cs.totalOrdersPlaced,
-            totalFilledOrders = cs.totalFilledOrders,
-            totalAdverseCancels = cs.totalAdverseCancels,
-            totalStaleCancels = cs.totalStaleCancels,
-            avgSlippageBps = avgSlip,
-        )
-
         val genesisRemSec = getGenesisWarmupRemainingSec(nowMs)
         var staleCount = 0
         var freshBinancePairs = 0
@@ -2850,9 +2976,40 @@ class FastBrainActor(
             )
         }
 
+        val cs = makerExecutor.getCancelStats()
+        val avgSlip = if (cs.totalFilledOrders > 0) cs.totalSlippageBpsSum / cs.totalFilledOrders else 0.0
+        val execMetrics = SovereignTelemetryConfig.resolveUnifiedExecutionMetrics(
+            useNativePrimary = hasFullNative,
+            nativePlaced = shadowSnap.ordersPlaced,
+            nativeFilled = shadowSnap.ordersFilled,
+            nativeAdverseCancels = shadowSnap.adverseCancels,
+            nativeStaleCancels = shadowSnap.staleCancels,
+            nativeFillRatePct = shadowSnap.fillRatePct,
+            nativeCancelToFillRatio = shadowSnap.cancelToFillRatio,
+            nativeAdverseCancelRatePct = shadowSnap.adverseCancelRatePct,
+            kotlinPlaced = cs.totalOrdersPlaced,
+            kotlinFilled = cs.totalFilledOrders,
+            kotlinAdverseCancels = cs.totalAdverseCancels,
+            kotlinStaleCancels = cs.totalStaleCancels,
+        )
+        val readinessSnap = readinessMonitor.getStatus(
+            totalOrdersPlaced = execMetrics.totalOrdersPlaced,
+            totalFilledOrders = execMetrics.totalFilledOrders,
+            totalAdverseCancels = execMetrics.totalAdverseCancels,
+            totalStaleCancels = execMetrics.totalStaleCancels,
+            avgSlippageBps = avgSlip,
+            ssotFillRatePct = execMetrics.fillRatePct,
+            ssotCancelToFillRatio = execMetrics.cancelToFillRatio,
+        )
+
         for (s in shadowSnap.perSym) {
-            if (s.execBidPx > 0.0) shadowLastBidPx[s.symbolIndex] = s.execBidPx
-            if (s.execAskPx > 0.0) shadowLastAskPx[s.symbolIndex] = s.execAskPx
+            if (hasFullNative) {
+                shadowLastBidPx[s.symbolIndex] = s.activeBidPx
+                shadowLastAskPx[s.symbolIndex] = s.activeAskPx
+            } else {
+                if (s.execBidPx > 0.0) shadowLastBidPx[s.symbolIndex] = s.execBidPx
+                if (s.execAskPx > 0.0) shadowLastAskPx[s.symbolIndex] = s.execAskPx
+            }
             shadowLastInvQty[s.symbolIndex] = s.invQty
         }
 
@@ -2861,7 +3018,7 @@ class FastBrainActor(
             if (nativeCrossedCount > crossedShieldCount) crossedShieldCount = nativeCrossedCount
             for (i in 0 until N) {
                 val sym = SovereignConfig.TRADING_PAIRS[i]
-                val dBase = i * 20
+                val dBase = i * 26
                 val iBase = i * 8
                 val bookAge = if (mexcBookTsMs[i] > 0L) max(0L, nowMs - mexcBookTsMs[i]) else 0L
                 val isStale = !mexcBookValid[i] || bookAge > SovereignConfig.maxBookAgeMs(i)
@@ -2871,6 +3028,8 @@ class FastBrainActor(
 
                 val activeOrder = makerExecutor.getRestingOrder(sym)
                 val pos = makerExecutor.getPosition(sym)
+                val nativeActiveBid = fullSymDoubleOut[dBase + 24]
+                val nativeActiveAsk = fullSymDoubleOut[dBase + 25]
 
                 val status = when {
                     halted -> SymbolEngineStatus.HALTED
@@ -2883,7 +3042,7 @@ class FastBrainActor(
                 val strategy = when {
                     halted -> SymbolStrategyLabel.HALTED
                     pos != null -> SymbolStrategyLabel.IN_POSITION
-                    activeOrder != null && activeOrder.side == OrderSide.BUY -> SymbolStrategyLabel.MAKER_BID
+                    (activeOrder != null && activeOrder.side == OrderSide.BUY) || nativeActiveBid > 0.0 -> SymbolStrategyLabel.MAKER_BID
                     status == SymbolEngineStatus.WARMUP || genesisRemSec > 0 -> SymbolStrategyLabel.WARMUP
                     status == SymbolEngineStatus.STALE_HALT -> SymbolStrategyLabel.STALE_HALT
                     else -> SymbolStrategyLabel.HOLD
@@ -2902,17 +3061,29 @@ class FastBrainActor(
                 val pTox = fullSymDoubleOut[dBase + 3]
                 val cGraph = fullSymDoubleOut[dBase + 4]
                 val tExitMs = (fullSymDoubleOut[dBase + 6] * 1000.0).toLong().coerceAtLeast(1500L)
+                val dynMinSpread = fullSymDoubleOut[dBase + 20].takeIf { it > 0.0 } ?: lastDynamicMinSpreadBps[i]
+                val effLeadFloor = fullSymDoubleOut[dBase + 21]
+                val clampedKelly = fullSymDoubleOut[dBase + 22]
+                val phiOu = fullSymDoubleOut[dBase + 23].toFloat()
+                val entryRegime = SovereignTelemetryConfig.classifyEntryRegime(fullSymIntOut[iBase + 0], phiOu)
+                lastDynamicMinSpreadBps[i] = dynMinSpread
+                lastEffectiveLeadFloorBps[i] = effLeadFloor
+                lastClampedKellyNotional[i] = clampedKelly
+                lastPhiOu[i] = phiOu
+                lastEntryRegimeCode[i] = entryRegime.code
+
                 val rej = fullSymIntOut[iBase + 7]
                 lastRejectCode[i] = rej
                 when (rej) {
                     REJECT_GENESIS_WARMUP -> lastRejectVal1[i] = genesisRemSec.toDouble()
                     REJECT_SPREAD_TIGHT -> {
-                        lastRejectVal1[i] = if (bPrice != null && aPrice != null && symbolRules[i].tickSize > 0.0) {
-                            (aPrice - bPrice) / symbolRules[i].tickSize
-                        } else 0.0
-                        lastRejectVal2[i] = sprBps ?: 0.0
+                        lastRejectVal1[i] = sprBps ?: 0.0
+                        lastRejectVal2[i] = dynMinSpread
                     }
-                    REJECT_LEAD_NOT_POSITIVE -> lastRejectVal1[i] = fullSymDoubleOut[dBase + 17]
+                    REJECT_LEAD_NOT_POSITIVE -> {
+                        lastRejectVal1[i] = fullSymDoubleOut[dBase + 17]
+                        lastRejectVal2[i] = effLeadFloor
+                    }
                 }
 
                 val restUi = activeOrder?.let {
@@ -2927,7 +3098,25 @@ class FastBrainActor(
                         reason = it.reason,
                         state = it.state.name,
                     )
-                }
+                } ?: if (nativeActiveBid > 0.0 && pos == null) {
+                    val estNotional = if (clampedKelly > 0.0) clampedKelly else lastClampedKellyNotional[i]
+                    val amt = when {
+                        shadowLastQty[i] > 0.0 -> shadowLastQty[i]
+                        estNotional > 0.0 -> estNotional / nativeActiveBid
+                        else -> 0.0
+                    }
+                    RestingOrderUiSnapshot(
+                        side = OrderSide.BUY.name,
+                        price = nativeActiveBid,
+                        amount = amt,
+                        filled = 0.0,
+                        qAhead = 0.0,
+                        expectedFillTimeMs = tExitMs.toDouble(),
+                        fillProbability = 0.0,
+                        reason = "C++_MATRIX_BID",
+                        state = OrderLifecycleState.OPEN.name,
+                    )
+                } else null
 
                 val wavePct = if (pos != null && mid != null && pos.avgEntryPrice > 0.0) {
                     ((mid - pos.avgEntryPrice) / pos.avgEntryPrice) * 100.0
@@ -2972,6 +3161,11 @@ class FastBrainActor(
                         escalatorLockPct = pos?.waveHighProfitFloorRatio?.times(100.0),
                         lastRejectReason = if (pos != null || activeOrder != null) null else formatRejectReason(i),
                         restingOrder = restUi,
+                        dynamicMinSpreadBps = dynMinSpread,
+                        effectiveLeadFloorBps = effLeadFloor,
+                        clampedKellyNotional = clampedKelly,
+                        flowEntropy = fullScalarOut[11],
+                        entryGateRegime = entryRegime,
                     )
                 )
             }
@@ -3032,6 +3226,22 @@ class FastBrainActor(
                     ((mid - pos.avgEntryPrice) / pos.avgEntryPrice) * 100.0
                 } else 0.0
 
+                val previewClampedKelly = if (lastClampedKellyNotional[i] > 0.0) {
+                    lastClampedKellyNotional[i]
+                } else {
+                    val slotHint = if (metrics.totalEquityUsdt >= SovereignTelemetryConfig.TWO_SLOT_EQUITY_USDT) 0.48f else 0.95f
+                    SovereignTelemetryConfig.computeClampedKellyNotional(
+                        equityUsdt = metrics.totalEquityUsdt,
+                        rawKelly = lastCappedKellyFraction.toFloat(),
+                        pBayes = 0.50f,
+                        slotFractionHint = slotHint,
+                        freeUsdt = metrics.freeUsdt,
+                        minNotionalUsdt = symbolRules[i].minNotional,
+                        stepSize = symbolRules[i].stepSize,
+                        execBidPx = bPrice ?: 0.0,
+                    )
+                }
+
                 symSnaps.add(
                     SymbolMicrostructureSnapshot(
                         index = i,
@@ -3089,37 +3299,18 @@ class FastBrainActor(
                         escalatorLockPct = pos?.waveHighProfitFloorRatio?.times(100.0),
                         lastRejectReason = if (pos != null || activeOrder != null) null else formatRejectReason(i),
                         restingOrder = restUi,
+                        dynamicMinSpreadBps = lastDynamicMinSpreadBps[i],
+                        effectiveLeadFloorBps = lastEffectiveLeadFloorBps[i],
+                        clampedKellyNotional = previewClampedKelly,
+                        flowEntropy = lastOrderflowEntropy[i],
+                        entryGateRegime = EntryGateRegime.fromCode(lastEntryRegimeCode[i]),
                     )
                 )
             }
         }
 
-        val openPositions = makerExecutor.getPositionsCollection()
-        val posUiList = if (openPositions.isEmpty()) {
-            emptyList()
-        } else {
-            openPositions.map { p ->
-                val i = SovereignConfig.symbolIndexOf(p.symbol)
-                val mark = if (i >= 0 && latestMidPrices[i] > 0.0) latestMidPrices[i] else p.avgEntryPrice
-                val valUsdt = p.quantity * mark
-                val upnl = valUsdt - p.totalCostUsdt
-                val upnlPct = if (p.totalCostUsdt > 0.0) (upnl / p.totalCostUsdt) * 100.0 else 0.0
-                PositionUiSnapshot(
-                    symbol = p.symbol,
-                    baseAsset = p.baseAsset,
-                    quantity = p.quantity,
-                    avgEntryPrice = p.avgEntryPrice,
-                    currentPrice = mark,
-                    marketValueUsdt = valUsdt,
-                    unrealizedPnlUsdt = upnl,
-                    unrealizedPnlPct = upnlPct,
-                    exitStageLabel = p.exitStageLabel ?: "Time-Decay",
-                    breakevenLocked = p.breakevenLocked,
-                    waveHighProfitFloorPct = p.waveHighProfitFloorRatio?.times(100.0),
-                    holdDurationSec = max(0L, (nowMs - p.openedAtMs) / 1_000L),
-                )
-            }
-        }
+        val posUiList = buildPositionUiList(nowMs)
+        val restingQuotesList = buildRestingQuoteUiList(hasFullNative)
 
         if (executionCacheDirty) {
             executionCacheDirty = false
@@ -3131,11 +3322,6 @@ class FastBrainActor(
             }
         }
 
-        val totalTrades = cs.totalOrdersPlaced
-        val fillRatePct = if (totalTrades > 0) (cs.totalFilledOrders.toDouble() / totalTrades) * 100.0 else 0.0
-        val advRatePct = if (totalTrades > 0) (cs.totalAdverseCancels.toDouble() / totalTrades) * 100.0 else 0.0
-        val totalCancels = cs.totalAdverseCancels + cs.totalStaleCancels
-        val cancelToFill = if (cs.totalFilledOrders > 0) totalCancels.toDouble() / cs.totalFilledOrders else totalCancels.toDouble()
         val initCap = makerExecutor.getInitialCapitalUsdt()
         val netPnl = metrics.totalEquityUsdt - initCap
         val netPnlPct = if (initCap > 0.0) (netPnl / initCap) * 100.0 else 0.0
@@ -3162,6 +3348,21 @@ class FastBrainActor(
 
         stageProfiler.recordStageNs(StageProfiler.STAGE_SNAPSHOT, System.nanoTime() - tSnapStart)
         stageProfiler.snapshotStats(stageStatsScratch)
+
+        val primaryGateSym = symSnaps.firstOrNull { it.status == SymbolEngineStatus.ACTIVE && it.clampedKellyNotional > 0.0 }
+            ?: symSnaps.firstOrNull { it.status == SymbolEngineStatus.ACTIVE }
+            ?: symSnaps.firstOrNull()
+        val summaryGate = SovereignTelemetryConfig.buildSnapshotTelemetry(
+            dynamicMinSpreadBps = primaryGateSym?.dynamicMinSpreadBps ?: lastDynamicMinSpreadBps[0],
+            effectiveLeadFloorBps = primaryGateSym?.effectiveLeadFloorBps ?: lastEffectiveLeadFloorBps[0],
+            clampedKellyNotional = primaryGateSym?.clampedKellyNotional ?: lastClampedKellyNotional[0],
+            cappedKellyFraction = lastCappedKellyFraction,
+            flowEntropy = diag.orderflowEntropy,
+            vpin = (primaryGateSym?.index ?: 0).let { lastVpinProxy[it].toDouble() },
+            phiOu = (primaryGateSym?.index ?: 0).let { lastPhiOu[it].toDouble() },
+            entryRegime = primaryGateSym?.entryGateRegime ?: EntryGateRegime.RANGING,
+            equityUsdt = metrics.totalEquityUsdt,
+        )
 
         val snap = EngineSnapshot(
             version = 2,
@@ -3238,20 +3439,21 @@ class FastBrainActor(
                 accountingInvariantOk = metrics.accountingInvariantOk,
             ),
             execStats = ExecutionStatsSnapshot(
-                totalOrdersPlaced = cs.totalOrdersPlaced,
-                totalFilledOrders = cs.totalFilledOrders,
-                totalAdverseCancels = cs.totalAdverseCancels,
-                totalStaleCancels = cs.totalStaleCancels,
+                totalOrdersPlaced = execMetrics.totalOrdersPlaced,
+                totalFilledOrders = execMetrics.totalFilledOrders,
+                totalAdverseCancels = execMetrics.totalAdverseCancels,
+                totalStaleCancels = execMetrics.totalStaleCancels,
                 totalBenignRequotes = cs.totalBenignRequotes,
-                fillRatePct = fillRatePct,
-                adverseCancelRatePct = advRatePct,
-                cancelToFillRatio = cancelToFill,
+                fillRatePct = execMetrics.fillRatePct,
+                adverseCancelRatePct = execMetrics.adverseCancelRatePct,
+                cancelToFillRatio = execMetrics.cancelToFillRatio,
                 avgSlippageBps = avgSlip,
-                activeSlotCount = makerExecutor.getActiveSlotSymbolsCount(),
+                activeSlotCount = max(makerExecutor.getActiveSlotSymbolsCount(), restingQuotesList.count { it.side == "BUY" }),
                 maxSlots = accountScalarsScratch.maxSlots,
             ),
             readiness = readinessSnap,
             shadowKernel = shadowSnap,
+            gateTelemetry = summaryGate,
             waveWins = waveWins,
             waveLosses = waveLosses,
             maxWaveCapturePct = maxWaveCapturePct,
@@ -3267,7 +3469,169 @@ class FastBrainActor(
             totalHotTicks = hotTickCount,
             snapshotPublishedAtMs = nowMs,
         )
+
+        val kernelCode = if (hasFullNative || (shadowModeEnabled && shadowBridge.isAvailable)) {
+            shadowSnap.regimeCode
+        } else {
+            when (supParams.regime) {
+                SupervisorRegime.TRENDING -> NativeKernelBridge.REGIME_TRANSIENT_EXPLOIT
+                SupervisorRegime.TOXIC_HALT -> NativeKernelBridge.REGIME_TOXIC_AVALANCHE
+                SupervisorRegime.RANGING -> NativeKernelBridge.REGIME_BENIGN
+            }
+        }
+        val kernelLabel = NativeKernelBridge.regimeName(kernelCode)
+        val unifiedDataState = SovereignTelemetryConfig.buildUnifiedDataState(
+            connected = mexcConnected || hotTickCount > 0L,
+            liveTrading = !apiCredentials.paperTrading,
+            readinessMetCount = readinessSnap.criteria.metCount(),
+            readinessTotalCount = 10,
+            readyForLiveCapital = readinessSnap.readyForLiveCapital,
+            totalEquityUsdt = metrics.totalEquityUsdt,
+            freeUsdt = metrics.freeUsdt,
+            lockedUsdt = metrics.lockedOrderUsdt,
+            spotAssetsUsdt = metrics.openCryptoExposureUsdt,
+            netPnlUsdt = netPnl,
+            netPnlPct = netPnlPct,
+            drawdownPct = metrics.drawdownPct,
+            kernelStatusCode = kernelCode,
+            kernelStatusLabel = kernelLabel,
+            circuitBreakerTriggered = makerExecutor.isCircuitBreakerTriggered(),
+            halted = halted,
+            conservationDeltaUsd = metrics.balanceConservationErrorUsdt,
+            accountingInvariantOk = metrics.accountingInvariantOk,
+            hmmRegime = supParams.regime,
+            hmmTrendingBelief = diag.beliefs.trending.toFloat(),
+            hmmRangingBelief = diag.beliefs.ranging.toFloat(),
+            hmmToxicBelief = diag.beliefs.toxicHalt.toFloat(),
+            rlsEdgeLcb = diag.edgeScore,
+            flowEntropy = diag.orderflowEntropy,
+            klSurprise = diag.klSurprise,
+            nextSupervisorRunInSec = slowSupervisor.getNextRunInSeconds(nowMs),
+            execMetrics = execMetrics,
+            activeSlotCount = max(makerExecutor.getActiveSlotSymbolsCount(), restingQuotesList.count { it.side == "BUY" }),
+            maxSlots = accountScalarsScratch.maxSlots,
+            gateTelemetry = summaryGate,
+            positions = posUiList,
+            restingQuotes = restingQuotesList,
+        )
+        _dataStateFlow.value = unifiedDataState
         _snapshotFlow.value = snap
+    }
+
+    private fun buildPositionUiList(nowMs: Long): List<PositionUiSnapshot> {
+        val openPositions = makerExecutor.getPositionsCollection()
+        if (openPositions.isEmpty()) return emptyList()
+        return openPositions.map { p ->
+            val i = SovereignConfig.symbolIndexOf(p.symbol)
+            val mark = if (i >= 0 && latestMidPrices[i] > 0.0) latestMidPrices[i] else p.avgEntryPrice
+            val valUsdt = p.quantity * mark
+            val upnl = valUsdt - p.totalCostUsdt
+            val upnlPct = if (p.totalCostUsdt > 0.0) (upnl / p.totalCostUsdt) * 100.0 else 0.0
+            PositionUiSnapshot(
+                symbol = p.symbol,
+                baseAsset = p.baseAsset,
+                quantity = p.quantity,
+                avgEntryPrice = p.avgEntryPrice,
+                currentPrice = mark,
+                marketValueUsdt = valUsdt,
+                unrealizedPnlUsdt = upnl,
+                unrealizedPnlPct = upnlPct,
+                exitStageLabel = p.exitStageLabel ?: "Time-Decay",
+                breakevenLocked = p.breakevenLocked,
+                waveHighProfitFloorPct = p.waveHighProfitFloorRatio?.times(100.0),
+                holdDurationSec = max(0L, (nowMs - p.openedAtMs) / 1_000L),
+            )
+        }
+    }
+
+    private fun buildRestingQuoteUiList(hasFullNative: Boolean): List<RestingQuoteUiSnapshot> {
+        val activeOrders = makerExecutor.getAllRestingOrders()
+        val quotes = ArrayList<RestingQuoteUiSnapshot>(activeOrders.size + 2)
+        var seenBuyMask = 0
+        var seenSellMask = 0
+
+        for (ord in activeOrders) {
+            val idx = SovereignConfig.symbolIndexOf(ord.symbol)
+            val baseAsset = if (idx >= 0) SovereignConfig.ASSET_DISPLAY_NAMES[idx] else ord.symbol.removeSuffix("/USDT")
+            if (idx >= 0) {
+                if (ord.side == OrderSide.BUY) seenBuyMask = seenBuyMask or (1 shl idx)
+                else seenSellMask = seenSellMask or (1 shl idx)
+            }
+            quotes.add(
+                RestingQuoteUiSnapshot(
+                    symbol = ord.symbol,
+                    baseAsset = baseAsset,
+                    side = ord.side.name,
+                    price = ord.orderPrice,
+                    amount = ord.amount,
+                    notionalUsdt = ord.orderPrice * ord.amount,
+                    qAhead = ord.qAhead,
+                    fillProbability = ord.fillProbability,
+                    state = ord.state.name,
+                    reason = ord.reason,
+                    source = "MAKER_EXECUTOR",
+                )
+            )
+        }
+
+        if (useNativeVerticalPrimary) {
+            for (i in 0 until N) {
+                val sym = SovereignConfig.TRADING_PAIRS[i]
+                val dBase = i * 26
+                val bidPx = if (hasFullNative) fullSymDoubleOut[dBase + 24] else shadowLastBidPx[i]
+                val askPx = if (hasFullNative) fullSymDoubleOut[dBase + 25] else shadowLastAskPx[i]
+                if (bidPx > 0.0 && (seenBuyMask and (1 shl i)) == 0) {
+                    val estNotional = lastClampedKellyNotional[i]
+                    val amt = when {
+                        shadowLastQty[i] > 0.0 -> shadowLastQty[i]
+                        estNotional > 0.0 -> estNotional / bidPx
+                        else -> 0.0
+                    }
+                    quotes.add(
+                        RestingQuoteUiSnapshot(
+                            symbol = sym,
+                            baseAsset = SovereignConfig.ASSET_DISPLAY_NAMES[i],
+                            side = OrderSide.BUY.name,
+                            price = bidPx,
+                            amount = amt,
+                            notionalUsdt = bidPx * amt,
+                            state = OrderLifecycleState.OPEN.name,
+                            reason = "C++_MATRIX_BID",
+                            source = "C++_MATRIX",
+                        )
+                    )
+                }
+                if (askPx > 0.0 && (seenSellMask and (1 shl i)) == 0 && (shadowLastInvQty[i] > 0.0 || makerExecutor.getPosition(sym) != null)) {
+                    val amt = shadowLastInvQty[i].takeIf { it > 0.0 } ?: (makerExecutor.getPosition(sym)?.quantity ?: 0.0)
+                    quotes.add(
+                        RestingQuoteUiSnapshot(
+                            symbol = sym,
+                            baseAsset = SovereignConfig.ASSET_DISPLAY_NAMES[i],
+                            side = OrderSide.SELL.name,
+                            price = askPx,
+                            amount = amt,
+                            notionalUsdt = askPx * amt,
+                            state = OrderLifecycleState.OPEN.name,
+                            reason = "C++_MATRIX_ASK",
+                            source = "C++_MATRIX",
+                        )
+                    )
+                }
+            }
+        }
+        return quotes
+    }
+
+    private fun emitImmediateQuotesAndPositions(nowMs: Long) {
+        val posUiList = buildPositionUiList(nowMs)
+        val quotesList = buildRestingQuoteUiList(hasFullNative = false)
+        val current = _dataStateFlow.value
+        _dataStateFlow.value = current.copy(
+            connected = mexcConnected || hotTickCount > 0L,
+            activeSlotCount = max(makerExecutor.getActiveSlotSymbolsCount(), quotesList.count { it.side == "BUY" }),
+            positions = posUiList,
+            restingQuotes = quotesList,
+        )
     }
 
     private fun formatRejectReason(idx: Int): String? {
@@ -3286,7 +3650,7 @@ class FastBrainActor(
             REJECT_GLOBAL_STOP_SHIELD -> "GLOBAL_STOP_SHIELD"
             REJECT_SUPERVISOR_TOXIC -> "SUPERVISOR_TOXIC_GATE"
             REJECT_COOLDOWN -> "POST_EXIT_OR_CANCEL_COOLDOWN"
-            REJECT_SPREAD_TIGHT -> String.format(Locale.US, "SPREAD_TOO_TIGHT (%.1ft/%.2fbps)", lastRejectVal1[idx], lastRejectVal2[idx])
+            REJECT_SPREAD_TIGHT -> String.format(Locale.US, "SPREAD_TOO_TIGHT (%.2fbps < %.2fbps)", lastRejectVal1[idx], lastRejectVal2[idx])
             REJECT_PAIR_QUARANTINED -> "PAIR_QUARANTINED"
             REJECT_SECTOR_FILTER -> "SECTOR_RANK_FILTER"
             REJECT_TOXIC_VETO -> "TOXIC_VETO"
@@ -3298,7 +3662,7 @@ class FastBrainActor(
             REJECT_TOPUP_NOT_NEEDED -> "TOPUP_NOT_NEEDED"
             REJECT_ESCROW_GUARD -> "MIN_NOTIONAL_OR_ESCROW_GUARD"
             REJECT_FAIR_VALUE_EDGE -> "FAIR_VALUE_EDGE_LOW"
-            REJECT_LEAD_NOT_POSITIVE -> String.format(Locale.US, "LEAD_NOT_POSITIVE (%.2fbps < 0.20)", lastRejectVal1[idx])
+            REJECT_LEAD_NOT_POSITIVE -> String.format(Locale.US, "LEAD_NOT_POSITIVE (%.2fbps < %.2fbps)", lastRejectVal1[idx], lastRejectVal2[idx])
             else -> lastRejectReason[idx]
         }
         cachedFmtCode[idx] = code

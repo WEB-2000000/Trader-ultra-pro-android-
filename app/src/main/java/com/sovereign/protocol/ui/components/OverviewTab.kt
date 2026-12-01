@@ -4,10 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,20 +44,33 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.sovereign.protocol.R
-import com.sovereign.protocol.engine.EngineSnapshot
+import com.sovereign.protocol.config.DataState
+import com.sovereign.protocol.config.RestingQuoteUiSnapshot
+import com.sovereign.protocol.config.SovereignTelemetryConfig
+import com.sovereign.protocol.config.TelemetryHealthLevel
 import com.sovereign.protocol.engine.PositionUiSnapshot
 import com.sovereign.protocol.quant.SupervisorRegime
 import com.sovereign.protocol.ui.theme.InterFamily
-import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.PlayfairDisplayFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 import java.util.Locale
-import kotlin.math.abs
 
-@OptIn(ExperimentalLayoutApi::class)
+private fun healthColor(level: TelemetryHealthLevel): Color = when (level) {
+    TelemetryHealthLevel.OPTIMAL -> SovereignColors.Positive
+    TelemetryHealthLevel.WARNING -> SovereignColors.Warning
+    TelemetryHealthLevel.CRITICAL -> SovereignColors.Negative
+}
+
+/**
+ * 3-Tier Cockpit Overview Screen fed exclusively from the unified SSOT [DataState] StateFlow.
+ * - Tier 1 (Top): Total Equity, Net PnL, Drawdown, Kernel Status (EXPLOIT vs BENIGN)
+ * - Tier 2 (Middle): BrainCard (HMM belief bar, RLS Edge LCB, Flow Entropy, KL Surprise)
+ * - Tier 3 (Bottom): Unified Execution Telemetry (SSOT Fill Rate, Cancel:Fill, Adv Cancels) &
+ *   zero-lag Active Spot Positions + Resting Quotes.
+ */
 @Composable
-fun OverviewTab(
-    snapshot: EngineSnapshot,
+fun OverviewScreen(
+    dataState: DataState,
     modifier: Modifier = Modifier,
 ) {
     LazyColumn(
@@ -70,83 +80,46 @@ fun OverviewTab(
         contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // Status & Regime Ribbon
-        item(key = "status_ribbon", contentType = "ribbon") {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                val regimeColor = when (snapshot.supervisorRegime) {
-                    SupervisorRegime.TRENDING -> SovereignColors.Emerald
-                    SupervisorRegime.RANGING -> SovereignColors.Champagne
-                    SupervisorRegime.TOXIC_HALT -> SovereignColors.Negative
-                }
-                StatusPill("REGIME: ${snapshot.supervisorRegime.name}", regimeColor)
-                StatusPill(
-                    text = if (snapshot.feedMode == "DUAL_LEAD") stringResource(R.string.feed_dual_lead)
-                    else stringResource(R.string.feed_mexc_standalone),
-                    textColor = if (snapshot.feedMode == "DUAL_LEAD") SovereignColors.Emerald else SovereignColors.Warning,
-                )
-                StatusPill(
-                    text = if (snapshot.brainPersisted) "BRAIN: PERSISTED" else "BRAIN: ONLINE-RLS",
-                    textColor = SovereignColors.GoldSoft,
-                )
-                StatusPill(
-                    text = if (snapshot.riskOffActive) "RISK-OFF" else String.format(Locale.US, "BREADTH %.0f%%", snapshot.marketBreadth * 100.0),
-                    textColor = when {
-                        snapshot.riskOffActive -> SovereignColors.Negative
-                        snapshot.marketBreadth > 0.0 -> SovereignColors.Emerald
-                        else -> SovereignColors.TextSecondary
-                    },
-                )
-                if (snapshot.btcShieldBlocked) {
-                    StatusPill("BTC SHIELD", SovereignColors.Negative)
-                }
-                if (snapshot.globalStopShieldActive) {
-                    StatusPill("GLOBAL SHIELD 90S", SovereignColors.Warning)
-                }
-                if (snapshot.genesisWarmup) {
-                    StatusPill("${stringResource(R.string.warmup_label)} ${snapshot.genesisWarmupRemainingSec}s", SovereignColors.Warning)
-                }
-                if (snapshot.harvestModeActive) {
-                    StatusPill(stringResource(R.string.harvest_mode_badge), SovereignColors.Emerald)
-                }
-                if (snapshot.kpis.circuitBreakerTriggered) {
-                    StatusPill(stringResource(R.string.circuit_breaker_badge), SovereignColors.Negative)
-                }
-                if (snapshot.halted) {
-                    StatusPill(stringResource(R.string.halted_badge), SovereignColors.Negative)
-                }
+        // ==================== TIER 1 (TOP): Equity, Net PnL, Drawdown, Kernel Status ====================
+        item(key = "tier1_equity_kernel", contentType = "tier1") {
+            val kernelHealth = SovereignTelemetryConfig.kernelStatusHealth(
+                kernelStatusCode = dataState.kernelStatusCode,
+                halted = dataState.halted,
+                circuitBreakerTriggered = dataState.circuitBreakerTriggered,
+            )
+            val kernelColor = healthColor(kernelHealth)
+            val pnlColor = healthColor(SovereignTelemetryConfig.netPnlHealth(dataState.netPnlUsdt))
+            val drawdownColor = healthColor(
+                SovereignTelemetryConfig.drawdownHealth(
+                    drawdownPct = dataState.drawdownPct,
+                    circuitBreakerTriggered = dataState.circuitBreakerTriggered,
+                ),
+            )
+            val kernelBadgeText = when {
+                dataState.circuitBreakerTriggered -> stringResource(R.string.circuit_breaker_badge)
+                dataState.halted -> stringResource(R.string.halted_badge)
+                else -> dataState.kernelStatus
             }
-        }
-
-        // Hero Card: 4-Bucket Balance Conservation & Equity
-        item(key = "portfolio_card", contentType = "hero") {
-            val kpi = snapshot.kpis
-            val pnlColor = when {
-                kpi.netPnlUsdt > 1e-12 -> SovereignColors.Positive
-                kpi.netPnlUsdt < -1e-12 -> SovereignColors.Negative
-                else -> SovereignColors.Neutral
-            }
-            val conservationColor = if (kpi.accountingInvariantOk) SovereignColors.Positive else SovereignColors.Negative
 
             GlassCard(
                 modifier = Modifier.testTag("portfolio_equity_card"),
-                borderBrush = if (kpi.circuitBreakerTriggered) {
+                borderBrush = if (kernelHealth == TelemetryHealthLevel.CRITICAL) {
                     Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
                 } else {
                     SovereignColors.BorderGlassBrush
                 },
-                glowColor = if (kpi.circuitBreakerTriggered) SovereignColors.NegativeGlow else SovereignColors.EmeraldGlow,
+                glowColor = if (kernelHealth == TelemetryHealthLevel.CRITICAL) SovereignColors.NegativeGlow else SovereignColors.EmeraldGlow,
                 showHeroRadialGlow = true,
             ) {
                 CardSectionHeader(
                     title = stringResource(R.string.card_portfolio_title),
                     badge = {
                         StatusPill(
-                            text = String.format(Locale.US, "Δ %.4f", kpi.balanceConservationErrorUsdt),
-                            textColor = conservationColor,
+                            text = kernelBadgeText,
+                            textColor = kernelColor,
+                            pulsingDot = !dataState.halted && !dataState.circuitBreakerTriggered,
+                            dotColor = kernelColor,
+                            modifier = Modifier.testTag("tier1_kernel_status_pill"),
                         )
                     },
                 )
@@ -162,11 +135,12 @@ fun OverviewTab(
                             style = MaterialTheme.typography.bodySmall.copy(
                                 fontFamily = InterFamily,
                                 fontSize = 12.sp,
+                                textDirection = TextDirection.Ltr,
                             ),
                             color = SovereignColors.TextSecondary,
                         )
                         Spacer(Modifier.height(2.dp))
-                        HeroEquityAmount(amount = kpi.totalEquityUsdt)
+                        HeroEquityAmount(amount = dataState.totalEquityUsdt)
                     }
 
                     Column(horizontalAlignment = Alignment.End) {
@@ -175,16 +149,17 @@ fun OverviewTab(
                             style = MaterialTheme.typography.bodySmall.copy(
                                 fontFamily = InterFamily,
                                 fontSize = 12.sp,
+                                textDirection = TextDirection.Ltr,
                             ),
                             color = SovereignColors.TextSecondary,
                         )
                         Spacer(Modifier.height(4.dp))
                         LtrNumber(
-                            text = String.format(Locale.US, "%+.4f", kpi.netPnlUsdt),
-                            unit = String.format(Locale.US, "(%+.2f%%)", kpi.netPnlPct),
-                            numericValue = kpi.netPnlUsdt,
+                            text = String.format(Locale.US, "%+.4f", dataState.netPnlUsdt),
+                            unit = String.format(Locale.US, "(%+.2f%%)", dataState.netPnlPct),
+                            numericValue = dataState.netPnlUsdt,
                             baseColor = pnlColor,
-                            muteWhenZero = true,
+                            muteWhenZero = false,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
                             textAlign = TextAlign.End,
@@ -202,98 +177,70 @@ fun OverviewTab(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         MetricCell(
+                            label = stringResource(R.string.label_drawdown),
+                            value = String.format(Locale.US, "%.2f%%", dataState.drawdownPct),
+                            unit = "/ 3.00%",
+                            valueColor = drawdownColor,
+                            numericValue = dataState.drawdownPct,
+                            muteWhenZero = false,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
                             label = stringResource(R.string.label_free_usdt),
-                            value = fmtUsdt(kpi.freeUsdt, 3),
+                            value = fmtUsdt(dataState.freeUsdt, 2),
                             valueColor = SovereignColors.TextPrimary,
-                            numericValue = kpi.freeUsdt,
+                            numericValue = dataState.freeUsdt,
                             modifier = Modifier.weight(1f),
                         )
                         MetricCell(
                             label = stringResource(R.string.label_locked_usdt),
-                            value = fmtUsdt(kpi.lockedOrderUsdt, 3),
-                            valueColor = if (kpi.lockedOrderUsdt > 1e-9) SovereignColors.Warning else SovereignColors.Neutral,
-                            numericValue = kpi.lockedOrderUsdt,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
+                            value = fmtUsdt(dataState.lockedUsdt, 2),
+                            valueColor = if (dataState.lockedUsdt > 1e-9) SovereignColors.Warning else SovereignColors.Positive,
+                            numericValue = dataState.lockedUsdt,
+                            muteWhenZero = false,
+                            modifier = Modifier.weight(0.9f),
                         )
                         MetricCell(
                             label = stringResource(R.string.label_asset_value),
-                            value = fmtUsdt(kpi.openCryptoExposureUsdt, 3),
-                            valueColor = if (kpi.openCryptoExposureUsdt > 1e-9) SovereignColors.Emerald else SovereignColors.Neutral,
-                            numericValue = kpi.openCryptoExposureUsdt,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    SubtleDivider()
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        MetricCell(
-                            label = stringResource(R.string.label_realized_pnl),
-                            value = String.format(Locale.US, "%+.4f", kpi.realizedPnlUsdt),
-                            valueColor = if (kpi.realizedPnlUsdt > 1e-12) SovereignColors.Positive else if (kpi.realizedPnlUsdt < -1e-12) SovereignColors.Negative else SovereignColors.Neutral,
-                            numericValue = kpi.realizedPnlUsdt,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricCell(
-                            label = stringResource(R.string.label_unrealized_pnl),
-                            value = String.format(Locale.US, "%+.4f", kpi.unrealizedPnlUsdt),
-                            valueColor = if (kpi.unrealizedPnlUsdt > 1e-12) SovereignColors.Positive else if (kpi.unrealizedPnlUsdt < -1e-12) SovereignColors.Negative else SovereignColors.Neutral,
-                            numericValue = kpi.unrealizedPnlUsdt,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricCell(
-                            label = stringResource(R.string.label_drawdown),
-                            value = String.format(Locale.US, "%.2f%%", kpi.drawdownPct),
-                            unit = "/ 3.00%",
-                            valueColor = when {
-                                kpi.drawdownPct >= 2.0 -> SovereignColors.Negative
-                                kpi.drawdownPct > 0.0 -> SovereignColors.Warning
-                                else -> SovereignColors.Neutral
-                            },
-                            numericValue = kpi.drawdownPct,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
+                            value = fmtUsdt(dataState.spotAssetsUsdt, 2),
+                            valueColor = if (dataState.spotAssetsUsdt > 1e-9) SovereignColors.Positive else SovereignColors.TextSecondary,
+                            numericValue = dataState.spotAssetsUsdt,
+                            muteWhenZero = false,
+                            modifier = Modifier.weight(0.9f),
                         )
                     }
                 }
             }
         }
 
-        // Profit-Lock Ratchet & Kelly + Bayesian HMM + 6D RLS Brain
-        item(key = "ratchet_and_brain", contentType = "cards") {
-            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-                val wide = maxWidth >= 680.dp
-                if (wide) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
-                        ProfitLockCard(snapshot, Modifier.weight(1f))
-                        BayesianBrainCard(snapshot, Modifier.weight(1f))
-                    }
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(16.dp), modifier = Modifier.fillMaxWidth()) {
-                        ProfitLockCard(snapshot, Modifier.fillMaxWidth())
-                        BayesianBrainCard(snapshot, Modifier.fillMaxWidth())
-                    }
-                }
-            }
+        // ==================== TIER 2 (MIDDLE): BrainCard (HMM Visual Bar, RLS Edge, Entropy, Surprise) ====================
+        item(key = "tier2_brain", contentType = "tier2") {
+            BrainCard(
+                dataState = dataState,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
 
-        // Maker Execution Summary Card
-        item(key = "maker_telemetry_card", contentType = "telemetry") {
-            val ex = snapshot.execStats
+        // ==================== TIER 3 (BOTTOM): Unified SSOT Execution Telemetry ====================
+        item(key = "tier3_execution_telemetry", contentType = "tier3") {
+            val fillColor = healthColor(
+                SovereignTelemetryConfig.fillRateHealth(dataState.fillRatePct, dataState.totalOrdersPlaced),
+            )
+            val cancelToFillColor = healthColor(
+                SovereignTelemetryConfig.cancelToFillHealth(dataState.cancelToFillRatio, dataState.totalOrdersPlaced),
+            )
+            val advCancelColor = healthColor(
+                SovereignTelemetryConfig.adverseCancelHealth(dataState.adverseCancelRatePct, dataState.adverseCancels),
+            )
+            val gt = dataState.gateTelemetry
+
             GlassCard(modifier = Modifier.testTag("maker_telemetry_card")) {
                 CardSectionHeader(
-                    title = "0% LIMIT_MAKER Execution Telemetry",
+                    title = stringResource(R.string.card_execution_telemetry_title),
                     badge = {
                         StatusPill(
-                            text = "SLOTS ${ex.activeSlotCount}/${ex.maxSlots}",
-                            textColor = if (ex.activeSlotCount > 0) SovereignColors.Emerald else SovereignColors.Champagne,
+                            text = "SLOTS ${dataState.activeSlotCount}/${dataState.maxSlots}",
+                            textColor = if (dataState.activeSlotCount > 0) SovereignColors.Positive else SovereignColors.Warning,
                         )
                     },
                 )
@@ -303,133 +250,37 @@ fun OverviewTab(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         MetricCell(
-                            label = "Placed / Filled",
-                            value = "${ex.totalOrdersPlaced} / ${ex.totalFilledOrders}",
-                            valueColor = if (ex.totalOrdersPlaced == 0) SovereignColors.Neutral else SovereignColors.TextPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricCell(
-                            label = "Fill Rate",
-                            value = String.format(Locale.US, "%.1f", ex.fillRatePct),
+                            label = stringResource(R.string.label_fill_rate),
+                            value = String.format(Locale.US, "%.1f", dataState.fillRatePct),
                             unit = "%",
-                            valueColor = if (ex.fillRatePct > 0.0) SovereignColors.Emerald else SovereignColors.Neutral,
-                            numericValue = ex.fillRatePct,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
+                            valueColor = fillColor,
+                            numericValue = dataState.fillRatePct,
+                            muteWhenZero = false,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overview_fill_rate"),
                         )
                         MetricCell(
-                            label = "Slippage",
-                            value = String.format(Locale.US, "%+.2f", ex.avgSlippageBps),
-                            unit = "bps",
-                            valueColor = when {
-                                ex.avgSlippageBps < -1e-9 -> SovereignColors.Emerald
-                                ex.avgSlippageBps > 1e-9 -> SovereignColors.Warning
-                                else -> SovereignColors.Neutral
-                            },
-                            numericValue = ex.avgSlippageBps,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    SubtleDivider()
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        MetricCell(
-                            label = "Adv Cancels",
-                            value = "${ex.totalAdverseCancels}",
-                            unit = String.format(Locale.US, "(%.1f%%)", ex.adverseCancelRatePct),
-                            valueColor = if (ex.totalAdverseCancels > 0) SovereignColors.Warning else SovereignColors.Neutral,
-                            numericValue = ex.totalAdverseCancels.toDouble(),
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricCell(
-                            label = "Cancel:Fill",
-                            value = String.format(Locale.US, "%.1f", ex.cancelToFillRatio),
+                            label = stringResource(R.string.label_cancel_to_fill),
+                            value = String.format(Locale.US, "%.1f", dataState.cancelToFillRatio),
                             unit = "x",
-                            valueColor = if (ex.cancelToFillRatio > 0.0) SovereignColors.TextPrimary else SovereignColors.Neutral,
-                            numericValue = ex.cancelToFillRatio,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
+                            valueColor = cancelToFillColor,
+                            numericValue = dataState.cancelToFillRatio,
+                            muteWhenZero = false,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overview_cancel_to_fill"),
                         )
                         MetricCell(
-                            label = "W / L Waves",
-                            value = "${snapshot.waveWins} / ${snapshot.waveLosses}",
-                            valueColor = if (snapshot.waveWins + snapshot.waveLosses == 0) SovereignColors.Neutral else SovereignColors.TextPrimary,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        }
-
-        // C++20 NEON Shadow Kernel Comparison Card
-        item(key = "shadow_kernel_card", contentType = "shadow_kernel") {
-            val sk = snapshot.shadowKernel
-            val skRegimeColor = when (sk.regimeCode) {
-                2 -> SovereignColors.Negative
-                1 -> SovereignColors.Warning
-                else -> if (sk.nativeLoaded && sk.shadowEnabled) SovereignColors.Emerald else SovereignColors.Neutral
-            }
-            val skBadgeText = when {
-                !sk.nativeLoaded -> "JVM FALLBACK"
-                !sk.shadowEnabled -> "KOTLIN FALLBACK"
-                else -> "PRIMARY ${sk.regimeLabel}"
-            }
-            val skDeltaOk = sk.conservationDeltaUsd < 0.001
-
-            GlassCard(
-                modifier = Modifier.testTag("shadow_kernel_card"),
-                borderBrush = if (sk.regimeCode == 2) {
-                    Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
-                } else {
-                    SovereignColors.BorderGlassBrush
-                },
-            ) {
-                CardSectionHeader(
-                    title = stringResource(R.string.card_shadow_kernel_title),
-                    badge = {
-                        StatusPill(
-                            text = skBadgeText,
-                            textColor = skRegimeColor,
-                            pulsingDot = sk.nativeLoaded && sk.shadowEnabled && sk.totalTicks > 0L,
-                        )
-                    },
-                )
-                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        MetricCell(
-                            label = stringResource(R.string.label_shadow_parity),
-                            value = String.format(Locale.US, "%.1f%%", sk.parityScorePct),
-                            unit = String.format(Locale.US, "(%.1fbps)", sk.parityAvgBps),
-                            valueColor = if (sk.nativeLoaded && sk.totalTicks > 0L) SovereignColors.Emerald else SovereignColors.Neutral,
-                            numericValue = sk.parityScorePct,
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricCell(
-                            label = stringResource(R.string.label_shadow_p99),
-                            value = if (sk.hotP99Ns > 0L) "${sk.hotP99Ns}" else "0",
-                            unit = "ns",
-                            valueColor = if (sk.hotP99Ns in 1L..7_999L) SovereignColors.Emerald else if (sk.hotP99Ns >= 8_000L) SovereignColors.Warning else SovereignColors.Neutral,
-                            numericValue = sk.hotP99Ns.toDouble(),
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
-                        )
-                        MetricCell(
-                            label = stringResource(R.string.label_shadow_snap),
-                            value = String.format(Locale.US, "%.1f", sk.snapshotUs),
-                            unit = "µs",
-                            valueColor = if (sk.snapshotUs > 0.0 && sk.snapshotUs < 1000.0) SovereignColors.Champagne else SovereignColors.Neutral,
-                            numericValue = sk.snapshotUs,
-                            muteWhenZero = true,
-                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.label_adv_cancels),
+                            value = "${dataState.adverseCancels}",
+                            unit = String.format(Locale.US, "(%.1f%%)", dataState.adverseCancelRatePct),
+                            valueColor = advCancelColor,
+                            numericValue = dataState.adverseCancels.toDouble(),
+                            muteWhenZero = false,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overview_adv_cancels"),
                         )
                     }
                     Spacer(Modifier.height(10.dp))
@@ -440,43 +291,59 @@ fun OverviewTab(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         MetricCell(
-                            label = stringResource(R.string.label_shadow_tox),
-                            value = String.format(Locale.US, "%.2f / %.2f", sk.maxVpin, sk.maxPTox),
-                            valueColor = if (sk.maxPTox >= 0.72) SovereignColors.Negative else if (sk.maxVpin > 0.0 || sk.maxPTox > 0.0) SovereignColors.TextPrimary else SovereignColors.Neutral,
-                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.label_dyn_min_spread),
+                            value = String.format(Locale.US, "%.2f", gt.dynamicMinSpreadBps),
+                            unit = "bps",
+                            valueColor = SovereignColors.Positive,
+                            numericValue = gt.dynamicMinSpreadBps,
+                            muteWhenZero = false,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overview_dyn_min_spread"),
                         )
                         MetricCell(
-                            label = stringResource(R.string.label_shadow_rvga),
-                            value = "${sk.rVgaUpdates} / ${sk.totalTicks}",
-                            valueColor = if (sk.totalTicks > 0L) SovereignColors.TextPrimary else SovereignColors.Neutral,
-                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.label_lead_drift_floor),
+                            value = fmtNum(gt.effectiveLeadFloorBps, 2, signed = true),
+                            unit = "bps",
+                            valueColor = if (gt.effectiveLeadFloorBps < 0.0) SovereignColors.Positive else SovereignColors.Warning,
+                            numericValue = gt.effectiveLeadFloorBps,
+                            muteWhenZero = false,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overview_lead_floor"),
                         )
                         MetricCell(
-                            label = stringResource(R.string.label_shadow_delta),
-                            value = String.format(Locale.US, "%.4f", sk.conservationDeltaUsd),
-                            valueColor = if (skDeltaOk) SovereignColors.Positive else SovereignColors.Negative,
-                            modifier = Modifier.weight(1f),
+                            label = stringResource(R.string.label_clamped_kelly),
+                            value = String.format(Locale.US, "$%.2f", gt.clampedKellyNotional),
+                            unit = "${dataState.totalOrdersPlaced}/${dataState.totalFilledOrders}",
+                            valueColor = if (gt.clampedKellyNotional >= 5.0) SovereignColors.Positive else SovereignColors.Warning,
+                            numericValue = gt.clampedKellyNotional,
+                            muteWhenZero = false,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("overview_clamped_kelly"),
                         )
                     }
                 }
             }
         }
 
-        // Active Spot Positions Header
-        item(key = "positions_header", contentType = "header") {
+        // ==================== TIER 3 (BOTTOM): Zero-Lag Active Spot Positions & Resting Quotes ====================
+        item(key = "positions_and_quotes_header", contentType = "header") {
+            val activeTotal = dataState.positions.size + dataState.restingQuotes.size
             CardSectionHeader(
                 title = stringResource(R.string.card_active_positions_title),
                 badge = {
                     StatusPill(
-                        text = "${snapshot.positions.size} OPEN",
-                        textColor = if (snapshot.positions.isNotEmpty()) SovereignColors.Emerald else SovereignColors.TextSecondary,
+                        text = "${dataState.positions.size} POS • ${dataState.restingQuotes.size} QUOTES",
+                        textColor = if (activeTotal > 0) SovereignColors.Positive else SovereignColors.Warning,
                     )
                 },
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
 
-        if (snapshot.positions.isEmpty()) {
+        if (dataState.positions.isEmpty() && dataState.restingQuotes.isEmpty()) {
             item(key = "positions_empty", contentType = "empty") {
                 EmptyStateCard(
                     icon = Icons.Outlined.AccountBalanceWallet,
@@ -487,8 +354,95 @@ fun OverviewTab(
                 )
             }
         } else {
-            items(snapshot.positions, key = { it.symbol }, contentType = { "position" }) { pos ->
+            items(
+                items = dataState.restingQuotes,
+                key = { "quote_${it.symbol}_${it.side}_${it.source}" },
+                contentType = { "resting_quote" },
+            ) { quote ->
+                ActiveRestingQuoteCard(quote)
+            }
+            items(
+                items = dataState.positions,
+                key = { "pos_${it.symbol}" },
+                contentType = { "position" },
+            ) { pos ->
                 ActivePositionCard(pos)
+            }
+        }
+    }
+}
+
+/**
+ * Tier 2 Brain Card: Displays dominant HMM state, visual belief bar (without redundant HMM[...] text line),
+ * and strictly Green/Yellow/Red color-coded key metrics (RLS Edge LCB, Flow Entropy, KL Surprise).
+ */
+@Composable
+fun BrainCard(
+    dataState: DataState,
+    modifier: Modifier = Modifier,
+) {
+    val regimeColor = when (dataState.hmmRegime) {
+        SupervisorRegime.TRENDING -> SovereignColors.Positive
+        SupervisorRegime.RANGING -> SovereignColors.Warning
+        SupervisorRegime.TOXIC_HALT -> SovereignColors.Negative
+    }
+    val edgeColor = healthColor(SovereignTelemetryConfig.edgeHealth(dataState.rlsEdgeLcb))
+    val entropyColor = healthColor(SovereignTelemetryConfig.entropyHealth(dataState.flowEntropy))
+    val surpriseColor = healthColor(SovereignTelemetryConfig.surpriseHealth(dataState.klSurprise))
+
+    GlassCard(
+        modifier = modifier.testTag("bayesian_brain_card"),
+        borderBrush = if (dataState.hmmRegime == SupervisorRegime.TOXIC_HALT) {
+            Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
+        } else {
+            SovereignColors.BorderGlassBrush
+        },
+    ) {
+        CardSectionHeader(
+            title = stringResource(R.string.card_bayesian_brain_title),
+            badge = {
+                StatusPill(
+                    text = dataState.hmmRegime.name,
+                    textColor = regimeColor,
+                    modifier = Modifier.testTag("brain_hmm_state_pill"),
+                )
+            },
+        )
+        HmmBeliefBar(
+            trending = dataState.hmmTrendingBelief,
+            ranging = dataState.hmmRangingBelief,
+            toxic = dataState.hmmToxicBelief,
+        )
+        Spacer(Modifier.height(12.dp))
+        RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                MetricCell(
+                    label = stringResource(R.string.label_edge_score),
+                    value = fmtNum(dataState.rlsEdgeLcb, 2, signed = true),
+                    valueColor = edgeColor,
+                    numericValue = dataState.rlsEdgeLcb,
+                    muteWhenZero = false,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_entropy),
+                    value = fmtNum(dataState.flowEntropy, 2),
+                    valueColor = entropyColor,
+                    numericValue = dataState.flowEntropy,
+                    muteWhenZero = false,
+                    modifier = Modifier.weight(1f),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_surprise),
+                    value = fmtNum(dataState.klSurprise, 3),
+                    valueColor = surpriseColor,
+                    numericValue = dataState.klSurprise,
+                    muteWhenZero = false,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
     }
@@ -543,157 +497,6 @@ private fun HeroEquityAmount(amount: Double) {
 }
 
 @Composable
-private fun ProfitLockCard(snapshot: EngineSnapshot, modifier: Modifier) {
-    val pl = snapshot.profitLock
-    GlassCard(modifier = modifier.testTag("profit_lock_card")) {
-        CardSectionHeader(
-            title = stringResource(R.string.card_profit_lock_title),
-            badge = {
-                StatusPill(
-                    text = String.format(Locale.US, "Γ_vel %.2fx", pl.velocityMultiplier),
-                    textColor = SovereignColors.Emerald,
-                    uppercase = false,
-                )
-            },
-        )
-        RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCell(
-                    label = stringResource(R.string.label_profit_floor),
-                    value = fmtUsdt(pl.lockedProfitFloorUsdt, 3),
-                    valueColor = SovereignColors.Emerald,
-                    numericValue = pl.lockedProfitFloorUsdt,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricCell(
-                    label = stringResource(R.string.label_active_cushion),
-                    value = fmtUsdt(pl.activeCushionUsdt, 3),
-                    valueColor = SovereignColors.Champagne,
-                    numericValue = pl.activeCushionUsdt,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricCell(
-                    label = stringResource(R.string.label_risk_throttle),
-                    value = String.format(Locale.US, "%.2f", pl.riskThrottleFactor),
-                    unit = "x",
-                    valueColor = SovereignColors.TextPrimary,
-                    numericValue = pl.riskThrottleFactor,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            SubtleDivider()
-            Spacer(Modifier.height(10.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCell(
-                    label = "HWM Equity",
-                    value = fmtUsdt(pl.realizedEquityHwmUsdt, 3),
-                    valueColor = SovereignColors.TextPrimary,
-                    numericValue = pl.realizedEquityHwmUsdt,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricCell(
-                    label = "Next Lock @",
-                    value = fmtUsdt(pl.nextProfitLockTargetUsdt, 2),
-                    valueColor = SovereignColors.TextSecondary,
-                    numericValue = pl.nextProfitLockTargetUsdt,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricCell(
-                    label = "Loss Streak",
-                    value = "${pl.consecutiveLossStreak}",
-                    valueColor = if (pl.consecutiveLossStreak > 0) SovereignColors.Warning else SovereignColors.Neutral,
-                    numericValue = pl.consecutiveLossStreak.toDouble(),
-                    muteWhenZero = true,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun BayesianBrainCard(snapshot: EngineSnapshot, modifier: Modifier) {
-    val b = snapshot.brainDiagnostics
-    GlassCard(modifier = modifier.testTag("bayesian_brain_card")) {
-        CardSectionHeader(
-            title = stringResource(R.string.card_bayesian_brain_title),
-            badge = {
-                StatusPill(
-                    text = "Next ${snapshot.nextSupervisorRunInSec}s",
-                    textColor = SovereignColors.Champagne,
-                )
-            },
-        )
-        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-            Text(
-                text = String.format(
-                    Locale.US,
-                    "HMM [T %.0f%% | R %.0f%% | X %.0f%%]",
-                    b.beliefs.trending * 100.0,
-                    b.beliefs.ranging * 100.0,
-                    b.beliefs.toxicHalt * 100.0,
-                ),
-                fontFamily = JetBrainsMonoFamily,
-                fontSize = 11.sp,
-                color = SovereignColors.TextSecondary,
-                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
-            )
-        }
-        Spacer(Modifier.height(8.dp))
-        HmmBeliefBar(
-            trending = b.beliefs.trending.toFloat().coerceIn(0f, 1f),
-            ranging = b.beliefs.ranging.toFloat().coerceIn(0f, 1f),
-            toxic = b.beliefs.toxicHalt.toFloat().coerceIn(0f, 1f),
-        )
-        Spacer(Modifier.height(12.dp))
-        RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                val edgeColor = when {
-                    b.edgeScore > 1e-12 -> SovereignColors.Positive
-                    b.edgeScore < -1e-12 -> SovereignColors.Negative
-                    else -> SovereignColors.Neutral
-                }
-                MetricCell(
-                    label = stringResource(R.string.label_edge_score),
-                    value = fmtNum(b.edgeScore, 2, signed = true),
-                    valueColor = edgeColor,
-                    numericValue = b.edgeScore,
-                    muteWhenZero = true,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricCell(
-                    label = stringResource(R.string.label_entropy),
-                    value = fmtNum(b.orderflowEntropy, 2),
-                    valueColor = SovereignColors.TextPrimary,
-                    numericValue = b.orderflowEntropy,
-                    muteWhenZero = true,
-                    modifier = Modifier.weight(1f),
-                )
-                MetricCell(
-                    label = stringResource(R.string.label_surprise),
-                    value = fmtNum(b.klSurprise, 3),
-                    valueColor = if (abs(b.klSurprise) > 1e-9) SovereignColors.Warning else SovereignColors.Neutral,
-                    numericValue = b.klSurprise,
-                    muteWhenZero = true,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
-        Spacer(Modifier.height(10.dp))
-        Text(
-            text = snapshot.supervisorRationale,
-            style = MaterialTheme.typography.bodySmall.copy(
-                fontFamily = InterFamily,
-                fontSize = 12.sp,
-                textDirection = TextDirection.Ltr,
-            ),
-            color = SovereignColors.TextSecondary,
-        )
-    }
-}
-
-@Composable
 private fun HmmBeliefBar(
     trending: Float,
     ranging: Float,
@@ -707,7 +510,8 @@ private fun HmmBeliefBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(14.dp),
+            .height(14.dp)
+            .testTag("brain_hmm_belief_bar"),
         contentAlignment = Alignment.CenterStart,
     ) {
         Canvas(
@@ -726,7 +530,7 @@ private fun HmmBeliefBar(
             if (tWidth > 0f) {
                 drawRoundRect(
                     brush = Brush.horizontalGradient(
-                        listOf(SovereignColors.EmeraldDeep, SovereignColors.Emerald, SovereignColors.EmeraldBright),
+                        listOf(SovereignColors.EmeraldDeep, SovereignColors.Positive, SovereignColors.EmeraldBright),
                         startX = 0f,
                         endX = tWidth.coerceAtLeast(1f),
                     ),
@@ -737,20 +541,19 @@ private fun HmmBeliefBar(
             }
             if (rWidth > 0f) {
                 drawRect(
-                    color = SovereignColors.GoldSoft.copy(alpha = 0.72f),
+                    color = SovereignColors.Warning.copy(alpha = 0.80f),
                     topLeft = Offset(tWidth, 0f),
                     size = Size(rWidth, h),
                 )
             }
             if (xWidth > 0f) {
                 drawRect(
-                    color = SovereignColors.Negative.copy(alpha = 0.85f),
+                    color = SovereignColors.Negative.copy(alpha = 0.88f),
                     topLeft = Offset(tWidth + rWidth, 0f),
                     size = Size(xWidth, h),
                 )
             }
         }
-        // Glowing dot marker at the trending belief boundary
         Canvas(modifier = Modifier.fillMaxWidth().height(14.dp)) {
             val dotX = (size.width * tFrac).coerceIn(7.dp.toPx(), size.width - 7.dp.toPx())
             val dotY = size.height / 2f
@@ -769,16 +572,58 @@ private fun HmmBeliefBar(
 }
 
 @Composable
-private fun ActivePositionCard(pos: PositionUiSnapshot) {
-    val pnlColor = when {
-        pos.unrealizedPnlUsdt > 1e-12 -> SovereignColors.Positive
-        pos.unrealizedPnlUsdt < -1e-12 -> SovereignColors.Negative
-        else -> SovereignColors.Neutral
+private fun ActiveRestingQuoteCard(quote: RestingQuoteUiSnapshot) {
+    val sideColor = if (quote.side == "BUY") SovereignColors.Positive else SovereignColors.Warning
+    val sideLabel = if (quote.side == "BUY") "MAKER_BID" else "MAKER_SELL"
+    GlassCard(
+        modifier = Modifier.testTag("resting_quote_card_${quote.baseAsset}_${quote.side}"),
+        borderBrush = Brush.linearGradient(listOf(sideColor.copy(alpha = 0.70f), sideColor.copy(alpha = 0.20f))),
+    ) {
+        CardSectionHeader(
+            title = "${quote.symbol} • $sideLabel",
+            badge = {
+                StatusPill(
+                    text = quote.state,
+                    textColor = sideColor,
+                    pulsingDot = true,
+                    dotColor = sideColor,
+                )
+            },
+        )
+        RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricCell(
+                    label = "Limit Price",
+                    value = fmtPrice(quote.price),
+                    valueColor = sideColor,
+                    modifier = Modifier.weight(1.1f),
+                )
+                MetricCell(
+                    label = "Notional",
+                    value = fmtUsdt(quote.notionalUsdt, 2),
+                    numericValue = quote.notionalUsdt,
+                    muteWhenZero = false,
+                    modifier = Modifier.weight(0.9f),
+                )
+                MetricCell(
+                    label = "P(Fill) / Source",
+                    value = if (quote.fillProbability > 0.0) String.format(Locale.US, "%.0f%%", quote.fillProbability * 100.0) else quote.source,
+                    valueColor = SovereignColors.TextPrimary,
+                    alignEnd = true,
+                    modifier = Modifier.weight(1.1f),
+                )
+            }
+        }
     }
+}
+
+@Composable
+private fun ActivePositionCard(pos: PositionUiSnapshot) {
+    val pnlColor = healthColor(SovereignTelemetryConfig.netPnlHealth(pos.unrealizedPnlUsdt))
     GlassCard(
         modifier = Modifier.testTag("position_card_${pos.baseAsset}"),
         borderBrush = if (pos.breakevenLocked) {
-            Brush.linearGradient(listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.25f)))
+            Brush.linearGradient(listOf(SovereignColors.Positive, SovereignColors.Positive.copy(alpha = 0.25f)))
         } else {
             SovereignColors.BorderGlassBrush
         },
@@ -788,7 +633,7 @@ private fun ActivePositionCard(pos: PositionUiSnapshot) {
             badge = {
                 StatusPill(
                     text = if (pos.breakevenLocked) "BE LOCKED" else "${pos.holdDurationSec}s HOLD",
-                    textColor = if (pos.breakevenLocked) SovereignColors.Emerald else SovereignColors.Warning,
+                    textColor = if (pos.breakevenLocked) SovereignColors.Positive else SovereignColors.Warning,
                 )
             },
         )
@@ -811,7 +656,7 @@ private fun ActivePositionCard(pos: PositionUiSnapshot) {
                     unit = String.format(Locale.US, "(%+.2f%%)", pos.unrealizedPnlPct),
                     valueColor = pnlColor,
                     numericValue = pos.unrealizedPnlUsdt,
-                    muteWhenZero = true,
+                    muteWhenZero = false,
                     alignEnd = true,
                     modifier = Modifier.weight(1.2f),
                 )

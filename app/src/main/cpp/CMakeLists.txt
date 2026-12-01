@@ -53,4 +53,10 @@ if(SOVEREIGN_BUILD_HOST_TESTS AND NOT ANDROID)
     )
     target_link_libraries(sovereign_kernel_tests PRIVATE sovereign_kernel_static m)
     target_compile_options(sovereign_kernel_tests PRIVATE ${SOVEREIGN_COMMON_FLAGS})
+
+    add_executable(sovereign_entry_gates_tests
+        tests/test_entry_gates.cpp
+    )
+    target_link_libraries(sovereign_entry_gates_tests PRIVATE sovereign_kernel_static m)
+    target_compile_options(sovereign_entry_gates_tests PRIVATE ${SOVEREIGN_COMMON_FLAGS})
 endif()

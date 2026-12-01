@@ -4,7 +4,9 @@ import com.sovereign.protocol.ai.BayesianSupervisor
 import com.sovereign.protocol.ai.PersistedBayesianBrainState
 import com.sovereign.protocol.ai.SupervisorPairStat
 import com.sovereign.protocol.ai.SupervisorTelemetrySummary
+import com.sovereign.protocol.config.EntryGateRegime
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.config.SovereignTelemetryConfig
 import com.sovereign.protocol.core.AsciiByteScanner
 import com.sovereign.protocol.core.ExecutionLogRingBuffer
 import com.sovereign.protocol.core.StageProfiler
@@ -1454,8 +1456,8 @@ class SovereignQuantInvariantsTest {
         val xrpTick = SovereignConfig.DEFAULT_TICK_SIZES[xrpIdx]
         for (step in 0 until 45) {
             fakeNow += 60L
-            val bPx = 0.9430 + (step / 6) * xrpTick
-            val aPx = bPx + xrpTick // strictly 1 tick (~1.06 bps)
+            val bPx = 0.5500 + (step / 6) * xrpTick
+            val aPx = bPx + xrpTick // strictly 1 tick (~1.82 bps > dynamic_min_spread_bps)
             val binBook =
                 """{"stream":"xrpusdt@bookTicker","data":{"u":${200 + step},"s":"XRPUSDT","b":"${"%.4f".format(java.util.Locale.US, bPx + 0.0002)}","B":"5000","a":"${"%.4f".format(java.util.Locale.US, aPx + 0.0002)}","A":"1200","E":$fakeNow}}"""
                     .toByteArray(Charsets.US_ASCII)
@@ -1815,7 +1817,7 @@ class SovereignQuantInvariantsTest {
         val xrpTick = SovereignConfig.DEFAULT_TICK_SIZES[xrpIdx]
         for (step in 0 until 25) {
             fakeNow += 60L
-            val bPx = 0.9430 + (step / 5) * xrpTick
+            val bPx = 0.5500 + (step / 5) * xrpTick
             val aPx = bPx + xrpTick
             val binBook =
                 """{"stream":"xrpusdt@bookTicker","data":{"u":${50 + step},"s":"XRPUSDT","b":"${"%.4f".format(java.util.Locale.US, bPx + 0.0002)}","B":"5000","a":"${"%.4f".format(java.util.Locale.US, aPx + 0.0002)}","A":"1200","E":$fakeNow}}"""
@@ -1870,9 +1872,9 @@ class SovereignQuantInvariantsTest {
         val holdTick = buildProtoAggreBookTickerWrapper(
             channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@XRPUSDT",
             symbol = "XRPUSDT",
-            bidPrice = "0.9435",
+            bidPrice = "0.5505",
             bidQty = "50.0",
-            askPrice = "0.9436",
+            askPrice = "0.5506",
             askQty = "20.0",
             sendTime = fakeNow,
         )
@@ -1943,6 +1945,233 @@ class SovereignQuantInvariantsTest {
         assertFalse(actor.snapshotFlow.value.shadowKernel.shadowEnabled)
         actor.setShadowModeEnabledSync(true)
         actor.publishSnapshotSync(fakeNow + 200L)
+        actor.shutdown()
+    }
+
+    @Test
+    fun dynamicEntryGates_entropySpreadRegimeLeadAndKellyMinNotionalInvariants() {
+        // 1. High-entropy RANGING 1.25 bps spread passes dynamic gate (~1.1625 bps), whereas TRENDING or high VPIN blocks
+        val rangingPass = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+            bestBid = 160.00,
+            bestAsk = 160.02,
+            tickSize = 0.01,
+            vpin = 0.20f,
+            flowEntropy = 1.00f,
+            phiOu = 0.85f,
+        )
+        assertTrue("High-entropy RANGING 1.25bps spread must pass dynamic gate", rangingPass)
+        val trendingBlock = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+            bestBid = 160.00,
+            bestAsk = 160.02,
+            tickSize = 0.01,
+            vpin = 0.20f,
+            flowEntropy = 1.00f,
+            phiOu = 0.995f,
+        )
+        assertFalse("TRENDING 1.25bps spread (< 1.50bps floor) must be blocked", trendingBlock)
+        val toxicVpinBlock = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+            bestBid = 160.00,
+            bestAsk = 160.02,
+            tickSize = 0.01,
+            vpin = 0.85f,
+            flowEntropy = 1.00f,
+            phiOu = 0.85f,
+        )
+        assertFalse("Elevated VPIN 0.85 must tighten dynamic spread gate above 1.25bps", toxicVpinBlock)
+
+        // 2. Regime-aware lead floor: -0.5 bps passes in RANGING, -4.0 bps blocked in RANGING, -0.5 bps blocked in TRENDING_UP & AVALANCHE
+        assertTrue(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.RANGING, -0.50f, 0.20f))
+        assertFalse(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.RANGING, -4.00f, 0.00f))
+        assertFalse(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.TRENDING_UP, -0.50f, 0.00f))
+        assertTrue(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.TRENDING_UP, 0.10f, 0.00f))
+        assertFalse(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.AVALANCHE, -0.50f, 0.00f))
+
+        // 3. Kelly cap <= 0.50 * p_bayes, maxSlots=1 below $11.40, equity < $5.05 -> 0.0, notional never in (0.0, 5.00)
+        assertEquals(1, SovereignTelemetryConfig.computeMaxSlotsForEquity(11.39))
+        assertEquals(2, SovereignTelemetryConfig.computeMaxSlotsForEquity(11.40))
+        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(5.04, 0.25f, 0.60f, 0.95f, 5.04, 5.00, 0.01, 100.0), 1e-12)
+        val eqSweep = doubleArrayOf(0.0, 4.99, 5.04, 5.05, 8.0, 10.0, 11.39, 11.40, 25.0, 100.0)
+        val pxSweep = doubleArrayOf(0.1453, 0.9430, 79.0, 182.45, 2000.0)
+        val stepSweep = doubleArrayOf(0.1, 0.01, 0.01, 0.01, 0.0001)
+        val harness = KellyHarness()
+        for (eq in eqSweep) {
+            for (idx in pxSweep.indices) {
+                val clamped = SovereignTelemetryConfig.computeClampedKellyNotional(
+                    equityUsdt = eq,
+                    rawKelly = 0.40f,
+                    pBayes = 0.50f,
+                    slotFractionHint = if (eq < 11.40) 0.95f else 0.48f,
+                    freeUsdt = eq,
+                    minNotionalUsdt = 5.00,
+                    stepSize = stepSweep[idx],
+                    execBidPx = pxSweep[idx],
+                )
+                assertTrue("Clamped notional $clamped must NEVER fall in (0.0, 5.00)", clamped == 0.0 || clamped >= 5.00 - 1e-9)
+            }
+            val res = harness.sizePosition(
+                equityUsdt = eq,
+                freeUsdt = eq,
+                openCryptoExposureUsdt = 0.0,
+                openPositionsCount = 0,
+                slPct = 0.0024,
+                minNotionalUsdt = 5.00,
+                closedTrades = emptyList(),
+                peakEquityUsdt = maxOf(eq, 5.00),
+            )
+            assertTrue("Kelly cap <= 0.50*p_bayes", res.cappedKellyFraction <= 0.50 * res.smoothedWinProb + 1e-9)
+            assertTrue("KellyHarness notional ${res.notionalUsdt} must NEVER fall in (0.0, 5.00)", res.notionalUsdt == 0.0 || res.notionalUsdt >= 5.00 - 1e-9)
+            if (eq < 11.40) assertEquals(1, res.maxConcurrentPositions)
+        }
+
+        // 4. End-to-end FastBrainActor in RANGING: 1.25 bps spread + -0.50 bps lead noise must NOT reject with SPREAD_TOO_TIGHT or LEAD_NOT_POSITIVE
+        var fakeNow = 1_700_003_000_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(false)
+        fakeNow += 20_000L
+        val solIdx = SovereignConfig.symbolIndexOf("SOLUSDT")
+        for (step in 0 until 15) {
+            fakeNow += 100L
+            // Binance micro ~160.002 vs MEXC ~160.010 -> ~-0.50 bps mild negative basis noise
+            val binSol = """{"stream":"solusdt@bookTicker","data":{"u":${100 + step},"s":"SOLUSDT","b":"159.992","B":"25.0","a":"160.012","A":"25.0","E":$fakeNow}}"""
+                .toByteArray(Charsets.US_ASCII)
+            actor.processHotFrameSync(binSol, binSol.size, fakeNow)
+            val mexcSol = buildProtoAggreBookTickerWrapper(
+                channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@SOLUSDT",
+                symbol = "SOLUSDT",
+                bidPrice = "160.00",
+                bidQty = "25.0",
+                askPrice = "160.02",
+                askQty = "25.0",
+                sendTime = fakeNow + 4L,
+            )
+            actor.processHotFrameSync(mexcSol, mexcSol.size, fakeNow + 4L)
+        }
+        actor.publishSnapshotSync(fakeNow + 10L)
+        val solSnap = actor.snapshotFlow.value.symbols[solIdx]
+        val solReject = solSnap.lastRejectReason ?: ""
+        assertFalse("1.25bps high-entropy ranging SOL must NOT reject SPREAD_TOO_TIGHT (actual=$solReject)", solReject.contains("SPREAD_TOO_TIGHT"))
+        assertFalse("-0.50bps mild noise in RANGING must NOT reject LEAD_NOT_POSITIVE (actual=$solReject)", solReject.contains("LEAD_NOT_POSITIVE"))
+        assertTrue("Gate telemetry dynamicMinSpreadBps must be exposed (< 1.50bps)", solSnap.dynamicMinSpreadBps in 0.80..1.50)
+        assertTrue("Gate telemetry effectiveLeadFloorBps must be negative in RANGING", solSnap.effectiveLeadFloorBps < 0.0)
+        assertTrue("Portfolio gateTelemetry must expose clampedKellyNotional >= 5.0", actor.snapshotFlow.value.gateTelemetry.clampedKellyNotional >= 5.0)
+        actor.shutdown()
+    }
+
+    @Test
+    fun dataState_ssotParityAndZeroLagRestingQuotes() {
+        // 1. SSOT resolution trusts native C++ ratios verbatim when native primary is active
+        val nativeSsot = SovereignTelemetryConfig.resolveUnifiedExecutionMetrics(
+            useNativePrimary = true,
+            nativePlaced = 40L,
+            nativeFilled = 10L,
+            nativeAdverseCancels = 6L,
+            nativeStaleCancels = 24L,
+            nativeFillRatePct = 25.0,
+            nativeCancelToFillRatio = 3.0,
+            nativeAdverseCancelRatePct = 15.0,
+            kotlinPlaced = 999,
+            kotlinFilled = 1,
+            kotlinAdverseCancels = 888,
+            kotlinStaleCancels = 111,
+        )
+        assertEquals(25.0, nativeSsot.fillRatePct, 1e-9)
+        assertEquals(3.0, nativeSsot.cancelToFillRatio, 1e-9)
+        assertEquals(15.0, nativeSsot.adverseCancelRatePct, 1e-9)
+        assertEquals(40, nativeSsot.totalOrdersPlaced)
+
+        // 2. Fallback SSOT computes consistent ratios once and flows identically into ReadinessGate
+        val fallbackSsot = SovereignTelemetryConfig.resolveUnifiedExecutionMetrics(
+            useNativePrimary = false,
+            nativePlaced = 0L,
+            nativeFilled = 0L,
+            nativeAdverseCancels = 0L,
+            nativeStaleCancels = 0L,
+            nativeFillRatePct = 0.0,
+            nativeCancelToFillRatio = 0.0,
+            nativeAdverseCancelRatePct = 0.0,
+            kotlinPlaced = 20,
+            kotlinFilled = 5,
+            kotlinAdverseCancels = 2,
+            kotlinStaleCancels = 13,
+        )
+        assertEquals(25.0, fallbackSsot.fillRatePct, 1e-9)
+        assertEquals(3.0, fallbackSsot.cancelToFillRatio, 1e-9)
+        assertEquals(10.0, fallbackSsot.adverseCancelRatePct, 1e-9)
+
+        val readiness = LiveReadinessMonitor()
+        val readinessSnap = readiness.getStatus(
+            totalOrdersPlaced = nativeSsot.totalOrdersPlaced,
+            totalFilledOrders = nativeSsot.totalFilledOrders,
+            totalAdverseCancels = nativeSsot.totalAdverseCancels,
+            totalStaleCancels = nativeSsot.totalStaleCancels,
+            avgSlippageBps = 0.0,
+            ssotFillRatePct = nativeSsot.fillRatePct,
+            ssotCancelToFillRatio = nativeSsot.cancelToFillRatio,
+        )
+        assertEquals(nativeSsot.fillRatePct, readinessSnap.fillRatePct, 1e-9)
+        assertEquals(nativeSsot.cancelToFillRatio, readinessSnap.cancelToFillRatio, 1e-9)
+
+        // 3. Zero-lag resting quote visibility: placing a MAKER_BID immediately updates dataStateFlow
+        //    BEFORE any publishSnapshotSync call, and publishSnapshotSync keeps SSOT parity.
+        var fakeNow = 1_700_004_000_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(true)
+        val suiIdx = SovereignConfig.symbolIndexOf("SUIUSDT")
+        val tickSize = SovereignConfig.DEFAULT_TICK_SIZES[suiIdx]
+
+        for (step in 0 until 12) {
+            fakeNow += 50L
+            val bidPx = 0.6600 + step * tickSize
+            val askPx = bidPx + tickSize
+            val binBid = bidPx + 0.0003
+            val binAsk = askPx + 0.0003
+            val binBook =
+                """{"stream":"suiusdt@bookTicker","data":{"u":${100 + step},"s":"SUIUSDT","b":"${"%.4f".format(java.util.Locale.US, binBid)}","B":"1500","a":"${"%.4f".format(java.util.Locale.US, binAsk)}","A":"400","E":$fakeNow}}"""
+                    .toByteArray(Charsets.US_ASCII)
+            actor.processHotFrameSync(binBook, binBook.size, fakeNow)
+
+            val mexcBook = buildProtoAggreBookTickerWrapper(
+                channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@SUIUSDT",
+                symbol = "SUIUSDT",
+                bidPrice = "%.4f".format(java.util.Locale.US, bidPx),
+                bidQty = "20.0",
+                askPrice = "%.4f".format(java.util.Locale.US, askPx),
+                askQty = "10.0",
+                sendTime = fakeNow,
+            )
+            actor.processHotFrameSync(mexcBook, mexcBook.size, fakeNow + 5L)
+
+            val mexcDeals = buildProtoAggreDealsWrapper(
+                channel = "spot@public.aggre.deals.v3.api.pb@100ms@SUIUSDT",
+                symbol = "SUIUSDT",
+                price1 = "%.4f".format(java.util.Locale.US, askPx),
+                qty1 = "50.0",
+                tradeType1 = 1,
+                price2 = "%.4f".format(java.util.Locale.US, bidPx),
+                qty2 = "12.0",
+                tradeType2 = 2,
+                sendTime = fakeNow + 10L,
+            )
+            actor.processHotFrameSync(mexcDeals, mexcDeals.size, fakeNow + 10L)
+        }
+
+        // Verify immediate emission WITHOUT calling publishSnapshotSync
+        val immediateQuotes = actor.dataStateFlow.value.restingQuotes
+        assertTrue(
+            "MAKER_BID must appear in dataStateFlow.restingQuotes immediately without snapshot lag (resting=${immediateQuotes})",
+            immediateQuotes.any { it.symbol == "SUI/USDT" && it.side == "BUY" },
+        )
+
+        // Verify SSOT parity after full snapshot publish
+        actor.publishSnapshotSync(fakeNow + 15L)
+        val ds = actor.dataStateFlow.value
+        val snap = actor.snapshotFlow.value
+        assertEquals(snap.execStats.fillRatePct, ds.fillRatePct, 1e-9)
+        assertEquals(snap.readiness.fillRatePct, ds.fillRatePct, 1e-9)
+        assertEquals(snap.execStats.cancelToFillRatio, ds.cancelToFillRatio, 1e-9)
+        assertEquals(snap.readiness.cancelToFillRatio, ds.cancelToFillRatio, 1e-9)
+        assertEquals(snap.execStats.adverseCancelRatePct, ds.adverseCancelRatePct, 1e-9)
+        assertEquals(snap.positions.size, ds.positions.size)
         actor.shutdown()
     }
 }

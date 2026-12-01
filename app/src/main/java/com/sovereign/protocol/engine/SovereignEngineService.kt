@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
+import com.sovereign.protocol.config.DataState
 import com.sovereign.protocol.config.SovereignConfig
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
@@ -39,6 +40,9 @@ class SovereignEngineService(
 
     val snapshotFlow: StateFlow<EngineSnapshot>
         get() = actor.snapshotFlow
+
+    val dataStateFlow: StateFlow<DataState>
+        get() = actor.dataStateFlow
 
     override fun onBind(intent: Intent?): IBinder = binder
 

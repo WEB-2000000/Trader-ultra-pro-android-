@@ -2,6 +2,7 @@ package com.sovereign.protocol.ui
 
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
+import com.sovereign.protocol.config.DataState
 import com.sovereign.protocol.engine.ApiCredentialsConfig
 import com.sovereign.protocol.engine.EngineSnapshot
 import com.sovereign.protocol.engine.SovereignEngineService
@@ -14,6 +15,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     val snapshotFlow: StateFlow<EngineSnapshot> = engineService.snapshotFlow
+    val dataStateFlow: StateFlow<DataState> = engineService.dataStateFlow
 
     init {
         engineService.startEngine()

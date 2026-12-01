@@ -1532,9 +1532,21 @@ class MakerExecutor(
         val orderPrice = MakerPricing.computeMakerBuyPrice(bestBid, bestAsk, rules.tickSize)
         if (orderPrice <= 0.0 || orderPrice >= bestAsk) return null
 
-        val amount = roundToStep(notionalUsdt / orderPrice, rules.stepSize)
-        val actualNotional = amount * orderPrice
-        if (amount < rules.minAmount || actualNotional < effectiveMinNotional || actualNotional > freeUsdt + 1e-9) {
+        var amount = roundToStep(notionalUsdt / orderPrice, rules.stepSize)
+        var actualNotional = amount * orderPrice
+        if ((amount < rules.minAmount || actualNotional < effectiveMinNotional - 1e-9) &&
+            notionalUsdt >= effectiveMinNotional - 1e-9
+        ) {
+            val step = if (rules.stepSize > 0.0) rules.stepSize else 0.000001
+            val minUnits = kotlin.math.ceil((effectiveMinNotional / orderPrice) / step - 1e-9)
+            val minStepAmt = max(rules.minAmount, roundToStep(minUnits * step + step * 1e-6, step))
+            val minStepNotional = minStepAmt * orderPrice
+            if (minStepNotional <= freeUsdt + 1e-9 && minStepNotional >= effectiveMinNotional - 1e-9) {
+                amount = minStepAmt
+                actualNotional = minStepNotional
+            }
+        }
+        if (amount < rules.minAmount || actualNotional < effectiveMinNotional - 1e-9 || actualNotional > freeUsdt + 1e-9) {
             return null
         }
         if (totalEquityUsdt >= 11.40 && openExposure + lockedOrderUsdt + actualNotional > effCapRatio * totalEquityUsdt + 1e-9) {

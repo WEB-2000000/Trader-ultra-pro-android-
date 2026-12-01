@@ -1,5 +1,6 @@
 package com.sovereign.protocol.risk
 
+import com.sovereign.protocol.config.SovereignTelemetryConfig
 import com.sovereign.protocol.core.MathUtils.clip
 import kotlin.math.abs
 import kotlin.math.exp
@@ -79,6 +80,7 @@ data class BayesianKellyStats(
     val avgLossRatio: Double,
     val payoffRatio: Double,
     val rawKellyStar: Double,
+    val cappedKellyFraction: Double = min(rawKellyStar, SovereignTelemetryConfig.KELLY_P_BAYES_CAP * smoothedWinProb),
 )
 
 data class TopUpCompletionResult(
@@ -116,6 +118,7 @@ data class KellySizingResult(
     val velocityMultiplier: Double? = null,
     val riskThrottleFactor: Double? = null,
     val activeCushionUsdt: Double? = null,
+    val cappedKellyFraction: Double = 0.0,
     val rejectReason: SizingRejectReason? = null,
     val detail: String,
 )
@@ -474,8 +477,21 @@ object KellyMath {
 
         val payoffRatio = avgWinRatio / max(avgLossRatio, KellyConstants.MIN_LOSS_DENOMINATOR_RATIO)
         val rawKellyStar = if (payoffRatio > 0.0) max(0.0, smoothedWinProb - (1.0 - smoothedWinProb) / payoffRatio) else 0.0
+        val cappedKellyFraction = SovereignTelemetryConfig.computeCappedKellyFraction(
+            rawKellyStar.toFloat(),
+            smoothedWinProb.toFloat(),
+        ).toDouble()
 
-        return BayesianKellyStats(sampleSize, wins, smoothedWinProb, avgWinRatio, avgLossRatio, payoffRatio, rawKellyStar)
+        return BayesianKellyStats(
+            sampleSize = sampleSize,
+            wins = wins,
+            smoothedWinProb = smoothedWinProb,
+            avgWinRatio = avgWinRatio,
+            avgLossRatio = avgLossRatio,
+            payoffRatio = payoffRatio,
+            rawKellyStar = rawKellyStar,
+            cappedKellyFraction = cappedKellyFraction,
+        )
     }
 }
 
@@ -516,6 +532,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         harvestModeActive: Boolean = false,
     ): KellySizingResult {
         val stats = KellyMath.computeBayesianKellyStats(closedTrades)
+        val cappedKelly = stats.cappedKellyFraction
         val drawdownRatio = computeDrawdownRatio(equityUsdt, peakEquityUsdt)
 
         if (!equityUsdt.isFinite() || equityUsdt <= 0.0 ||
@@ -534,6 +551,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                 maxConcurrentPositions = 1,
                 maxNotionalFraction = 0.0,
                 drawdownRatio = drawdownRatio,
+                cappedKellyFraction = cappedKelly,
                 rejectReason = SizingRejectReason.INVALID_ACCOUNT_OR_SL,
                 detail = "Invalid equity, free balance, or stop-loss distance.",
             )
@@ -552,12 +570,33 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                 maxConcurrentPositions = 1,
                 maxNotionalFraction = 0.0,
                 drawdownRatio = drawdownRatio,
+                cappedKellyFraction = cappedKelly,
                 rejectReason = SizingRejectReason.CIRCUIT_BREAKER_ACTIVE,
                 detail = String.format(java.util.Locale.US, "Drawdown %.2f%% >= %.2f%% limit.", drawdownRatio * 100.0, maxDrawdownRatio * 100.0),
             )
         }
 
-        val minNotional = KellyMath.resolveEffectiveMinNotional(equityUsdt, minNotionalUsdt)
+        val minNotional = max(SovereignTelemetryConfig.MIN_ORDER_NOTIONAL_USDT, KellyMath.resolveEffectiveMinNotional(equityUsdt, minNotionalUsdt))
+        if (equityUsdt < SovereignTelemetryConfig.MIN_ELIGIBLE_EQUITY_USDT) {
+            return KellySizingResult(
+                approved = false,
+                notionalUsdt = 0.0,
+                riskBudgetRatio = 0.0,
+                rawKellyStar = stats.rawKellyStar,
+                smoothedWinProb = stats.smoothedWinProb,
+                payoffRatio = stats.payoffRatio,
+                sampleSize = stats.sampleSize,
+                isMicroAccount = true,
+                maxConcurrentPositions = 1,
+                maxNotionalFraction = 0.0,
+                drawdownRatio = drawdownRatio,
+                dynamicMaxSlots = 1,
+                cappedKellyFraction = cappedKelly,
+                rejectReason = SizingRejectReason.BELOW_EXCHANGE_MIN_NOTIONAL,
+                detail = String.format(java.util.Locale.US, "Equity $%.2f < $%.2f minNotional eligibility gate.", equityUsdt, SovereignTelemetryConfig.MIN_ELIGIBLE_EQUITY_USDT),
+            )
+        }
+
         val isMicroAccount = equityUsdt < max(15.0, 2.0 * minNotional)
         val dual = if (lockedProfitFloorUsdt != null && lockedProfitFloorUsdt.isFinite()) {
             KellyMath.computeDualHorizonControlInto(
@@ -578,6 +617,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         val gBuf = if (gammaBuf.isFinite() && gammaBuf > 0.0) gammaBuf else 1.0
         val defaultDynamicSlots = KellyMath.computeDynamicSlotCount(equityUsdt, minNotional)
         val maxConcurrentPositions = when {
+            equityUsdt < SovereignTelemetryConfig.TWO_SLOT_EQUITY_USDT -> 1
             harvestModeActive -> 1
             dynamicMaxSlots != null && dynamicMaxSlots >= 1 -> min(3, dynamicMaxSlots)
             else -> defaultDynamicSlots
@@ -735,13 +775,15 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         if (isMicroAccount && maxConcurrentPositions == 1) {
             val notionalCap = equityUsdt * maxNotionalFraction
             val wMicro = clip(0.95 + 0.03 * clip((sVal - 0.26) / 0.30, 0.0, 1.0) * (1.0 - toxEff), 0.95, 0.98)
-            notionalUsdt = min(wMicro * freeUsdt, min(notionalCap, min(freeUsdt, min(remainingExposureCap, cushionCapNotional))))
+            val kellyScaledTarget = if (cappedKelly > 0.0) max(minNotional, equityUsdt * min(maxNotionalFraction, cappedKelly)) else max(minNotional, notionalCap)
+            val microCeiling = min(wMicro * freeUsdt, min(notionalCap, min(freeUsdt, min(remainingExposureCap, cushionCapNotional))))
+            notionalUsdt = min(microCeiling, max(minNotional, kellyScaledTarget))
             fRisk = (notionalUsdt * slPct) / equityUsdt
             if (notionalUsdt < minNotional - 1e-9) {
                 val profitFloorBound = cushionCapNotional < minNotional && freeUsdt >= minNotional
                 return KellySizingResult(
                     approved = false,
-                    notionalUsdt = notionalUsdt,
+                    notionalUsdt = 0.0,
                     riskBudgetRatio = fRisk,
                     rawKellyStar = stats.rawKellyStar,
                     smoothedWinProb = stats.smoothedWinProb,
@@ -757,6 +799,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                     velocityMultiplier = dual?.velocityMultiplier,
                     riskThrottleFactor = dual?.riskThrottleFactor,
                     activeCushionUsdt = dual?.activeCushionUsdt,
+                    cappedKellyFraction = cappedKelly,
                     rejectReason = if (profitFloorBound) SizingRejectReason.PROFIT_FLOOR_REACHED else SizingRejectReason.BELOW_EXCHANGE_MIN_NOTIONAL,
                     detail = if (profitFloorBound) {
                         String.format(java.util.Locale.US, "Cushion cap $%.2f < minNotional $%.2f.", cushionCapNotional, minNotional)
@@ -843,7 +886,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             }
         }
 
-        val roundedNotional = round(notionalUsdt * 1e6) / 1e6
+        val roundedNotional = max(minNotional, round(notionalUsdt * 1e6) / 1e6)
         return KellySizingResult(
             approved = true,
             notionalUsdt = roundedNotional,
@@ -862,10 +905,12 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             velocityMultiplier = dual?.velocityMultiplier,
             riskThrottleFactor = dual?.riskThrottleFactor,
             activeCushionUsdt = dual?.activeCushionUsdt,
+            cappedKellyFraction = cappedKelly,
             detail = String.format(
                 java.util.Locale.US,
-                "Kelly*=%.1f%% Risk=%.2f%% Notional=$%.2f",
+                "Kelly*=%.1f%% Cap=%.1f%% Risk=%.2f%% Notional=$%.2f",
                 stats.rawKellyStar * 100.0,
+                cappedKelly * 100.0,
                 fRisk * 100.0,
                 roundedNotional,
             ),

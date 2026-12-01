@@ -43,6 +43,21 @@ data class ReadinessGateCriteria(
         netExpectancyMin8Bps &&
         maxDrawdownBelow1Pct &&
         zeroAccountingMismatch
+
+    fun metCount(): Int {
+        var c = 0
+        if (closedTradesMin200) c++
+        if (fillRateMin60Pct) c++
+        if (avgSlippageMaxMinus05Bps) c++
+        if (avgMarkout5sMin05Bps) c++
+        if (adverseFillMax38Pct) c++
+        if (cancelToFillMax12) c++
+        if (profitFactorMin135) c++
+        if (netExpectancyMin8Bps) c++
+        if (maxDrawdownBelow1Pct) c++
+        if (zeroAccountingMismatch) c++
+        return c
+    }
 }
 
 data class ReadinessStatusSnapshot(
@@ -232,10 +247,18 @@ class LiveReadinessMonitor {
         totalAdverseCancels: Int,
         totalStaleCancels: Int,
         avgSlippageBps: Double,
+        ssotFillRatePct: Double? = null,
+        ssotCancelToFillRatio: Double? = null,
     ): ReadinessStatusSnapshot {
-        val fillRate = if (totalOrdersPlaced > 0) totalFilledOrders.toDouble() / totalOrdersPlaced.toDouble() else 0.0
+        val fillRatePctResolved = ssotFillRatePct ?: if (totalOrdersPlaced > 0) {
+            (totalFilledOrders.toDouble() / totalOrdersPlaced.toDouble()) * 100.0
+        } else 0.0
         val totalCancels = totalAdverseCancels + totalStaleCancels
-        val cancelToFillRatio = if (totalFilledOrders > 0) totalCancels.toDouble() / totalFilledOrders.toDouble() else totalCancels.toDouble()
+        val cancelToFillRatio = ssotCancelToFillRatio ?: if (totalFilledOrders > 0) {
+            totalCancels.toDouble() / totalFilledOrders.toDouble()
+        } else {
+            totalCancels.toDouble()
+        }
 
         var markoutSum = 0.0
         var adverseFills = 0
@@ -265,7 +288,7 @@ class LiveReadinessMonitor {
 
         val criteria = ReadinessGateCriteria(
             closedTradesMin200 = closedCount >= 200,
-            fillRateMin60Pct = fillRate >= 0.60,
+            fillRateMin60Pct = fillRatePctResolved >= 60.0,
             avgSlippageMaxMinus05Bps = totalFilledOrders > 0 && avgSlippageBps <= -0.5,
             avgMarkout5sMin05Bps = markoutCount > 0 && avgMarkout5sBps >= 0.5,
             adverseFillMax38Pct = markoutCount > 0 && adverseFillPct <= 0.38,
@@ -280,7 +303,7 @@ class LiveReadinessMonitor {
             readyForLiveCapital = criteria.allMet(),
             closedTrades = closedCount,
             requiredTrades = 200,
-            fillRatePct = fillRate * 100.0,
+            fillRatePct = fillRatePctResolved,
             avgSlippageBps = avgSlippageBps,
             avgMarkout5sBps = avgMarkout5sBps,
             markoutSampleCount = markoutCount,

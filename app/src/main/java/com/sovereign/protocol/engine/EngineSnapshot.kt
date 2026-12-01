@@ -3,7 +3,9 @@ package com.sovereign.protocol.engine
 import androidx.compose.runtime.Immutable
 import com.sovereign.protocol.ai.BayesianBrainDiagnostics
 import com.sovereign.protocol.ai.SupervisorSource
+import com.sovereign.protocol.config.EntryGateRegime
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.config.SovereignGateTelemetry
 import com.sovereign.protocol.core.ExecutionLogUiEntry
 import com.sovereign.protocol.core.StageProfiler
 import com.sovereign.protocol.core.StageStatsSnapshot
@@ -112,6 +114,11 @@ data class SymbolMicrostructureSnapshot(
     val escalatorLockPct: Double? = null,
     val lastRejectReason: String? = null,
     val restingOrder: RestingOrderUiSnapshot? = null,
+    val dynamicMinSpreadBps: Double = 1.50,
+    val effectiveLeadFloorBps: Double = -3.50,
+    val clampedKellyNotional: Double = 0.0,
+    val flowEntropy: Double = 1.0,
+    val entryGateRegime: EntryGateRegime = EntryGateRegime.RANGING,
 )
 
 @Immutable
@@ -198,6 +205,12 @@ data class ShadowSymbolTelemetry(
     val execAskPx: Double = 0.0,
     val invQty: Double = 0.0,
     val parityDiffBps: Double = 0.0,
+    val dynamicMinSpreadBps: Double = 0.0,
+    val effectiveLeadFloorBps: Double = 0.0,
+    val clampedKellyNotional: Double = 0.0,
+    val phiOu: Double = 0.72,
+    val activeBidPx: Double = 0.0,
+    val activeAskPx: Double = 0.0,
 )
 
 @Immutable
@@ -216,8 +229,10 @@ data class ShadowKernelUiSnapshot(
     val ordersPlaced: Long = 0L,
     val ordersFilled: Long = 0L,
     val adverseCancels: Long = 0L,
+    val staleCancels: Long = 0L,
     val fillRatePct: Double = 0.0,
     val adverseCancelRatePct: Double = 0.0,
+    val cancelToFillRatio: Double = 0.0,
     val rVgaUpdates: Long = 0L,
     val maxSlots: Int = 1,
     val circuitBreakerTriggered: Boolean = false,
@@ -264,6 +279,7 @@ data class EngineSnapshot(
     val execStats: ExecutionStatsSnapshot = ExecutionStatsSnapshot(),
     val readiness: ReadinessStatusSnapshot = ReadinessStatusSnapshot(),
     val shadowKernel: ShadowKernelUiSnapshot = ShadowKernelUiSnapshot(),
+    val gateTelemetry: SovereignGateTelemetry = SovereignGateTelemetry(),
     val waveWins: Int = 0,
     val waveLosses: Int = 0,
     val maxWaveCapturePct: Double = 0.0,

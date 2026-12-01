@@ -64,7 +64,7 @@ class NativeKernelBridge(
 
     // Pre-allocated off-heap DirectByteBuffer & flat primitive telemetry buffers (zero hot-path alloc)
     private val directBuf: ByteBuffer = ByteBuffer.allocateDirect(DIRECT_BUF_CAP).order(ByteOrder.nativeOrder())
-    private val scalarOut = DoubleArray(10)
+    private val scalarOut = DoubleArray(13)
     private val longOut = LongArray(10)
     private val symDoubleOut = DoubleArray(N * 10)
     private val symIntOut = IntArray(N * 4)
@@ -223,8 +223,12 @@ class NativeKernelBridge(
         val ordersPlaced = fullLongOut[2]
         val ordersFilled = fullLongOut[3]
         val adverseCancels = fullLongOut[4]
-        val fillRatePct = if (ordersPlaced > 0L) (ordersFilled.toDouble() / ordersPlaced) * 100.0 else 0.0
-        val advRatePct = if (ordersPlaced > 0L) (adverseCancels.toDouble() / ordersPlaced) * 100.0 else 0.0
+        val staleCancels = if (fullLongOut.size > 11) fullLongOut[11] else 0L
+        // SSOT: Fill Rate, Cancel:Fill, and Adverse Cancel Rate computed once in C++ Kernel
+        val fillRatePct = if (fullScalarOut.size > 12) fullScalarOut[12] else 0.0
+        val cancelToFillRatio = if (fullScalarOut.size > 13) fullScalarOut[13] else 0.0
+        val advRatePct = if (fullScalarOut.size > 14) fullScalarOut[14] else 0.0
+        val symStride = if (fullSymDoubleOut.size >= N * 26) 26 else 24
 
         var worstRegime = REGIME_BENIGN
         var maxVpin = 0.0
@@ -232,7 +236,7 @@ class NativeKernelBridge(
         val symMetrics = ArrayList<ShadowSymbolTelemetry>(N)
 
         for (i in 0 until N) {
-            val dBase = i * 20
+            val dBase = i * symStride
             val iBase = i * 8
             val reg = fullSymIntOut[iBase + 0]
             if (reg > worstRegime) worstRegime = reg
@@ -260,6 +264,12 @@ class NativeKernelBridge(
                     execAskPx = fullSymDoubleOut[dBase + 8],
                     invQty = fullSymDoubleOut[dBase + 9],
                     parityDiffBps = 0.0,
+                    dynamicMinSpreadBps = fullSymDoubleOut[dBase + 20],
+                    effectiveLeadFloorBps = fullSymDoubleOut[dBase + 21],
+                    clampedKellyNotional = fullSymDoubleOut[dBase + 22],
+                    phiOu = fullSymDoubleOut[dBase + 23],
+                    activeBidPx = if (symStride >= 26) fullSymDoubleOut[dBase + 24] else 0.0,
+                    activeAskPx = if (symStride >= 26) fullSymDoubleOut[dBase + 25] else 0.0,
                 )
             )
         }
@@ -279,8 +289,10 @@ class NativeKernelBridge(
             ordersPlaced = ordersPlaced,
             ordersFilled = ordersFilled,
             adverseCancels = adverseCancels,
+            staleCancels = staleCancels,
             fillRatePct = fillRatePct,
             adverseCancelRatePct = advRatePct,
+            cancelToFillRatio = cancelToFillRatio,
             rVgaUpdates = fullLongOut[5],
             maxSlots = fullLongOut[6].toInt().coerceAtLeast(1),
             circuitBreakerTriggered = fullLongOut[7] != 0L,
@@ -307,8 +319,9 @@ class NativeKernelBridge(
         val ordersPlaced = longOut[2]
         val ordersFilled = longOut[3]
         val adverseCancels = longOut[4]
-        val fillRatePct = if (ordersPlaced > 0L) (ordersFilled.toDouble() / ordersPlaced) * 100.0 else 0.0
-        val advRatePct = if (ordersPlaced > 0L) (adverseCancels.toDouble() / ordersPlaced) * 100.0 else 0.0
+        val fillRatePct = scalarOut[10]
+        val cancelToFillRatio = scalarOut[11]
+        val advRatePct = scalarOut[12]
 
         var worstRegime = REGIME_BENIGN
         var paritySumBps = 0.0
@@ -381,6 +394,7 @@ class NativeKernelBridge(
             adverseCancels = adverseCancels,
             fillRatePct = fillRatePct,
             adverseCancelRatePct = advRatePct,
+            cancelToFillRatio = cancelToFillRatio,
             rVgaUpdates = longOut[5],
             maxSlots = longOut[6].toInt().coerceAtLeast(1),
             circuitBreakerTriggered = longOut[7] != 0L,

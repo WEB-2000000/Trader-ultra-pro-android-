@@ -1,4 +1,5 @@
 #include "unified_kernel.hpp"
+#include "entry_gates.hpp"
 #include "neon_math.hpp"
 
 #include <cmath>
@@ -1052,6 +1053,50 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     // Active resting order stays protected by RG-4 downward-only reprice & Hawkes cancel; new entries pass full guards
     const bool has_resting_buy = state_.active_bid_px[sym] > 0.0;
 
+    // Update live per-symbol gate telemetry even when resting or gated
+    float dyn_min_spread_bps = 0.0f;
+    float eval_spread_bps = 0.0f;
+    const bool spread_gate_ok = evaluate_spread_entry_gate_f32(
+        static_cast<float>(b_bid),
+        static_cast<float>(b_ask),
+        static_cast<float>(tick),
+        state_.vpin[sym],
+        state_.h_flow_global,
+        state_.phi_ou[sym],
+        &dyn_min_spread_bps,
+        &eval_spread_bps,
+        cfg_.base_as_bps,
+        cfg_.vpin_slope_bps
+    );
+    state_.dynamic_min_spread_bps[sym] = dyn_min_spread_bps;
+
+    const EntryGateRegime entry_reg = classify_entry_regime(state_.regime[sym], state_.phi_ou[sym]);
+    float eff_lead_floor_bps = 0.0f;
+    const bool lead_gate_ok = evaluate_lead_entry_gate_f32(
+        entry_reg,
+        state_.lead_delta_bps[sym],
+        state_.vpin[sym],
+        &eff_lead_floor_bps
+    );
+    state_.effective_lead_floor_bps[sym] = eff_lead_floor_bps;
+
+    const double step = state_.step_size[sym];
+    const float p_bayes = simd::clampf(1.0f - state_.p_hat_tox[sym], 0.05f, 0.95f);
+    const float raw_kelly = simd::clampf(0.50f * p_bayes, 0.0f, 0.50f);
+    const float slot_hint = (state_.max_slots >= 2) ? 0.48f : 0.95f;
+    const double sym_throttle = (state_.sym_loss_streak[sym] >= 2) ? 0.50 : 1.0;
+    const double raw_clamped_notional = compute_clamped_kelly_notional(
+        eq,
+        raw_kelly,
+        p_bayes,
+        slot_hint * static_cast<float>(sym_throttle),
+        state_.free_usdt,
+        state_.min_notional[sym],
+        step,
+        state_.exec_bid_px[sym]
+    );
+    state_.clamped_kelly_notional[sym] = raw_clamped_notional;
+
     if (!has_resting_buy) {
         if (state_.warmup_active != 0 && state_.force_trade_mode == 0) {
             state_.reject_code[sym] = 3; // GENESIS_WARMUP
@@ -1064,8 +1109,8 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }
-        // Physical spread viability guard (>= 1.0 bps floor & >= 1 tick)
-        if ((b_ask - b_bid) < tick * 0.99 || state_.spread_bps[sym] < 1.0f) {
+        // Dynamic Flow-Entropy-coupled breakeven spread gate
+        if (!spread_gate_ok) {
             state_.reject_code[sym] = 7; // SPREAD_TOO_TIGHT
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
@@ -1077,16 +1122,12 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }
-        // Binance lead confirmation when dual-lead is fresh
+        // Regime-aware Binance lead confirmation when dual-lead is fresh
         const bool has_bn = state_.lead_valid[sym] != 0 && (now_ns - state_.last_bn_ns[sym]) <= 1'500'000'000LL;
-        if (has_bn && state_.force_trade_mode == 0) {
-            const bool lead_ok = state_.lead_delta_bps[sym] >= 0.15f ||
-                                 (state_.lead_delta_bps[sym] >= -0.35f && state_.kf_vel_bps[sym] >= 0.15f);
-            if (!lead_ok) {
-                state_.reject_code[sym] = 21; // LEAD_NOT_POSITIVE
-                state_.last_action[sym] = ACTION_NONE;
-                return ACTION_NONE;
-            }
+        if (has_bn && state_.force_trade_mode == 0 && !lead_gate_ok) {
+            state_.reject_code[sym] = 21; // LEAD_NOT_POSITIVE
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
         }
     }
 
@@ -1095,12 +1136,9 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         if (state_.inv_qty[i] > 0.0 || state_.active_bid_px[i] > 0.0) ++active_slots;
     }
 
-    const double step = state_.step_size[sym];
-    const double sym_throttle = (state_.sym_loss_streak[sym] >= 2) ? 0.50 : 1.0;
-    const double target_notional = std::fmax(state_.min_notional[sym], max_pos_usdt * sym_throttle);
-    const double order_notional = std::fmin(state_.free_usdt * 0.95, target_notional);
-    const double qty = (state_.exec_bid_px[sym] > 0.0 && step > 0.0)
-        ? std::floor((order_notional / state_.exec_bid_px[sym]) / step) * step
+    const double qty = (raw_clamped_notional >= state_.min_notional[sym] - 1e-6 &&
+                        state_.exec_bid_px[sym] > 0.0 && step > 0.0)
+        ? std::floor((raw_clamped_notional / state_.exec_bid_px[sym]) / step + 1e-9) * step
         : 0.0;
     state_.exec_qty[sym] = qty;
 

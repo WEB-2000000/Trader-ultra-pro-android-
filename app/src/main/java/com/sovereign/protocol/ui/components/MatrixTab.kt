@@ -351,6 +351,57 @@ private fun SymbolMatrixCard(
                     modifier = Modifier.weight(1.32f),
                 )
             }
+            Spacer(Modifier.height(10.dp))
+            SubtleDivider()
+            Spacer(Modifier.height(10.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val sprOk = s.spreadBps != null && s.spreadBps + 1e-4 >= s.dynamicMinSpreadBps
+                MetricCell(
+                    label = stringResource(R.string.label_spread_floor_short),
+                    value = fmtNum(s.dynamicMinSpreadBps, 2),
+                    unit = "bps",
+                    valueColor = when {
+                        s.spreadBps == null -> SovereignColors.Champagne
+                        sprOk -> SovereignColors.Emerald
+                        else -> SovereignColors.Warning
+                    },
+                    numericValue = s.dynamicMinSpreadBps,
+                    muteWhenZero = false,
+                    alignEnd = true,
+                    fontSize = 13.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("matrix_pair_spr_floor_${s.index}"),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_lead_floor_short),
+                    value = fmtNum(s.effectiveLeadFloorBps, 2, signed = true),
+                    unit = "bps",
+                    valueColor = if (s.effectiveLeadFloorBps < 0.0) SovereignColors.Champagne else SovereignColors.Warning,
+                    numericValue = s.effectiveLeadFloorBps,
+                    muteWhenZero = false,
+                    alignEnd = true,
+                    fontSize = 13.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("matrix_pair_lead_floor_${s.index}"),
+                )
+                MetricCell(
+                    label = stringResource(R.string.label_kelly_notional_short),
+                    value = String.format(Locale.US, "$%.2f", s.clampedKellyNotional),
+                    valueColor = if (s.clampedKellyNotional >= 5.0) SovereignColors.Emerald else SovereignColors.Neutral,
+                    numericValue = s.clampedKellyNotional,
+                    muteWhenZero = true,
+                    alignEnd = true,
+                    fontSize = 13.sp,
+                    minFontSize = 9.sp,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("matrix_pair_kelly_notional_${s.index}"),
+                )
+            }
         }
 
         val infoNote = when {

@@ -18,9 +18,10 @@
     <string name="circuit_breaker_badge">CIRCUIT BREAKER 3%</string>
     <string name="halted_badge">HALTED</string>
 
-    <string name="card_portfolio_title">4-Bucket Spot Equity</string>
+    <string name="card_portfolio_title">Equity &amp; Kernel Status</string>
     <string name="label_total_equity">Total Equity</string>
     <string name="label_net_pnl">Net PnL</string>
+    <string name="label_kernel_status">Kernel Status</string>
     <string name="label_free_usdt">Free USDT</string>
     <string name="label_locked_usdt">Locked</string>
     <string name="label_asset_value">Spot Assets</string>
@@ -43,9 +44,17 @@
     <string name="label_rls_updates">RLS Updates</string>
     <string name="label_market_breadth">Breadth</string>
 
+    <string name="card_execution_telemetry_title">Execution Telemetry</string>
+    <string name="label_fill_rate">Fill Rate</string>
+    <string name="label_cancel_to_fill">Cancel:Fill</string>
+    <string name="label_adv_cancels">Adv Cancels</string>
+    <string name="label_placed_filled">Placed / Filled</string>
+
     <string name="card_active_positions_title">Active Spot Positions &amp; Resting Quotes</string>
     <string name="empty_positions_title">No Active Spot Inventory or Resting Bids</string>
     <string name="empty_positions_hint">Engine scans 10 pairs for positive OFI, Kalman velocity, and queue-protected entries.</string>
+    <string name="label_readiness_short">GATE</string>
+    <string name="cd_readiness_progress">Live capital readiness progress</string>
 
     <string name="matrix_header_subtitle">Zero-Alloc Microstructure Matrix (0..9)</string>
     <string name="label_best_bid">Bid</string>
@@ -58,6 +67,12 @@
     <string name="label_squeeze">Squeeze</string>
     <string name="label_sector">Sector</string>
     <string name="label_p_fill">P(Fill)</string>
+    <string name="label_dyn_min_spread">Dyn Min Spread</string>
+    <string name="label_lead_drift_floor">Lead Floor</string>
+    <string name="label_clamped_kelly">Clamped Kelly</string>
+    <string name="label_spread_floor_short">SprFloor</string>
+    <string name="label_lead_floor_short">LeadFlr</string>
+    <string name="label_kelly_notional_short">Kelly$</string>
 
     <string name="profiler_title">Sub-8µs Hot-Path Stage Profiler</string>
     <string name="label_mean_tick_latency">Mean Tick</string>

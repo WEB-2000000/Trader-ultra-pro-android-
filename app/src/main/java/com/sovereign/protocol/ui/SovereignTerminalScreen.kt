@@ -18,10 +18,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ReceiptLong
 import androidx.compose.material.icons.automirrored.outlined.ReceiptLong
@@ -37,6 +40,7 @@ import androidx.compose.material.icons.outlined.WifiOff
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
@@ -46,6 +50,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -54,30 +59,41 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.sovereign.protocol.R
+import com.sovereign.protocol.config.DataState
+import com.sovereign.protocol.config.SovereignTelemetryConfig
+import com.sovereign.protocol.config.TelemetryHealthLevel
 import com.sovereign.protocol.ui.components.ApiSettingsDialog
 import com.sovereign.protocol.ui.components.ControlsTab
 import com.sovereign.protocol.ui.components.ExecutionsTab
 import com.sovereign.protocol.ui.components.FloatingNavBar
 import com.sovereign.protocol.ui.components.FloatingNavItemSpec
 import com.sovereign.protocol.ui.components.MatrixTab
-import com.sovereign.protocol.ui.components.OverviewTab
+import com.sovereign.protocol.ui.components.OverviewScreen
 import com.sovereign.protocol.ui.components.StatusPill
 import com.sovereign.protocol.ui.theme.InterFamily
+import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.PlayfairDisplayFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
+import com.sovereign.protocol.ui.theme.SovereignShapeTokens
 
 private data class NavTabSpec(
     val titleRes: Int,
@@ -92,6 +108,7 @@ fun SovereignTerminalScreen(
     viewModel: MainViewModel,
 ) {
     val snapshot by viewModel.snapshotFlow.collectAsStateWithLifecycle()
+    val dataState by viewModel.dataStateFlow.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showApiDialog by remember { mutableStateOf(false) }
 
@@ -183,15 +200,18 @@ fun SovereignTerminalScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.padding(end = 6.dp),
                         ) {
-                            StatusPill(
-                                text = stringResource(if (snapshot.paperTrading) R.string.mode_paper else R.string.mode_live),
-                                textColor = SovereignColors.Emerald,
-                                pulsingDot = snapshot.connected,
-                            )
+                            HeaderReadinessIndicator(dataState = dataState)
+                            if (dataState.liveTrading) {
+                                StatusPill(
+                                    text = stringResource(R.string.mode_live),
+                                    textColor = SovereignColors.Positive,
+                                    pulsingDot = dataState.connected,
+                                )
+                            }
                             Icon(
-                                imageVector = if (snapshot.connected) Icons.Outlined.Wifi else Icons.Outlined.WifiOff,
+                                imageVector = if (dataState.connected) Icons.Outlined.Wifi else Icons.Outlined.WifiOff,
                                 contentDescription = stringResource(R.string.cd_connection_status),
-                                tint = if (snapshot.connected) SovereignColors.Emerald else SovereignColors.Warning,
+                                tint = if (dataState.connected) SovereignColors.Positive else SovereignColors.Warning,
                                 modifier = Modifier.size(19.dp),
                             )
                             IconButton(
@@ -285,7 +305,7 @@ fun SovereignTerminalScreen(
                         modifier = contentModifier,
                     ) { tabIdx ->
                         when (tabIdx) {
-                            0 -> OverviewTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
+                            0 -> OverviewScreen(dataState = dataState, modifier = Modifier.fillMaxSize())
                             1 -> MatrixTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
                             2 -> ExecutionsTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
                             else -> ControlsTab(
@@ -314,5 +334,57 @@ fun SovereignTerminalScreen(
             onDismiss = { showApiDialog = false },
             onApply = { cfg -> viewModel.applyApiCredentials(cfg) },
         )
+    }
+}
+
+@Composable
+private fun HeaderReadinessIndicator(
+    dataState: DataState,
+    modifier: Modifier = Modifier,
+) {
+    val total = dataState.readinessTotalCount.coerceAtLeast(1)
+    val met = dataState.readinessMetCount.coerceIn(0, total)
+    val progress = (met.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+    val health = SovereignTelemetryConfig.readinessHealth(met, total, dataState.readyForLiveCapital)
+    val tint = when (health) {
+        TelemetryHealthLevel.OPTIMAL -> SovereignColors.Positive
+        TelemetryHealthLevel.WARNING -> SovereignColors.Warning
+        TelemetryHealthLevel.CRITICAL -> SovereignColors.Negative
+    }
+    val cd = stringResource(R.string.cd_readiness_progress)
+    val gateLabel = stringResource(R.string.label_readiness_short)
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Column(
+            modifier = modifier
+                .clip(SovereignShapeTokens.RaisedItemShape)
+                .background(tint.copy(alpha = 0.12f))
+                .border(0.75.dp, tint.copy(alpha = 0.35f), SovereignShapeTokens.RaisedItemShape)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+                .semantics(mergeDescendants = true) { contentDescription = "$cd: $met/$total" }
+                .testTag("header_readiness_indicator"),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = "$gateLabel $met/$total",
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 10.sp,
+                color = tint,
+                maxLines = 1,
+                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+            )
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .width(56.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(50)),
+                color = tint,
+                trackColor = SovereignColors.SwitchTrackOff,
+                strokeCap = StrokeCap.Round,
+            )
+        }
     }
 }

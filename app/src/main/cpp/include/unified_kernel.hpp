@@ -45,7 +45,8 @@ struct KernelConfig {
     float bar_imp_bps = 3.20f;
     float bar_markout_bps = 3.80f;
     float kappa_tox = 0.90f;
-    float base_as_bps = 1.15f;
+    float base_as_bps = 0.75f;
+    float vpin_slope_bps = 2.00f;
     float c_as = 0.45f;
     float beta_exploit = 0.85f;
     float sig_p_bps = 1.10f;

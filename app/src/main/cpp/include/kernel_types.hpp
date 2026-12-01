@@ -321,6 +321,9 @@ struct alignas(64) KernelState {
     alignas(64) float delta_bid_bps[N_PAD]{};
     alignas(64) int32_t trending_defense[N_PAD]{};
     alignas(64) int32_t last_action[N_PAD]{};
+    alignas(64) float dynamic_min_spread_bps[N_PAD]{};
+    alignas(64) float effective_lead_floor_bps[N_PAD]{};
+    alignas(64) double clamped_kelly_notional[N_PAD]{};
 
     // --- Telemetry & Accounting Summaries ---
     float h_flow_global = 0.5f;
@@ -375,6 +378,16 @@ struct alignas(64) KernelState {
     inline double adverse_fill_pct() const noexcept {
         if (total_orders_placed == 0ULL) return 0.0;
         return (static_cast<double>(total_adverse_cancels) / static_cast<double>(total_orders_placed)) * 100.0;
+    }
+
+    inline double adverse_cancel_rate_pct() const noexcept {
+        return adverse_fill_pct();
+    }
+
+    inline double cancel_to_fill_ratio() const noexcept {
+        const uint64_t total_cancels = total_adverse_cancels + total_stale_cancels;
+        if (total_orders_filled == 0ULL) return static_cast<double>(total_cancels);
+        return static_cast<double>(total_cancels) / static_cast<double>(total_orders_filled);
     }
 };
 

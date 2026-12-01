@@ -376,20 +376,40 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeGetTelemetryInto(
     if (kernel == nullptr) return;
     const KernelState& st = kernel->state();
 
-    if (scalarOut != nullptr && env->GetArrayLength(scalarOut) >= 10) {
-        jdouble buf[10] = {
-            st.equity_usdt(),
-            st.free_usdt,
-            st.locked_usdt,
-            st.asset_value_usdt(),
-            st.realized_pnl_usdt,
-            st.unrealized_pnl_usdt(),
-            st.conservation_delta(),
-            st.hot_hist.mean_us(),
-            st.hot_hist.p99_us(),
-            static_cast<double>(st.last_snap_us),
-        };
-        env->SetDoubleArrayRegion(scalarOut, 0, 10, buf);
+    if (scalarOut != nullptr) {
+        const jsize sLen = env->GetArrayLength(scalarOut);
+        if (sLen >= 13) {
+            jdouble buf[13] = {
+                st.equity_usdt(),
+                st.free_usdt,
+                st.locked_usdt,
+                st.asset_value_usdt(),
+                st.realized_pnl_usdt,
+                st.unrealized_pnl_usdt(),
+                st.conservation_delta(),
+                st.hot_hist.mean_us(),
+                st.hot_hist.p99_us(),
+                static_cast<double>(st.last_snap_us),
+                st.fill_rate_pct(),
+                st.cancel_to_fill_ratio(),
+                st.adverse_cancel_rate_pct(),
+            };
+            env->SetDoubleArrayRegion(scalarOut, 0, 13, buf);
+        } else if (sLen >= 10) {
+            jdouble buf[10] = {
+                st.equity_usdt(),
+                st.free_usdt,
+                st.locked_usdt,
+                st.asset_value_usdt(),
+                st.realized_pnl_usdt,
+                st.unrealized_pnl_usdt(),
+                st.conservation_delta(),
+                st.hot_hist.mean_us(),
+                st.hot_hist.p99_us(),
+                static_cast<double>(st.last_snap_us),
+            };
+            env->SetDoubleArrayRegion(scalarOut, 0, 10, buf);
+        }
     }
 
     if (longOut != nullptr && env->GetArrayLength(longOut) >= 10) {
@@ -453,22 +473,45 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeGetFullTelemetryInto
     if (kernel == nullptr) return;
     const KernelState& st = kernel->state();
 
-    if (scalarOut != nullptr && env->GetArrayLength(scalarOut) >= 12) {
-        jdouble buf[12] = {
-            st.equity_usdt(),
-            st.free_usdt,
-            st.locked_usdt,
-            st.asset_value_usdt(),
-            st.realized_pnl_usdt,
-            st.unrealized_pnl_usdt(),
-            st.conservation_delta(),
-            st.hot_hist.mean_us(),
-            st.hot_hist.p99_us(),
-            static_cast<double>(st.last_snap_us),
-            static_cast<double>(st.hot_hist.max_ns) * 1e-3,
-            static_cast<double>(st.h_flow_global),
-        };
-        env->SetDoubleArrayRegion(scalarOut, 0, 12, buf);
+    if (scalarOut != nullptr) {
+        const jsize sLen = env->GetArrayLength(scalarOut);
+        if (sLen >= 16) {
+            jdouble buf[16] = {
+                st.equity_usdt(),
+                st.free_usdt,
+                st.locked_usdt,
+                st.asset_value_usdt(),
+                st.realized_pnl_usdt,
+                st.unrealized_pnl_usdt(),
+                st.conservation_delta(),
+                st.hot_hist.mean_us(),
+                st.hot_hist.p99_us(),
+                static_cast<double>(st.last_snap_us),
+                static_cast<double>(st.hot_hist.max_ns) * 1e-3,
+                static_cast<double>(st.h_flow_global),
+                st.fill_rate_pct(),
+                st.cancel_to_fill_ratio(),
+                st.adverse_cancel_rate_pct(),
+                static_cast<double>(st.engine_halted),
+            };
+            env->SetDoubleArrayRegion(scalarOut, 0, 16, buf);
+        } else if (sLen >= 12) {
+            jdouble buf[12] = {
+                st.equity_usdt(),
+                st.free_usdt,
+                st.locked_usdt,
+                st.asset_value_usdt(),
+                st.realized_pnl_usdt,
+                st.unrealized_pnl_usdt(),
+                st.conservation_delta(),
+                st.hot_hist.mean_us(),
+                st.hot_hist.p99_us(),
+                static_cast<double>(st.last_snap_us),
+                static_cast<double>(st.hot_hist.max_ns) * 1e-3,
+                static_cast<double>(st.h_flow_global),
+            };
+            env->SetDoubleArrayRegion(scalarOut, 0, 12, buf);
+        }
     }
 
     if (longOut != nullptr && env->GetArrayLength(longOut) >= 12) {
@@ -489,32 +532,71 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeGetFullTelemetryInto
         env->SetLongArrayRegion(longOut, 0, 12, lbuf);
     }
 
-    if (symDoubleOut != nullptr && env->GetArrayLength(symDoubleOut) >= N_ACTIVE * 20) {
-        jdouble sbuf[N_ACTIVE * 20]{};
-        for (int32_t i = 0; i < N_ACTIVE; ++i) {
-            const int32_t base = i * 20;
-            sbuf[base + 0] = static_cast<double>(st.kf_x_bps[i]);
-            sbuf[base + 1] = static_cast<double>(st.p_whale[i]);
-            sbuf[base + 2] = static_cast<double>(st.vpin[i]);
-            sbuf[base + 3] = static_cast<double>(st.p_hat_tox[i]);
-            sbuf[base + 4] = static_cast<double>(st.c_graph[i]);
-            sbuf[base + 5] = static_cast<double>(st.s_t[i]);
-            sbuf[base + 6] = static_cast<double>(st.t_exit_s[i]);
-            sbuf[base + 7] = st.exec_bid_px[i];
-            sbuf[base + 8] = st.exec_ask_px[i];
-            sbuf[base + 9] = st.inv_qty[i];
-            sbuf[base + 10] = st.best_bid[i];
-            sbuf[base + 11] = st.best_ask[i];
-            sbuf[base + 12] = st.micro_mx_px[i];
-            sbuf[base + 13] = st.micro_bn_px[i];
-            sbuf[base + 14] = static_cast<double>(st.spread_bps[i]);
-            sbuf[base + 15] = static_cast<double>(st.ofi_norm[i]);
-            sbuf[base + 16] = static_cast<double>(st.kf_vel_bps[i]);
-            sbuf[base + 17] = static_cast<double>(st.lead_delta_bps[i]);
-            sbuf[base + 18] = static_cast<double>(st.basis_ema_bps[i]);
-            sbuf[base + 19] = st.anchor_price[i];
+    if (symDoubleOut != nullptr) {
+        const jsize sdLen = env->GetArrayLength(symDoubleOut);
+        if (sdLen >= N_ACTIVE * 26) {
+            jdouble sbuf[N_ACTIVE * 26]{};
+            for (int32_t i = 0; i < N_ACTIVE; ++i) {
+                const int32_t base = i * 26;
+                sbuf[base + 0] = static_cast<double>(st.kf_x_bps[i]);
+                sbuf[base + 1] = static_cast<double>(st.p_whale[i]);
+                sbuf[base + 2] = static_cast<double>(st.vpin[i]);
+                sbuf[base + 3] = static_cast<double>(st.p_hat_tox[i]);
+                sbuf[base + 4] = static_cast<double>(st.c_graph[i]);
+                sbuf[base + 5] = static_cast<double>(st.s_t[i]);
+                sbuf[base + 6] = static_cast<double>(st.t_exit_s[i]);
+                sbuf[base + 7] = st.exec_bid_px[i];
+                sbuf[base + 8] = st.exec_ask_px[i];
+                sbuf[base + 9] = st.inv_qty[i];
+                sbuf[base + 10] = st.best_bid[i];
+                sbuf[base + 11] = st.best_ask[i];
+                sbuf[base + 12] = st.micro_mx_px[i];
+                sbuf[base + 13] = st.micro_bn_px[i];
+                sbuf[base + 14] = static_cast<double>(st.spread_bps[i]);
+                sbuf[base + 15] = static_cast<double>(st.ofi_norm[i]);
+                sbuf[base + 16] = static_cast<double>(st.kf_vel_bps[i]);
+                sbuf[base + 17] = static_cast<double>(st.lead_delta_bps[i]);
+                sbuf[base + 18] = static_cast<double>(st.basis_ema_bps[i]);
+                sbuf[base + 19] = st.anchor_price[i];
+                sbuf[base + 20] = static_cast<double>(st.dynamic_min_spread_bps[i]);
+                sbuf[base + 21] = static_cast<double>(st.effective_lead_floor_bps[i]);
+                sbuf[base + 22] = st.clamped_kelly_notional[i];
+                sbuf[base + 23] = static_cast<double>(st.phi_ou[i]);
+                sbuf[base + 24] = st.active_bid_px[i];
+                sbuf[base + 25] = st.active_ask_px[i];
+            }
+            env->SetDoubleArrayRegion(symDoubleOut, 0, N_ACTIVE * 26, sbuf);
+        } else if (sdLen >= N_ACTIVE * 24) {
+            jdouble sbuf[N_ACTIVE * 24]{};
+            for (int32_t i = 0; i < N_ACTIVE; ++i) {
+                const int32_t base = i * 24;
+                sbuf[base + 0] = static_cast<double>(st.kf_x_bps[i]);
+                sbuf[base + 1] = static_cast<double>(st.p_whale[i]);
+                sbuf[base + 2] = static_cast<double>(st.vpin[i]);
+                sbuf[base + 3] = static_cast<double>(st.p_hat_tox[i]);
+                sbuf[base + 4] = static_cast<double>(st.c_graph[i]);
+                sbuf[base + 5] = static_cast<double>(st.s_t[i]);
+                sbuf[base + 6] = static_cast<double>(st.t_exit_s[i]);
+                sbuf[base + 7] = st.exec_bid_px[i];
+                sbuf[base + 8] = st.exec_ask_px[i];
+                sbuf[base + 9] = st.inv_qty[i];
+                sbuf[base + 10] = st.best_bid[i];
+                sbuf[base + 11] = st.best_ask[i];
+                sbuf[base + 12] = st.micro_mx_px[i];
+                sbuf[base + 13] = st.micro_bn_px[i];
+                sbuf[base + 14] = static_cast<double>(st.spread_bps[i]);
+                sbuf[base + 15] = static_cast<double>(st.ofi_norm[i]);
+                sbuf[base + 16] = static_cast<double>(st.kf_vel_bps[i]);
+                sbuf[base + 17] = static_cast<double>(st.lead_delta_bps[i]);
+                sbuf[base + 18] = static_cast<double>(st.basis_ema_bps[i]);
+                sbuf[base + 19] = st.anchor_price[i];
+                sbuf[base + 20] = static_cast<double>(st.dynamic_min_spread_bps[i]);
+                sbuf[base + 21] = static_cast<double>(st.effective_lead_floor_bps[i]);
+                sbuf[base + 22] = st.clamped_kelly_notional[i];
+                sbuf[base + 23] = static_cast<double>(st.phi_ou[i]);
+            }
+            env->SetDoubleArrayRegion(symDoubleOut, 0, N_ACTIVE * 24, sbuf);
         }
-        env->SetDoubleArrayRegion(symDoubleOut, 0, N_ACTIVE * 20, sbuf);
     }
 
     if (symIntOut != nullptr && env->GetArrayLength(symIntOut) >= N_ACTIVE * 8) {
