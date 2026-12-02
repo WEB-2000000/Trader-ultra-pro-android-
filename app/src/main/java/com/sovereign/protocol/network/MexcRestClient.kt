@@ -55,16 +55,43 @@ class MexcRestClient(
         private set
 
     @Volatile
+    var rateLimitCooldownUntilMs: Long = 0L
+        private set
+
+    @Volatile
+    var rateLimitHits: Long = 0L
+        private set
+
+    @Volatile
+    var lastError: String? = null
+        private set
+
+    @Volatile
     private var credentials: ApiCredentialsConfig = ApiCredentialsConfig()
 
     fun updateCredentials(config: ApiCredentialsConfig) {
         credentials = config
     }
 
+    private fun applyRateLimitBackoff(httpCode: Int, retryAfterHeader: String?, attempt: Int, context: String): Long {
+        val now = nowMsFn()
+        val retryAfterMs = retryAfterHeader?.trim()?.toDoubleOrNull()
+            ?.takeIf { it.isFinite() && it > 0.0 }
+            ?.let { min(60_000L, (it * 1_000.0).toLong()) } ?: 0L
+        val expMs = min(30_000L, 500L shl attempt.coerceIn(0, 6)) + (kotlin.math.abs(now) % 250L)
+        val raw = max(expMs, retryAfterMs)
+        val waitMs = if (httpCode == 418) min(60_000L, max(5_000L, raw)) else min(60_000L, raw)
+        rateLimitCooldownUntilMs = max(rateLimitCooldownUntilMs, now + waitMs)
+        rateLimitHits++
+        lastError = "$context HTTP_$httpCode cooldown ${waitMs}ms"
+        return waitMs
+    }
+
     private suspend inline fun <T> rateLimited(crossinline block: () -> T): T {
         rateMutex.withLock {
             val now = nowMsFn()
-            val waitMs = max(0L, lastRequestDispatchMs + MIN_REST_INTERVAL_MS - now)
+            val targetMs = max(lastRequestDispatchMs + MIN_REST_INTERVAL_MS, rateLimitCooldownUntilMs)
+            val waitMs = max(0L, targetMs - now)
             if (waitMs > 0L) {
                 kotlinx.coroutines.delay(waitMs)
             }
@@ -77,13 +104,22 @@ class MexcRestClient(
         try {
             val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/time").get().build()
             httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 418) {
+                    applyRateLimitBackoff(resp.code, resp.header("Retry-After"), 0, "TIME")
+                    return@use serverTimeOffsetMs
+                }
                 val body = resp.body?.string() ?: return@use serverTimeOffsetMs
+                if (!resp.isSuccessful) {
+                    lastError = "TIME HTTP_${resp.code}"
+                    return@use serverTimeOffsetMs
+                }
                 val srv = MiniJson.parse(body)?.asObj()?.get("serverTime")?.asLong() ?: return@use serverTimeOffsetMs
                 if (srv > 0L) {
                     serverTimeOffsetMs = srv - nowMsFn()
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastError = "TIME ${e.message ?: "ERR"}"
         }
         serverTimeOffsetMs
     }
@@ -93,8 +129,15 @@ class MexcRestClient(
         try {
             val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/exchangeInfo").get().build()
             httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 418) {
+                    applyRateLimitBackoff(resp.code, resp.header("Retry-After"), 0, "EXCHANGE_INFO")
+                    return@use
+                }
                 val body = resp.body?.string() ?: return@use
-                if (!resp.isSuccessful) return@use
+                if (!resp.isSuccessful) {
+                    lastError = "EXCHANGE_INFO HTTP_${resp.code}"
+                    return@use
+                }
                 val symbolsArr = MiniJson.parse(body)?.asObj()?.get("symbols")?.asArr() ?: return@use
                 for (entry in symbolsArr) {
                     val symObj = entry.asObj() ?: continue
@@ -143,7 +186,8 @@ class MexcRestClient(
                     )
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastError = "EXCHANGE_INFO ${e.message ?: "ERR"}"
         }
         result
     }
@@ -157,8 +201,15 @@ class MexcRestClient(
                 .get()
                 .build()
             httpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 418) {
+                    applyRateLimitBackoff(resp.code, resp.header("Retry-After"), 0, "DEPTH_$exSymbol")
+                    return@use null
+                }
                 val body = resp.body?.string() ?: return@use null
-                if (!resp.isSuccessful) return@use null
+                if (!resp.isSuccessful) {
+                    lastError = "DEPTH_$exSymbol HTTP_${resp.code}"
+                    return@use null
+                }
                 val obj = MiniJson.parse(body)?.asObj() ?: return@use null
                 val bidsArr = obj["bids"]?.asArr() ?: return@use null
                 val asksArr = obj["asks"]?.asArr() ?: return@use null
@@ -188,7 +239,8 @@ class MexcRestClient(
                     DepthSnapshot20(symbolIndex, bp, bq, ap, aq, validN, nowMsFn())
                 } else null
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastError = "DEPTH_$exSymbol ${e.message ?: "ERR"}"
             null
         }
     }
@@ -222,15 +274,22 @@ class MexcRestClient(
         try {
             httpClient.newCall(req).execute().use { resp ->
                 val body = resp.body?.string() ?: ""
+                if (resp.code == 429 || resp.code == 418) {
+                    applyRateLimitBackoff(resp.code, resp.header("Retry-After"), 0, "NEW_ORDER")
+                }
                 if (resp.isSuccessful) {
                     val exId = MiniJson.parse(body)?.asObj()?.get("orderId")?.asStr()?.ifEmpty { clientOrderId }
                         ?: clientOrderId
                     onAccepted(exId)
                 } else {
-                    onRejected("HTTP_${resp.code}")
+                    val errCode = MiniJson.parse(body)?.asObj()?.get("code")?.asInt(0) ?: 0
+                    val msg = if (errCode != 0) "HTTP_${resp.code}_$errCode" else "HTTP_${resp.code}"
+                    lastError = "NEW_ORDER $exSym $msg"
+                    onRejected(msg)
                 }
             }
         } catch (e: Exception) {
+            lastError = "NEW_ORDER $exSym ${e.message ?: "NET_ERR"}"
             onRejected(e.message ?: "NET_ERR")
         }
     }
@@ -241,17 +300,39 @@ class MexcRestClient(
         val exSym = symbol.replace("/", "")
         val qtyStr = BigDecimal.valueOf(amount).stripTrailingZeros().toPlainString()
         val priceStr = BigDecimal.valueOf(collarPrice).stripTrailingZeros().toPlainString()
-        val ts = nowMsFn() + serverTimeOffsetMs
-        val query = "symbol=$exSym&side=SELL&type=LIMIT&timeInForce=IOC&quantity=$qtyStr&price=$priceStr&recvWindow=5000&timestamp=$ts"
-        val sig = hmacSha256Hex(creds.apiSecret, query)
-        val req = Request.Builder()
-            .url("$MEXC_REST_BASE/api/v3/order?$query&signature=$sig")
-            .header("X-MEXC-APIKEY", creds.apiKey)
-            .post(ByteArray(0).toRequestBody(null))
-            .build()
-        try {
-            httpClient.newCall(req).execute().close()
-        } catch (_: Exception) {
+        for (attempt in 0 until 3) {
+            val ts = nowMsFn() + serverTimeOffsetMs
+            val query = "symbol=$exSym&side=SELL&type=LIMIT&timeInForce=IOC&quantity=$qtyStr&price=$priceStr&recvWindow=5000&timestamp=$ts"
+            val sig = hmacSha256Hex(creds.apiSecret, query)
+            val req = Request.Builder()
+                .url("$MEXC_REST_BASE/api/v3/order?$query&signature=$sig")
+                .header("X-MEXC-APIKEY", creds.apiKey)
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+            try {
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string() ?: ""
+                    if (resp.isSuccessful) {
+                        return
+                    }
+                    if (resp.code == 429 || resp.code == 418) {
+                        val waitMs = applyRateLimitBackoff(resp.code, resp.header("Retry-After"), attempt, "CB_IOC_$exSym")
+                        if (attempt < 2) Thread.sleep(min(2_500L, waitMs))
+                    } else if (resp.code in 500..599 && attempt < 2) {
+                        lastError = "CB_IOC $exSym HTTP_${resp.code}"
+                        Thread.sleep(250L shl attempt)
+                    } else {
+                        val errCode = MiniJson.parse(body)?.asObj()?.get("code")?.asInt(0) ?: 0
+                        lastError = "CB_IOC $exSym HTTP_${resp.code}_$errCode"
+                        return
+                    }
+                }
+            } catch (e: Exception) {
+                lastError = "CB_IOC $exSym ${e.message ?: "NET_ERR"}"
+                if (attempt < 2) {
+                    try { Thread.sleep(250L shl attempt) } catch (_: InterruptedException) { break }
+                }
+            }
         }
     }
 
@@ -278,9 +359,66 @@ class MexcRestClient(
             .build()
         try {
             httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) onSuccess() else onError()
+                if (resp.code == 429 || resp.code == 418) {
+                    applyRateLimitBackoff(resp.code, resp.header("Retry-After"), 0, "CANCEL_$exSym")
+                }
+                if (resp.isSuccessful) {
+                    onSuccess()
+                } else {
+                    lastError = "CANCEL $exSym HTTP_${resp.code}"
+                    onError()
+                }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastError = "CANCEL $exSym ${e.message ?: "NET_ERR"}"
+            onError()
+        }
+    }
+
+    override fun queryOrderStatusAsync(
+        exchangeOrderIdOrClientId: String,
+        symbol: String,
+        onResult: (status: String, filled: Double, price: Double) -> Unit,
+        onError: () -> Unit,
+    ) {
+        val creds = credentials
+        if (!creds.hasCredentials || creds.paperTrading) {
+            onError()
+            return
+        }
+        val exSym = symbol.replace("/", "")
+        val paramName = if (exchangeOrderIdOrClientId.startsWith("mk-")) "origClientOrderId" else "orderId"
+        val ts = nowMsFn() + serverTimeOffsetMs
+        val query = "symbol=$exSym&$paramName=$exchangeOrderIdOrClientId&recvWindow=5000&timestamp=$ts"
+        val sig = hmacSha256Hex(creds.apiSecret, query)
+        val req = Request.Builder()
+            .url("$MEXC_REST_BASE/api/v3/order?$query&signature=$sig")
+            .header("X-MEXC-APIKEY", creds.apiKey)
+            .get()
+            .build()
+        try {
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string() ?: ""
+                if (resp.code == 429 || resp.code == 418) {
+                    applyRateLimitBackoff(resp.code, resp.header("Retry-After"), 0, "QUERY_ORDER_$exSym")
+                }
+                if (resp.isSuccessful && body.isNotEmpty()) {
+                    val obj = MiniJson.parse(body)?.asObj()
+                    if (obj != null) {
+                        val status = obj["status"]?.asStr()?.ifEmpty { "NEW" } ?: "NEW"
+                        val filled = parseJsonNumber(obj["executedQty"])
+                        val rawPx = parseJsonNumber(obj["price"])
+                        val cumQuote = parseJsonNumber(obj["cummulativeQuoteQty"])
+                        val px = if (rawPx > 0.0) rawPx else if (filled > 0.0 && cumQuote > 0.0) cumQuote / filled else 0.0
+                        onResult(status, filled, px)
+                        return
+                    }
+                }
+                lastError = "QUERY_ORDER $exSym HTTP_${resp.code}"
+                onError()
+            }
+        } catch (e: Exception) {
+            lastError = "QUERY_ORDER $exSym ${e.message ?: "NET_ERR"}"
             onError()
         }
     }

@@ -1,0 +1,14 @@
+[
+{
+  "directory": "/app/applet/app/.cxx/Debug/3s4tgq53/x86_64",
+  "command": "/opt/android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++ --target=x86_64-none-linux-android26 --sysroot=/opt/android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot -Dsovereign_kernel_EXPORTS -I/app/applet/app/src/main/cpp/include -I/app/applet/app/src/main/cpp/src -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security  -std=c++20 -fno-limit-debug-info  -std=c++20 -fPIC -O3 -fno-exceptions -fno-rtti -ffp-contract=fast -fstrict-aliasing -Wall -Wextra -Werror -o CMakeFiles/sovereign_kernel.dir/src/unified_kernel.cpp.o -c /app/applet/app/src/main/cpp/src/unified_kernel.cpp",
+  "file": "/app/applet/app/src/main/cpp/src/unified_kernel.cpp",
+  "output": "CMakeFiles/sovereign_kernel.dir/src/unified_kernel.cpp.o"
+},
+{
+  "directory": "/app/applet/app/.cxx/Debug/3s4tgq53/x86_64",
+  "command": "/opt/android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++ --target=x86_64-none-linux-android26 --sysroot=/opt/android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/sysroot -Dsovereign_kernel_EXPORTS -I/app/applet/app/src/main/cpp/include -I/app/applet/app/src/main/cpp/src -g -DANDROID -fdata-sections -ffunction-sections -funwind-tables -fstack-protector-strong -no-canonical-prefixes -D_FORTIFY_SOURCE=2 -Wformat -Werror=format-security  -std=c++20 -fno-limit-debug-info  -std=c++20 -fPIC -O3 -fno-exceptions -fno-rtti -ffp-contract=fast -fstrict-aliasing -Wall -Wextra -Werror -o CMakeFiles/sovereign_kernel.dir/src/jni_bridge.cpp.o -c /app/applet/app/src/main/cpp/src/jni_bridge.cpp",
+  "file": "/app/applet/app/src/main/cpp/src/jni_bridge.cpp",
+  "output": "CMakeFiles/sovereign_kernel.dir/src/jni_bridge.cpp.o"
+}
+]

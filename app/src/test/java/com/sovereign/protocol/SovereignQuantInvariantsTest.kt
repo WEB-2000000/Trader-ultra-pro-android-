@@ -14,6 +14,7 @@ import com.sovereign.protocol.engine.FastBrainActor
 import com.sovereign.protocol.execution.ExecutedOrderType
 import com.sovereign.protocol.execution.ExitAction
 import com.sovereign.protocol.execution.ExitPositionState
+import com.sovereign.protocol.execution.ExitUrgency
 import com.sovereign.protocol.execution.MakerExecutor
 import com.sovereign.protocol.execution.MakerPricing
 import com.sovereign.protocol.execution.OrderSide
@@ -2172,6 +2173,112 @@ class SovereignQuantInvariantsTest {
         assertEquals(snap.readiness.cancelToFillRatio, ds.cancelToFillRatio, 1e-9)
         assertEquals(snap.execStats.adverseCancelRatePct, ds.adverseCancelRatePct, 1e-9)
         assertEquals(snap.positions.size, ds.positions.size)
+        actor.shutdown()
+    }
+
+    @Test
+    fun antiWhipsawExitGuardAndSub300UsP99Latency() {
+        val pos = ExitPositionState(
+            symbol = "SOL/USDT",
+            baseAsset = "SOL",
+            quantity = 0.10,
+            avgEntryPrice = 100.0,
+            totalCostUsdt = 10.0,
+            openedAtMs = 10_000L,
+            highestPrice = 100.08,
+            breakevenLocked = false,
+            slPctAtEntry = 0.0024,
+        )
+
+        // 1. < 3.5s normal stop must HOLD (no whipsaw loss dump)
+        val earlyStopBlocked = SpoofProofExit.evaluateSpoofProofStop(
+            position = pos,
+            fairPrice = 99.60,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = -0.35,
+            nowMs = 12_000L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals("Normal stop at 2.0s (< 3.5s min hold) must HOLD", ExitAction.HOLD, earlyStopBlocked.action)
+        assertNull("SL breach timer must stay null before 3.5s hold elapses", earlyStopBlocked.updatedPosition.slBreachStartedAtMs)
+
+        // 2. < 3.5s peak pullback below +2.5 bps floor must HOLD
+        val earlyPullbackBlocked = SpoofProofExit.evaluateSpoofProofStop(
+            position = pos,
+            fairPrice = 100.01,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = 0.0,
+            nowMs = 12_500L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals("Peak pullback below +2.5 bps before 3.5s must HOLD", ExitAction.HOLD, earlyPullbackBlocked.action)
+
+        // 3. >= 3.5s normal stop is unlocked
+        val afterMinHoldStop = SpoofProofExit.evaluateSpoofProofStop(
+            position = pos,
+            fairPrice = 99.60,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = -0.35,
+            nowMs = 13_600L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals("Stop after 3.6s (>= 3.5s min hold) must allow STAGE_1_MAKER_ESCAPE", ExitAction.STAGE_1_MAKER_ESCAPE, afterMinHoldStop.action)
+
+        // 4. 3% CB bypasses < 3.5s min hold immediately
+        val cbBypass = SpoofProofExit.evaluateSpoofProofStop(
+            position = pos,
+            fairPrice = 96.50,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = -0.35,
+            nowMs = 11_000L,
+            circuitBreakerTriggered = true,
+        )
+        assertEquals("3% CB must bypass 3.5s min hold immediately", ExitAction.STAGE_2_COLLAR_IOC, cbBypass.action)
+
+        // 5. MakerPricing +2.5 bps floor during < 3.5s hold window
+        val makerSellEarly = MakerPricing.computeProactiveMakerSellPrice(
+            bestBid = 99.95,
+            bestAsk = 99.98,
+            tickSize = 0.01,
+            avgEntryPrice = 100.00,
+            exitUrgency = ExitUrgency.NORMAL_STOP,
+            exitStageElapsedMs = 3_500L,
+            holdDurationMs = 1_500L,
+        )
+        assertTrue("Early hold (<3.5s) Maker Sell $makerSellEarly must respect +2.5 bps floor (>= 100.03)", makerSellEarly >= 100.03 - 1e-9)
+
+        // 6. Hot-path P99 latency across SECTOR_ROTATION, RISK_KELLY, and TICK_TOTAL must stay < 300 us
+        var fakeNow = 1_700_005_000_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        actor.setForceTradeModeSync(true)
+        val xrpTick = buildProtoAggreBookTickerWrapper(
+            channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@XRPUSDT",
+            symbol = "XRPUSDT",
+            bidPrice = "0.5500",
+            bidQty = "50.0",
+            askPrice = "0.5502",
+            askQty = "30.0",
+            sendTime = fakeNow,
+        )
+        for (w in 0 until 8_000) {
+            fakeNow += 10L
+            actor.processHotFrameSync(xrpTick, xrpTick.size, fakeNow)
+        }
+        actor.stageProfiler.reset()
+        for (i in 0 until 4_000) {
+            fakeNow += 10L
+            actor.processHotFrameSync(xrpTick, xrpTick.size, fakeNow)
+        }
+        val sectorP99 = actor.stageProfiler.getPercentileUs(StageProfiler.STAGE_SECTOR_ROTATION, 0.99)
+        val riskP99 = actor.stageProfiler.getPercentileUs(StageProfiler.STAGE_RISK_KELLY, 0.99)
+        val tickP99 = actor.stageProfiler.getPercentileUs(StageProfiler.STAGE_TICK_TOTAL, 0.99)
+        assertTrue("SECTOR_ROTATION P99 (${sectorP99}us) must stay < 300 us", sectorP99 < 300.0)
+        assertTrue("RISK_KELLY P99 (${riskP99}us) must stay < 300 us", riskP99 < 300.0)
+        assertTrue("TICK_TOTAL P99 (${tickP99}us) must stay < 300 us", tickP99 < 300.0)
         actor.shutdown()
     }
 }

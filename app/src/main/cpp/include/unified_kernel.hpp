@@ -31,10 +31,10 @@ struct KernelConfig {
     float tau_snap_s = 0.25f;
     float delta_l_s = 0.04f;
     float omega_h = 0.60f;
-    float sig_min_floor = 0.03f;
+    float sig_min_floor = 0.08f;
     float ew_alpha = 0.04f;
-    float theta_warn = 1.75f;
-    float theta_crit = 2.75f;
+    float theta_warn = 2.25f;
+    float theta_crit = 3.25f;
     float delta_hys_k = 0.25f;
     float pi_thresh = 0.35f;
 
@@ -45,7 +45,7 @@ struct KernelConfig {
     float bar_imp_bps = 3.20f;
     float bar_markout_bps = 3.80f;
     float kappa_tox = 0.90f;
-    float base_as_bps = 0.75f;
+    float base_as_bps = 0.55f;
     float vpin_slope_bps = 2.00f;
     float c_as = 0.45f;
     float beta_exploit = 0.85f;
@@ -71,15 +71,26 @@ public:
 
     // Single-writer hot-path entry points (ZERO heap allocations)
     void on_binance_book(int32_t sym, double bid_px, double bid_qty, double ask_px, double ask_qty, int64_t now_ns) noexcept;
-    int32_t on_tick(int32_t sym, double raw_bid_px, double raw_bid_qty, double raw_ask_px, double raw_ask_qty, int64_t now_ns) noexcept;
+    int32_t on_tick(int32_t sym, double raw_bid_px, double raw_bid_qty, double raw_ask_px, double raw_ask_qty, int64_t now_ns, bool allow_inline_snapshot = true) noexcept;
     void on_trade(int32_t sym, double price, double qty, bool is_buy_aggressor, bool is_binance, int64_t now_ns) noexcept;
 
     // Paper/Live reconciliation & 4-bucket accounting
     bool simulate_fill(int32_t sym, bool is_buy, double fill_px, double fill_qty, int64_t now_ns) noexcept;
+    bool reconcile_order_state(
+        int32_t sym,
+        bool is_buy,
+        uint64_t nonce,
+        int32_t new_state,
+        double order_px,
+        double filled_qty,
+        double total_qty,
+        int64_t now_ns
+    ) noexcept;
     void trigger_emergency_circuit_breaker(int64_t now_ns) noexcept;
 
     // Direct test & verification helpers
     void run_snapshot_slice(int64_t now_ns) noexcept;
+    void check_circuit_breaker_fast(int64_t now_ns) noexcept;
     void force_r_eff_test_step(int32_t sym, float y_mx_bps, float dt_s, float r_eff_override) noexcept;
 
     const KernelState& state() const noexcept { return state_; }

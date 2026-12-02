@@ -39,6 +39,8 @@ data class RestingOrderUiSnapshot(
     val fillProbability: Double,
     val reason: String,
     val state: String,
+    val orderNonce: Long = 0L,
+    val stateTickId: Long = 0L,
 )
 
 @Immutable
@@ -211,6 +213,10 @@ data class ShadowSymbolTelemetry(
     val phiOu: Double = 0.72,
     val activeBidPx: Double = 0.0,
     val activeAskPx: Double = 0.0,
+    val bidOrderState: Int = 0,
+    val askOrderState: Int = 0,
+    val bidOrderNonce: Long = 0L,
+    val askOrderNonce: Long = 0L,
 )
 
 @Immutable

@@ -51,7 +51,8 @@ inline EntryGateRegime classify_entry_regime(int32_t kernel_regime, float phi_ou
  *   spread_bps = (best_ask - best_bid) / mid_price * 10000.0f
  */
 inline float compute_spread_bps_f32(float best_bid, float best_ask, float mid_price) noexcept {
-    if (best_bid <= 0.0f || best_ask <= best_bid || mid_price <= 0.0f) {
+    if (!std::isfinite(best_bid) || !std::isfinite(best_ask) || !std::isfinite(mid_price) ||
+        best_bid <= 0.0f || best_ask <= best_bid || mid_price <= 0.0f) {
         return 0.0f;
     }
     return ((best_ask - best_bid) / mid_price) * 10000.0f;
@@ -83,12 +84,14 @@ inline float compute_dynamic_min_spread_bps_f32(
 ) noexcept {
     const float vpin_c = clamp_unit_f32(vpin);
     const float entropy_c = clamp_unit_f32(flow_entropy);
-    const float tick_bps = (tick_size > 0.0f && mid_price > 0.0f)
+    const float phi_c = std::isfinite(phi_ou) ? phi_ou : 0.85f;
+    const float tick_bps = (std::isfinite(tick_size) && std::isfinite(mid_price) &&
+                            tick_size > 0.0f && mid_price > 0.0f)
         ? (tick_size / mid_price) * 10000.0f
         : 0.0f;
 
     const float c_as_bps = base_as_bps + vpin_slope_bps * fmaxf(0.0f, vpin_c - GATE_VPIN_HINGE);
-    const float entropy_relax = (phi_ou < GATE_RANGING_PHI_OU_MAX)
+    const float entropy_relax = (phi_c < GATE_RANGING_PHI_OU_MAX)
         ? fmaxf(GATE_MIN_ENTROPY_RELAX, 1.0f - GATE_RELAX_ALPHA * fmaxf(0.0f, entropy_c - GATE_ENTROPY_HINGE))
         : 1.0f;
 
@@ -111,7 +114,8 @@ inline bool evaluate_spread_entry_gate_f32(
     float base_as_bps = GATE_BASE_AS_BPS,
     float vpin_slope_bps = GATE_VPIN_SLOPE_BPS
 ) noexcept {
-    if (best_bid <= 0.0f || best_ask <= best_bid || tick_size <= 0.0f) {
+    if (!std::isfinite(best_bid) || !std::isfinite(best_ask) || !std::isfinite(tick_size) ||
+        best_bid <= 0.0f || best_ask <= best_bid || tick_size <= 0.0f) {
         if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = 0.0f;
         if (out_spread_bps != nullptr) *out_spread_bps = 0.0f;
         return false;
@@ -161,6 +165,9 @@ inline bool evaluate_lead_entry_gate_f32(
     if (out_effective_lead_floor_bps != nullptr) {
         *out_effective_lead_floor_bps = eff_floor;
     }
+    if (!std::isfinite(lead_drift_bps)) {
+        return false;
+    }
     if (regime == ENTRY_REGIME_RANGING) {
         return lead_drift_bps >= eff_floor;
     }
@@ -198,17 +205,17 @@ inline double compute_clamped_kelly_notional(
     double step_size = 0.0,
     double exec_bid_px = 0.0
 ) noexcept {
-    const double eff_min = (min_notional_usdt > GATE_MIN_ORDER_NOTIONAL_USDT)
+    const double eff_min = (std::isfinite(min_notional_usdt) && min_notional_usdt > GATE_MIN_ORDER_NOTIONAL_USDT)
         ? min_notional_usdt
         : GATE_MIN_ORDER_NOTIONAL_USDT;
-    if (!(equity_usdt == equity_usdt) || !(free_usdt == free_usdt) ||
+    if (!std::isfinite(equity_usdt) || !std::isfinite(free_usdt) ||
         equity_usdt < GATE_MIN_ELIGIBLE_EQUITY_USDT || free_usdt < eff_min - 1e-9) {
         return 0.0;
     }
 
     const int32_t max_slots = compute_max_slots_for_equity(equity_usdt);
     const float f_kelly = compute_capped_kelly_fraction_f32(raw_kelly, p_bayes);
-    const float hint_non_neg = (slot_fraction_hint == slot_fraction_hint) ? fmaxf(0.0f, slot_fraction_hint) : 0.0f;
+    const float hint_non_neg = std::isfinite(slot_fraction_hint) ? fmaxf(0.0f, slot_fraction_hint) : 0.0f;
     const float max_slot_cap = (max_slots <= 1) ? 0.95f : (0.95f / static_cast<float>(max_slots));
     const float cap_frac = (hint_non_neg > 0.0f) ? fminf(hint_non_neg, max_slot_cap) : max_slot_cap;
     const float eff_slot_frac = (f_kelly > 0.0f) ? fminf(f_kelly, cap_frac) : cap_frac;
@@ -216,23 +223,23 @@ inline double compute_clamped_kelly_notional(
     const double target_notional = std::fmax(eff_min, equity_usdt * static_cast<double>(eff_slot_frac));
     const double cash_cap = (free_usdt * 0.98 >= eff_min) ? (free_usdt * 0.98) : free_usdt;
     double bounded_notional = std::fmin(cash_cap, target_notional);
-    if (bounded_notional < eff_min - 1e-9) {
+    if (!std::isfinite(bounded_notional) || bounded_notional < eff_min - 1e-9) {
         return 0.0;
     }
-    if (step_size > 0.0 && exec_bid_px > 0.0) {
+    if (std::isfinite(step_size) && std::isfinite(exec_bid_px) && step_size > 0.0 && exec_bid_px > 0.0) {
         double qty = std::floor((bounded_notional / exec_bid_px) / step_size + 1e-9) * step_size;
         bounded_notional = qty * exec_bid_px;
         if (bounded_notional < eff_min - 1e-9) {
             const double min_qty = std::ceil((eff_min / exec_bid_px) / step_size - 1e-9) * step_size;
             const double min_step_notional = min_qty * exec_bid_px;
-            if (min_step_notional <= free_usdt + 1e-9 && min_step_notional >= eff_min - 1e-9) {
+            if (std::isfinite(min_step_notional) && min_step_notional <= free_usdt + 1e-9 && min_step_notional >= eff_min - 1e-9) {
                 bounded_notional = min_step_notional;
             } else {
                 return 0.0;
             }
         }
     }
-    return std::fmax(eff_min, bounded_notional);
+    return std::isfinite(bounded_notional) ? std::fmax(eff_min, bounded_notional) : 0.0;
 }
 
 } // namespace sovereign

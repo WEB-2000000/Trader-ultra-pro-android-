@@ -22,6 +22,8 @@ object SpoofProofConstants {
     const val WIDE_SPREAD_MAKER_ONLY_BPS: Double = 8.0
     const val COLLAR_REPLENISH_PAUSE_MS: Long = 150L
     const val EMERGENCY_TAKER_FEE_RATE: Double = 0.0005
+    const val MIN_HOLD_BEFORE_EXIT_MS: Long = 3_500L
+    const val EXIT_FEE_GUARD_RATIO: Double = 0.00025
 }
 
 enum class EntryRegimeMode { CONTINUUM }
@@ -161,15 +163,22 @@ object SpoofProofExit {
         mexcKalmanLogPrice: Double,
         mexcMicroPrice: Double,
     ): Double {
-        val mexcKalmanPrice = if (mexcKalmanLogPrice != 0.0) exp(mexcKalmanLogPrice) else mexcMicroPrice
-        if (binanceActive && binanceKalmanLogPrice != 0.0) {
-            val adjBinance = exp(binanceKalmanLogPrice - basisDelta)
-            return 0.35 * adjBinance + 0.40 * mexcKalmanPrice + 0.25 * mexcMicroPrice
+        val safeMicro = if (mexcMicroPrice.isFinite() && mexcMicroPrice > 0.0) mexcMicroPrice else 0.0
+        val mexcKalmanPrice = if (mexcKalmanLogPrice.isFinite() && mexcKalmanLogPrice != 0.0) {
+            exp(clip(mexcKalmanLogPrice, -20.0, 20.0))
+        } else {
+            safeMicro
         }
-        return 0.60 * mexcKalmanPrice + 0.40 * mexcMicroPrice
+        val safeBasis = if (basisDelta.isFinite()) clip(basisDelta, -0.05, 0.05) else 0.0
+        if (binanceActive && binanceKalmanLogPrice.isFinite() && binanceKalmanLogPrice != 0.0) {
+            val adjBinance = exp(clip(binanceKalmanLogPrice - safeBasis, -20.0, 20.0))
+            return 0.35 * adjBinance + 0.40 * mexcKalmanPrice + 0.25 * safeMicro
+        }
+        return 0.60 * mexcKalmanPrice + 0.40 * safeMicro
     }
 
     private fun fastTanhExit(x: Double): Double {
+        if (x.isNaN() || x == 0.0) return 0.0
         if (x >= 4.97) return 1.0
         if (x <= -4.97) return -1.0
         if (x > 3.2) {
@@ -209,12 +218,16 @@ object SpoofProofExit {
         minNotionalUsdt: Double,
         out: MutableSpoofProofStopResult,
     ) {
-        if (!fairPrice.isFinite() || fairPrice <= 0.0) {
+        if (!fairPrice.isFinite() || fairPrice <= 0.0 ||
+            !position.avgEntryPrice.isFinite() || position.avgEntryPrice <= 0.0
+        ) {
+            val safeEntry = if (position.avgEntryPrice.isFinite() && position.avgEntryPrice > 0.0) position.avgEntryPrice else 1.0
             val wFloor = position.waveHighProfitFloorRatio
-            val safeFloor = if (wFloor != null && wFloor > 0.0) {
-                position.avgEntryPrice * (1.0 + wFloor)
+            val safeFloor = if (wFloor != null && wFloor.isFinite() && wFloor > 0.0) {
+                safeEntry * (1.0 + wFloor)
             } else {
-                position.avgEntryPrice * (1.0 - clip(if (position.slPctAtEntry > 0.0) position.slPctAtEntry else 0.0024, 0.0020, 0.0028))
+                val sl = if (position.slPctAtEntry.isFinite() && position.slPctAtEntry > 0.0) position.slPctAtEntry else 0.0024
+                safeEntry * (1.0 - clip(sl, 0.0020, 0.0028))
             }
             out.action = ExitAction.HOLD
             out.updatedPosition = position
@@ -226,22 +239,24 @@ object SpoofProofExit {
             return
         }
 
-        val highestPrice = max(position.highestPrice, fairPrice)
+        val safeHighest = if (position.highestPrice.isFinite() && position.highestPrice > 0.0) position.highestPrice else position.avgEntryPrice
+        val highestPrice = max(safeHighest, fairPrice)
         val elasticity = if (trendElasticity.isFinite()) clip(trendElasticity, 0.30, 1.00) else 1.0
-        val adverseBps = if (position.avgEntryPrice > 0.0) {
-            max(0.0, ((position.avgEntryPrice - fairPrice) / position.avgEntryPrice) * 1e4)
-        } else 0.0
-        val maxAdverseExcursionBps = max(position.maxAdverseExcursionBps, adverseBps)
+        val adverseBps = max(0.0, ((position.avgEntryPrice - fairPrice) / position.avgEntryPrice) * 1e4)
+        val safePrevMae = if (position.maxAdverseExcursionBps.isFinite()) position.maxAdverseExcursionBps else 0.0
+        val maxAdverseExcursionBps = max(safePrevMae, adverseBps)
 
+        val safeSlAtEntry = if (position.slPctAtEntry.isFinite() && position.slPctAtEntry > 0.0) position.slPctAtEntry else 0.0024
+        val safeTrailArg = if (atrTrailMult.isFinite() && atrTrailMult > 0.0) atrTrailMult else 2.0
         val hasAtr = atr1m.isFinite() && atr1m > 0.0
-        val atrRatioEntry = if (hasAtr) atr1m / position.avgEntryPrice else position.slPctAtEntry / 1.5
-        val existingAtrBps = position.entryAtrBps
+        val atrRatioEntry = if (hasAtr) atr1m / position.avgEntryPrice else safeSlAtEntry / 1.5
+        val existingAtrBps = position.entryAtrBps?.takeIf { it.isFinite() }
         val entryAtrBpsVal = existingAtrBps ?: (atrRatioEntry * 1e4)
-        val effectiveTrailMult = clip(atrTrailMult * (0.65 + 0.35 * elasticity), 1.2, 3.0)
+        val effectiveTrailMult = clip(safeTrailArg * (0.65 + 0.35 * elasticity), 1.2, 3.0)
         val atrRatioHigh = if (hasAtr) {
             if (highestPrice > 0.0) atr1m / highestPrice else 0.004
         } else {
-            max(0.0025, position.slPctAtEntry / 1.5)
+            max(0.0025, safeSlAtEntry / 1.5)
         }
 
         val gMax = max(0.0, (highestPrice - position.avgEntryPrice) / position.avgEntryPrice)
@@ -286,13 +301,13 @@ object SpoofProofExit {
         val gainRatio = if (position.avgEntryPrice > 0.0) {
             (fairPrice - position.avgEntryPrice) / position.avgEntryPrice
         } else 0.0
-        val aboveBreakeven = breakevenLocked || gainRatio >= 0.0002 - 1e-9
+        val aboveBreakeven = breakevenLocked || gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9
 
         var waveHighProfitFloorRatio = position.waveHighProfitFloorRatio ?: 0.0
         if (breakevenLocked) {
             waveHighProfitFloorRatio = max(waveHighProfitFloorRatio, max(0.0004, stageFloorRatio))
         } else if (holdDurationMs >= SpoofProofConstants.MAX_HOLD_HORIZON_MS && aboveBreakeven) {
-            waveHighProfitFloorRatio = max(waveHighProfitFloorRatio, 0.0001)
+            waveHighProfitFloorRatio = max(waveHighProfitFloorRatio, SpoofProofConstants.EXIT_FEE_GUARD_RATIO)
         }
 
         val trailScale = when {
@@ -309,6 +324,12 @@ object SpoofProofExit {
             max(position.avgEntryPrice * (1.0 + waveHighProfitFloorRatio), chandelierStop)
         } else {
             stageStopPrice
+        }
+        val minGuardFloor = position.avgEntryPrice * (1.0 + SpoofProofConstants.EXIT_FEE_GUARD_RATIO)
+        val guardedEffectiveStop = if (breakevenLocked || waveHighProfitFloorRatio > 0.0) {
+            max(effectiveStop, minGuardFloor)
+        } else {
+            effectiveStop
         }
 
         // 1. Portfolio Circuit Breaker -> Stage 2 Collar IOC
@@ -334,9 +355,8 @@ object SpoofProofExit {
         // 2. Dwarf Partial-Fill Fast-Recycle
         val dwarfFloorUsdt = max(5.0, if (minNotionalUsdt.isFinite()) minNotionalUsdt else 5.0)
         val isDwarfStub = position.totalCostUsdt > 0.0 && position.totalCostUsdt < dwarfFloorUsdt - 1e-6
-        if (isDwarfStub && holdDurationMs >= 20_000L && gainRatio >= 0.0002 - 1e-9) {
+        if (isDwarfStub && holdDurationMs >= 20_000L && gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9) {
             val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
-            val dwarfFloorPrice = position.avgEntryPrice * 1.0002
             out.action = ExitAction.STAGE_1_MAKER_ESCAPE
             out.updatedPosition = position.copy(
                 highestPrice = highestPrice,
@@ -348,7 +368,7 @@ object SpoofProofExit {
                 slBreachStartedAtMs = null,
                 exitStageStartedAtMs = stageStartedAt,
             )
-            out.stopPrice = max(effectiveStop, dwarfFloorPrice)
+            out.stopPrice = max(guardedEffectiveStop, minGuardFloor)
             out.catastropheTriggered = false
             out.exitUrgency = ExitUrgency.PROFIT_TAKE
             out.exitStageLabel = "Dwarf Recycle"
@@ -391,9 +411,9 @@ object SpoofProofExit {
             }
             out.action = ExitAction.STAGE_1_MAKER_ESCAPE
             out.updatedPosition = updatedTimeStopPos
-            out.stopPrice = effectiveStop
+            out.stopPrice = guardedEffectiveStop
             out.catastropheTriggered = false
-            out.exitUrgency = if (gainRatio >= 0.0002 - 1e-9) ExitUrgency.PROFIT_TAKE else ExitUrgency.TIME_STOP
+            out.exitUrgency = if (gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9) ExitUrgency.PROFIT_TAKE else ExitUrgency.TIME_STOP
             out.exitStageLabel = timeStopLabel
             out.reason = "MAX_HOLD_TIME_STOP"
             return
@@ -403,7 +423,7 @@ object SpoofProofExit {
         if (!isDwarfStub &&
             !breakevenLocked &&
             holdDurationMs >= 4_500L &&
-            gainRatio >= 0.0002 - 1e-9 &&
+            gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9 &&
             gainRatio <= 0.0008 &&
             ofiEma <= 0.05 &&
             competingLeaderDominant &&
@@ -422,7 +442,7 @@ object SpoofProofExit {
                 slBreachStartedAtMs = null,
                 exitStageStartedAtMs = stageStartedAt,
             )
-            out.stopPrice = max(effectiveStop, position.avgEntryPrice * 1.0002)
+            out.stopPrice = max(guardedEffectiveStop, minGuardFloor)
             out.catastropheTriggered = false
             out.exitUrgency = ExitUrgency.PROFIT_TAKE
             out.exitStageLabel = "Opp Rotate"
@@ -460,9 +480,13 @@ object SpoofProofExit {
             return
         }
 
-        // 6. Peak Pullback Exit
+        // 6. Peak Pullback Exit (guarded by >= 3.5s min hold & +2.5 bps floor)
         val peakPullbackThreshold = max(0.00035, 0.40 * gMax)
-        if (gMax >= 0.0006 - 1e-9 && fairPrice <= highestPrice * (1.0 - peakPullbackThreshold)) {
+        if (holdDurationMs >= SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS &&
+            gMax >= 0.0006 - 1e-9 &&
+            fairPrice >= minGuardFloor - 1e-9 &&
+            fairPrice <= highestPrice * (1.0 - peakPullbackThreshold)
+        ) {
             val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
             out.action = ExitAction.STAGE_1_MAKER_ESCAPE
             out.updatedPosition = position.copy(
@@ -475,7 +499,7 @@ object SpoofProofExit {
                 slBreachStartedAtMs = null,
                 exitStageStartedAtMs = stageStartedAt,
             )
-            out.stopPrice = effectiveStop
+            out.stopPrice = max(guardedEffectiveStop, minGuardFloor)
             out.catastropheTriggered = false
             out.exitUrgency = ExitUrgency.PROFIT_TAKE
             out.exitStageLabel = "Peak Pullback"
@@ -483,8 +507,27 @@ object SpoofProofExit {
             return
         }
 
-        // 7. Unified Convergent Stop & Hard Profit-Floor Exit
-        if (fairPrice <= effectiveStop) {
+        // 7. Unified Convergent Stop & Hard Profit-Floor Exit (guarded by >= 3.5s min hold)
+        if (fairPrice <= guardedEffectiveStop) {
+            if (holdDurationMs < SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS) {
+                out.action = ExitAction.HOLD
+                out.updatedPosition = position.copy(
+                    highestPrice = highestPrice,
+                    breakevenLocked = breakevenLocked,
+                    entryAtrBps = entryAtrBpsVal,
+                    maxAdverseExcursionBps = maxAdverseExcursionBps,
+                    waveHighProfitFloorRatio = waveHighProfitFloorRatio,
+                    exitStageLabel = exitStageLabel,
+                    slBreachStartedAtMs = null,
+                )
+                out.stopPrice = guardedEffectiveStop
+                out.catastropheTriggered = false
+                out.exitUrgency = null
+                out.exitStageLabel = exitStageLabel
+                out.reason = null
+                return
+            }
+
             val breachStartedAt = position.slBreachStartedAtMs ?: nowMs
             val breachDurationMs = max(0L, nowMs - breachStartedAt)
             val persistentOrInstant = breakevenLocked ||
@@ -502,7 +545,7 @@ object SpoofProofExit {
                     exitStageLabel = exitStageLabel,
                     slBreachStartedAtMs = breachStartedAt,
                 )
-                out.stopPrice = effectiveStop
+                out.stopPrice = guardedEffectiveStop
                 out.catastropheTriggered = false
                 out.exitUrgency = null
                 out.exitStageLabel = exitStageLabel
@@ -534,7 +577,7 @@ object SpoofProofExit {
                 slBreachStartedAtMs = breachStartedAt,
                 exitStageStartedAtMs = stageStartedAt,
             )
-            out.stopPrice = effectiveStop
+            out.stopPrice = guardedEffectiveStop
             out.catastropheTriggered = false
             out.exitUrgency = exitUrgency
             out.exitStageLabel = exitStageLabel
@@ -596,12 +639,16 @@ object SpoofProofExit {
         scoreGapToLeader: Double = 0.0,
         minNotionalUsdt: Double = 5.0,
     ): SpoofProofStopEvaluation {
-        if (!fairPrice.isFinite() || fairPrice <= 0.0) {
+        if (!fairPrice.isFinite() || fairPrice <= 0.0 ||
+            !position.avgEntryPrice.isFinite() || position.avgEntryPrice <= 0.0
+        ) {
+            val safeEntry = if (position.avgEntryPrice.isFinite() && position.avgEntryPrice > 0.0) position.avgEntryPrice else 1.0
             val wFloor = position.waveHighProfitFloorRatio
-            val safeFloor = if (wFloor != null && wFloor > 0.0) {
-                position.avgEntryPrice * (1.0 + wFloor)
+            val safeFloor = if (wFloor != null && wFloor.isFinite() && wFloor > 0.0) {
+                safeEntry * (1.0 + wFloor)
             } else {
-                position.avgEntryPrice * (1.0 - clip(if (position.slPctAtEntry > 0.0) position.slPctAtEntry else 0.0024, 0.0020, 0.0028))
+                val sl = if (position.slPctAtEntry.isFinite() && position.slPctAtEntry > 0.0) position.slPctAtEntry else 0.0024
+                safeEntry * (1.0 - clip(sl, 0.0020, 0.0028))
             }
             return SpoofProofStopEvaluation(
                 action = ExitAction.HOLD,
@@ -674,13 +721,13 @@ object SpoofProofExit {
         val gainRatio = if (position.avgEntryPrice > 0.0) {
             (fairPrice - position.avgEntryPrice) / position.avgEntryPrice
         } else 0.0
-        val aboveBreakeven = breakevenLocked || gainRatio >= 0.0002 - 1e-9
+        val aboveBreakeven = breakevenLocked || gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9
 
         var waveHighProfitFloorRatio = position.waveHighProfitFloorRatio ?: 0.0
         if (breakevenLocked) {
             waveHighProfitFloorRatio = max(waveHighProfitFloorRatio, max(0.0004, stageFloorRatio))
         } else if (holdDurationMs >= SpoofProofConstants.MAX_HOLD_HORIZON_MS && aboveBreakeven) {
-            waveHighProfitFloorRatio = max(waveHighProfitFloorRatio, 0.0001)
+            waveHighProfitFloorRatio = max(waveHighProfitFloorRatio, SpoofProofConstants.EXIT_FEE_GUARD_RATIO)
         }
 
         val trailScale = when {
@@ -697,6 +744,12 @@ object SpoofProofExit {
             max(position.avgEntryPrice * (1.0 + waveHighProfitFloorRatio), chandelierStop)
         } else {
             stageStopPrice
+        }
+        val minGuardFloor = position.avgEntryPrice * (1.0 + SpoofProofConstants.EXIT_FEE_GUARD_RATIO)
+        val guardedEffectiveStop = if (breakevenLocked || waveHighProfitFloorRatio > 0.0) {
+            max(effectiveStop, minGuardFloor)
+        } else {
+            effectiveStop
         }
 
         // 1. Portfolio Circuit Breaker -> Stage 2 Collar IOC
@@ -723,9 +776,8 @@ object SpoofProofExit {
         // 2. Dwarf Partial-Fill Fast-Recycle
         val dwarfFloorUsdt = max(5.0, if (minNotionalUsdt.isFinite()) minNotionalUsdt else 5.0)
         val isDwarfStub = position.totalCostUsdt > 0.0 && position.totalCostUsdt < dwarfFloorUsdt - 1e-6
-        if (isDwarfStub && holdDurationMs >= 20_000L && gainRatio >= 0.0002 - 1e-9) {
+        if (isDwarfStub && holdDurationMs >= 20_000L && gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9) {
             val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
-            val dwarfFloorPrice = position.avgEntryPrice * 1.0002
             return SpoofProofStopEvaluation(
                 action = ExitAction.STAGE_1_MAKER_ESCAPE,
                 updatedPosition = position.copy(
@@ -738,7 +790,7 @@ object SpoofProofExit {
                     slBreachStartedAtMs = null,
                     exitStageStartedAtMs = stageStartedAt,
                 ),
-                stopPrice = max(effectiveStop, dwarfFloorPrice),
+                stopPrice = max(guardedEffectiveStop, minGuardFloor),
                 catastropheTriggered = false,
                 exitUrgency = ExitUrgency.PROFIT_TAKE,
                 exitStageLabel = "Dwarf Recycle",
@@ -782,9 +834,9 @@ object SpoofProofExit {
             return SpoofProofStopEvaluation(
                 action = ExitAction.STAGE_1_MAKER_ESCAPE,
                 updatedPosition = updatedTimeStopPos,
-                stopPrice = effectiveStop,
+                stopPrice = guardedEffectiveStop,
                 catastropheTriggered = false,
-                exitUrgency = if (gainRatio >= 0.0002 - 1e-9) ExitUrgency.PROFIT_TAKE else ExitUrgency.TIME_STOP,
+                exitUrgency = if (gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9) ExitUrgency.PROFIT_TAKE else ExitUrgency.TIME_STOP,
                 exitStageLabel = timeStopLabel,
                 reason = "MAX_HOLD_TIME_STOP",
             )
@@ -794,7 +846,7 @@ object SpoofProofExit {
         if (!isDwarfStub &&
             !breakevenLocked &&
             holdDurationMs >= 4_500L &&
-            gainRatio >= 0.0002 - 1e-9 &&
+            gainRatio >= SpoofProofConstants.EXIT_FEE_GUARD_RATIO - 1e-9 &&
             gainRatio <= 0.0008 &&
             ofiEma <= 0.05 &&
             competingLeaderDominant &&
@@ -814,7 +866,7 @@ object SpoofProofExit {
                     slBreachStartedAtMs = null,
                     exitStageStartedAtMs = stageStartedAt,
                 ),
-                stopPrice = max(effectiveStop, position.avgEntryPrice * 1.0002),
+                stopPrice = max(guardedEffectiveStop, minGuardFloor),
                 catastropheTriggered = false,
                 exitUrgency = ExitUrgency.PROFIT_TAKE,
                 exitStageLabel = "Opp Rotate",
@@ -853,9 +905,13 @@ object SpoofProofExit {
             )
         }
 
-        // 6. Peak Pullback Exit
+        // 6. Peak Pullback Exit (guarded by >= 3.5s min hold & +2.5 bps floor)
         val peakPullbackThreshold = max(0.00035, 0.40 * gMax)
-        if (gMax >= 0.0006 - 1e-9 && fairPrice <= highestPrice * (1.0 - peakPullbackThreshold)) {
+        if (holdDurationMs >= SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS &&
+            gMax >= 0.0006 - 1e-9 &&
+            fairPrice >= minGuardFloor - 1e-9 &&
+            fairPrice <= highestPrice * (1.0 - peakPullbackThreshold)
+        ) {
             val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
             return SpoofProofStopEvaluation(
                 action = ExitAction.STAGE_1_MAKER_ESCAPE,
@@ -869,7 +925,7 @@ object SpoofProofExit {
                     slBreachStartedAtMs = null,
                     exitStageStartedAtMs = stageStartedAt,
                 ),
-                stopPrice = effectiveStop,
+                stopPrice = max(guardedEffectiveStop, minGuardFloor),
                 catastropheTriggered = false,
                 exitUrgency = ExitUrgency.PROFIT_TAKE,
                 exitStageLabel = "Peak Pullback",
@@ -877,8 +933,26 @@ object SpoofProofExit {
             )
         }
 
-        // 7. Unified Convergent Stop & Hard Profit-Floor Exit
-        if (fairPrice <= effectiveStop) {
+        // 7. Unified Convergent Stop & Hard Profit-Floor Exit (guarded by >= 3.5s min hold)
+        if (fairPrice <= guardedEffectiveStop) {
+            if (holdDurationMs < SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS) {
+                return SpoofProofStopEvaluation(
+                    action = ExitAction.HOLD,
+                    updatedPosition = position.copy(
+                        highestPrice = highestPrice,
+                        breakevenLocked = breakevenLocked,
+                        entryAtrBps = entryAtrBps,
+                        maxAdverseExcursionBps = maxAdverseExcursionBps,
+                        waveHighProfitFloorRatio = waveHighProfitFloorRatio,
+                        exitStageLabel = exitStageLabel,
+                        slBreachStartedAtMs = null,
+                    ),
+                    stopPrice = guardedEffectiveStop,
+                    catastropheTriggered = false,
+                    exitStageLabel = exitStageLabel,
+                )
+            }
+
             val breachStartedAt = position.slBreachStartedAtMs ?: nowMs
             val breachDurationMs = max(0L, nowMs - breachStartedAt)
             val persistentOrInstant = breakevenLocked ||
@@ -897,7 +971,7 @@ object SpoofProofExit {
                         exitStageLabel = exitStageLabel,
                         slBreachStartedAtMs = breachStartedAt,
                     ),
-                    stopPrice = effectiveStop,
+                    stopPrice = guardedEffectiveStop,
                     catastropheTriggered = false,
                     exitStageLabel = exitStageLabel,
                 )
@@ -928,7 +1002,7 @@ object SpoofProofExit {
                     slBreachStartedAtMs = breachStartedAt,
                     exitStageStartedAtMs = stageStartedAt,
                 ),
-                stopPrice = effectiveStop,
+                stopPrice = guardedEffectiveStop,
                 catastropheTriggered = false,
                 exitUrgency = exitUrgency,
                 exitStageLabel = exitStageLabel,

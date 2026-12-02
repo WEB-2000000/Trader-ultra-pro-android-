@@ -97,8 +97,10 @@ class Bar1mIndicatorBank(
         if (lastFinalizedBucketMs[idx] > 0L && bucket <= lastFinalizedBucketMs[idx]) {
             return getAtr1m(idx)
         }
-        val h = max(high, max(low, close))
-        val l = min(high, min(low, close))
+        val safeHigh = if (high.isFinite() && high > 0.0) high else close
+        val safeLow = if (low.isFinite() && low > 0.0) low else close
+        val h = max(safeHigh, max(safeLow, close))
+        val l = min(safeHigh, min(safeLow, close))
         finalizeBar(idx, h, l, close, bucket)
         currentBucketMs[idx] = bucket
         barHigh[idx] = h

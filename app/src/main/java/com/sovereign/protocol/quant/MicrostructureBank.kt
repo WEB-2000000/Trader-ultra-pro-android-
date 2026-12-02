@@ -30,11 +30,21 @@ class TimedWindowRingBank(
         var c = counts[slot]
         var h = heads[slot]
         if (c == capPerSlot) {
-            runningSums[slot] -= values[base + h]
             h = (h + 1) % capPerSlot
             heads[slot] = h
             c -= 1
             counts[slot] = c
+            val tail = (h + c) % capPerSlot
+            timestamps[base + tail] = timestampMs
+            values[base + tail] = value
+            counts[slot] = c + 1
+            // Exact resync on full wrap eliminates floating-point accumulation drift
+            var exactSum = 0.0
+            for (k in 0..c) {
+                exactSum += values[base + ((h + k) % capPerSlot)]
+            }
+            runningSums[slot] = exactSum
+            return
         }
         val tail = (h + c) % capPerSlot
         timestamps[base + tail] = timestampMs
@@ -59,7 +69,7 @@ class TimedWindowRingBank(
         }
         heads[slot] = h
         counts[slot] = c
-        if (c == 0 || sum <= 0.0) {
+        if (c == 0 || !sum.isFinite() || sum <= 0.0) {
             runningSums[slot] = 0.0
             return 0.0
         }
@@ -111,24 +121,37 @@ class StoikovMicroPriceBank(
         ask2Price: Double,
         ask2Qty: Double,
     ) {
+        if (idx !in 0 until count ||
+            !bid1Price.isFinite() || bid1Price <= 0.0 ||
+            !ask1Price.isFinite() || ask1Price < bid1Price ||
+            !bid1Qty.isFinite() || bid1Qty < 0.0 ||
+            !ask1Qty.isFinite() || ask1Qty < 0.0
+        ) {
+            return
+        }
+        val b2P = if (bid2Price.isFinite() && bid2Price > 0.0) bid2Price else 0.0
+        val b2Q = if (bid2Qty.isFinite() && bid2Qty > 0.0) bid2Qty else 0.0
+        val a2P = if (ask2Price.isFinite() && ask2Price > 0.0) ask2Price else 0.0
+        val a2Q = if (ask2Qty.isFinite() && ask2Qty > 0.0) ask2Qty else 0.0
+
         val mid = 0.5 * (bid1Price + ask1Price)
         val spr = ask1Price - bid1Price
         val sprRatio = if (mid > 0.0) spr / mid else 0.0
 
         val maxDist = 3.0 * spr
         var w2B = 0.0
-        if (bid2Price > 0.0 && bid2Qty > 0.0 && bid1Price - bid2Price <= maxDist + EPS) {
+        if (b2P > 0.0 && b2Q > 0.0 && bid1Price - b2P <= maxDist + EPS) {
             val distRatio = if (maxDist > 0.0) clip((bid1Price - bid2Price) / maxDist, 0.0, 1.0) else 0.0
             w2B = 0.45 - 0.15 * distRatio
         }
         var w2A = 0.0
-        if (ask2Price > 0.0 && ask2Qty > 0.0 && ask2Price - ask1Price <= maxDist + EPS) {
-            val distRatio = if (maxDist > 0.0) clip((ask2Price - ask1Price) / maxDist, 0.0, 1.0) else 0.0
+        if (a2P > 0.0 && a2Q > 0.0 && a2P - ask1Price <= maxDist + EPS) {
+            val distRatio = if (maxDist > 0.0) clip((a2P - ask1Price) / maxDist, 0.0, 1.0) else 0.0
             w2A = 0.45 - 0.15 * distRatio
         }
 
-        val qBidEff = bid1Qty + w2B * bid2Qty
-        val qAskEff = ask1Qty + w2A * ask2Qty
+        val qBidEff = bid1Qty + w2B * b2Q
+        val qAskEff = ask1Qty + w2A * a2Q
         val imb12 = qBidEff / (qBidEff + qAskEff + EPS)
 
         var instDb = 0.0
@@ -264,6 +287,16 @@ class OfiAndSpoofBank(
         w2Bid: Double,
         w2Ask: Double,
     ) {
+        if (idx !in 0 until count ||
+            !bid1Price.isFinite() || bid1Price <= 0.0 ||
+            !ask1Price.isFinite() || ask1Price < bid1Price ||
+            !bid1Qty.isFinite() || bid1Qty < 0.0 ||
+            !ask1Qty.isFinite() || ask1Qty < 0.0
+        ) {
+            return
+        }
+        val b2Q = if (bid2Qty.isFinite() && bid2Qty > 0.0) bid2Qty else 0.0
+        val a2Q = if (ask2Qty.isFinite() && ask2Qty > 0.0) ask2Qty else 0.0
         val instantDepth = 0.5 * (bid1Qty + ask1Qty)
         val prevAvgDepth = avgDepth[idx]
         val nextAvgDepth = if (prevAvgDepth <= 0.0) {
@@ -273,7 +306,7 @@ class OfiAndSpoofBank(
         }
         avgDepth[idx] = nextAvgDepth
 
-        val instantL12Depth = 0.5 * (bid1Qty + bid2Qty + ask1Qty + ask2Qty)
+        val instantL12Depth = 0.5 * (bid1Qty + b2Q + ask1Qty + a2Q)
         slowAvgDepthQty[idx] = if (slowAvgDepthQty[idx] <= 0.0) instantDepth else 0.05 * instantDepth + 0.95 * slowAvgDepthQty[idx]
         slowAvgL12DepthQty[idx] = if (slowAvgL12DepthQty[idx] <= 0.0) instantL12Depth else 0.05 * instantL12Depth + 0.95 * slowAvgL12DepthQty[idx]
 
@@ -470,7 +503,7 @@ class OfiAndSpoofBank(
     }
 
     private fun fastTanhMicro(x: Double): Double {
-        if (x == 0.0) return 0.0
+        if (x.isNaN() || x == 0.0) return 0.0
         if (x >= 4.97) return 1.0
         if (x <= -4.97) return -1.0
         if (x > 3.2) {
@@ -664,15 +697,23 @@ class KalmanVelocityBank(
         val k0 = pp00 / (s + EPS)
         val k1 = pp10 / (s + EPS)
 
-        logPrice[slot] = pPred + k0 * r
+        val nextLogP = pPred + k0 * r
         val nextV = vPred + k1 * r
+        val nextP00 = max(1e-12, (1.0 - k0) * pp00)
+        val nextP01 = (1.0 - k0) * pp01
+        val nextP10 = pp10 - k1 * pp00
+        val nextP11 = max(1e-12, pp11 - k1 * pp01)
+        if (!nextLogP.isFinite() || !nextV.isFinite() || !nextP00.isFinite() || !nextP11.isFinite()) {
+            return
+        }
+
+        logPrice[slot] = nextLogP
         velocityDelta[slot] = nextV - curV
         velocity[slot] = nextV
 
-        p00[slot] = max(1e-12, (1.0 - k0) * pp00)
-        p01[slot] = (1.0 - k0) * pp01
-        p10[slot] = pp10 - k1 * pp00
-        val nextP11 = max(1e-12, pp11 - k1 * pp01)
+        p00[slot] = nextP00
+        p01[slot] = nextP01
+        p10[slot] = nextP10
         p11[slot] = nextP11
         velocityZ[slot] = nextV / (sqrt(nextP11) + EPS)
 

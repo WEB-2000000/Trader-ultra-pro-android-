@@ -220,6 +220,7 @@ object KellyMath {
 
         if (eq < 10.0 ||
             !freeUsdt.isFinite() || freeUsdt <= 0.0 ||
+            !openCryptoExposureUsdt.isFinite() || openCryptoExposureUsdt < 0.0 ||
             !currentPositionValueUsdt.isFinite() || currentPositionValueUsdt < 0.0 ||
             !slPct.isFinite() || slPct <= 0.0 ||
             currentPositionValueUsdt >= floorNotional - 1e-9
@@ -232,7 +233,10 @@ object KellyMath {
         val wLow = max(0.60, wBase - 0.05)
         val wHigh = min(0.98, wBase + 0.05)
 
-        val toxEff = clip(max(compositeToxicity, max(spoofScore, liquidityVacuum)), 0.0, 0.85)
+        val safeCompTox = if (compositeToxicity.isFinite()) compositeToxicity else 0.0
+        val safeSpoof = if (spoofScore.isFinite()) spoofScore else 0.0
+        val safeLiqVac = if (liquidityVacuum.isFinite()) liquidityVacuum else 0.0
+        val toxEff = clip(max(safeCompTox, max(safeSpoof, safeLiqVac)), 0.0, 0.85)
         val sVal = if (continuumScore.isFinite()) continuumScore else 0.26
         val wAlloc = if (eq < 25.0) {
             clip(0.95 + 0.03 * clip((sVal - 0.26) / 0.30, 0.0, 1.0) * (1.0 - toxEff), 0.95, 0.98)
@@ -264,7 +268,7 @@ object KellyMath {
         )
         val remainingExposureCap = max(0.0, exposureCapRatio * eq - openCryptoExposureUsdt)
         val delta = min(targetTotalNotional - currentPositionValueUsdt, min(freeUsdt, remainingExposureCap))
-        val approved = delta >= minNotional - 1e-9 && cBind >= 1.5 * minNotional * slPct
+        val approved = delta.isFinite() && delta >= minNotional - 1e-9 && cBind >= 1.5 * minNotional * slPct
 
         return TopUpCompletionResult(
             approved = approved,
@@ -275,7 +279,7 @@ object KellyMath {
     }
 
     private fun fastTanhKelly(x: Double): Double {
-        if (x == 0.0) return 0.0
+        if (x.isNaN() || x == 0.0) return 0.0
         if (x >= 4.97) return 1.0
         if (x <= -4.97) return -1.0
         if (x > 3.2) {
@@ -292,6 +296,41 @@ object KellyMath {
         return num / den
     }
 
+    fun computeRollingEdgeBoost(closedTrades: List<ClosedTradeStat>): Double {
+        if (closedTrades.isEmpty()) return 0.0
+        var counted = 0
+        var wins15 = 0
+        var winSum15 = 0.0
+        var lossSum15 = 0.0
+        var i = closedTrades.size - 1
+        while (i >= 0 && counted < 15) {
+            val r = closedTrades[i].pnlRatio
+            if (r.isFinite() && abs(r) >= KellyConstants.BREAKEVEN_DUST_THRESHOLD_RATIO) {
+                counted++
+                if (r > 0.0) {
+                    wins15++
+                    winSum15 += r
+                } else {
+                    lossSum15 += abs(r)
+                }
+            }
+            i--
+        }
+        if (counted < 5) return 0.0
+        val winRate15 = wins15.toDouble() / counted.toDouble()
+        val profitFactor15 = when {
+            lossSum15 > 1e-9 -> winSum15 / lossSum15
+            winSum15 > 0.0 -> 10.0
+            else -> 0.0
+        }
+        if (winRate15 >= 0.60 && profitFactor15 > 1.40) {
+            return 0.25 *
+                clip((winRate15 - 0.55) / 0.30, 0.0, 1.0) *
+                clip((profitFactor15 - 1.2) / 1.5, 0.0, 1.0)
+        }
+        return 0.0
+    }
+
     fun computeDualHorizonControlInto(
         equityUsdt: Double,
         peakEquityUsdt: Double,
@@ -302,6 +341,7 @@ object KellyMath {
         maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RATIO,
         closedTrades: List<ClosedTradeStat> = emptyList(),
         out: MutableDualHorizonControlResult,
+        rollEdgeBoostOverride: Double = Double.NaN,
     ): MutableDualHorizonControlResult {
         val equity = if (equityUsdt.isFinite()) max(0.0, equityUsdt) else 0.0
         val peak = if (peakEquityUsdt.isFinite()) max(equity, peakEquityUsdt) else equity
@@ -318,39 +358,10 @@ object KellyMath {
         val tauLock = fastTanhKelly(lockCushionUsdt / max(0.015 * equity, 1e-9))
         val streakDamping = if (streak == 0) 1.0 else exp(-0.25 * streak)
 
-        var rollEdgeBoost = 0.0
-        if (closedTrades.isNotEmpty()) {
-            var counted = 0
-            var wins15 = 0
-            var winSum15 = 0.0
-            var lossSum15 = 0.0
-            var i = closedTrades.size - 1
-            while (i >= 0 && counted < 15) {
-                val r = closedTrades[i].pnlRatio
-                if (r.isFinite() && abs(r) >= KellyConstants.BREAKEVEN_DUST_THRESHOLD_RATIO) {
-                    counted++
-                    if (r > 0.0) {
-                        wins15++
-                        winSum15 += r
-                    } else {
-                        lossSum15 += abs(r)
-                    }
-                }
-                i--
-            }
-            if (counted >= 5) {
-                val winRate15 = wins15.toDouble() / counted.toDouble()
-                val profitFactor15 = when {
-                    lossSum15 > 1e-9 -> winSum15 / lossSum15
-                    winSum15 > 0.0 -> 10.0
-                    else -> 0.0
-                }
-                if (winRate15 >= 0.60 && profitFactor15 > 1.40) {
-                    rollEdgeBoost = 0.25 *
-                        clip((winRate15 - 0.55) / 0.30, 0.0, 1.0) *
-                        clip((profitFactor15 - 1.2) / 1.5, 0.0, 1.0)
-                }
-            }
+        val rollEdgeBoost = if (rollEdgeBoostOverride.isFinite()) {
+            rollEdgeBoostOverride
+        } else {
+            computeRollingEdgeBoost(closedTrades)
         }
 
         val baseVelocity = if (normalizedLockRatio > 1.0 && unc < 0.6666666666666666 && edge > -1.0) {
@@ -497,6 +508,28 @@ object KellyMath {
 
 class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RATIO) {
     private val dualScratch = MutableDualHorizonControlResult()
+    private var cachedTradesRef: List<ClosedTradeStat>? = null
+    private var cachedTradesSize: Int = -1
+    private var cachedLastTradeTs: Long = Long.MIN_VALUE
+    private var cachedBayesianStats: BayesianKellyStats? = null
+    private var cachedRollEdgeBoost: Double = 0.0
+
+    private fun ensureStatsCached(closedTrades: List<ClosedTradeStat>): BayesianKellyStats {
+        val sz = closedTrades.size
+        val lastTs = if (sz > 0) closedTrades[sz - 1].timestampMs else 0L
+        val existing = cachedBayesianStats
+        if (existing != null && cachedTradesRef === closedTrades && cachedTradesSize == sz && cachedLastTradeTs == lastTs) {
+            return existing
+        }
+        val computedStats = KellyMath.computeBayesianKellyStats(closedTrades)
+        val computedRoll = KellyMath.computeRollingEdgeBoost(closedTrades)
+        cachedTradesRef = closedTrades
+        cachedTradesSize = sz
+        cachedLastTradeTs = lastTs
+        cachedBayesianStats = computedStats
+        cachedRollEdgeBoost = computedRoll
+        return computedStats
+    }
 
     fun computeDrawdownRatio(totalEquityUsdt: Double, peakEquityUsdt: Double): Double {
         if (!totalEquityUsdt.isFinite() || !peakEquityUsdt.isFinite() || peakEquityUsdt <= 0.0) return 0.0
@@ -531,12 +564,14 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         liquidityVacuum: Double = 0.0,
         harvestModeActive: Boolean = false,
     ): KellySizingResult {
-        val stats = KellyMath.computeBayesianKellyStats(closedTrades)
+        val stats = ensureStatsCached(closedTrades)
+        val cachedRoll = cachedRollEdgeBoost
         val cappedKelly = stats.cappedKellyFraction
         val drawdownRatio = computeDrawdownRatio(equityUsdt, peakEquityUsdt)
 
         if (!equityUsdt.isFinite() || equityUsdt <= 0.0 ||
             !freeUsdt.isFinite() || freeUsdt < 0.0 ||
+            !openCryptoExposureUsdt.isFinite() || openCryptoExposureUsdt < 0.0 ||
             !slPct.isFinite() || slPct <= 0.0
         ) {
             return KellySizingResult(
@@ -609,6 +644,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                 maxDrawdownRatio = maxDrawdownRatio,
                 closedTrades = closedTrades,
                 out = dualScratch,
+                rollEdgeBoostOverride = cachedRoll,
             )
         } else null
 
@@ -634,7 +670,10 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         val wBase = 0.98 - (0.98 - 0.70) * uWealth.pow(1.4)
         val wLow = max(0.60, wBase - 0.05)
         val wHigh = min(0.98, wBase + 0.05)
-        val toxEff = clip(max(compositeToxicity, max(spoofScore, liquidityVacuum)), 0.0, 0.85)
+        val safeCompTox = if (compositeToxicity.isFinite()) compositeToxicity else 0.0
+        val safeSpoof = if (spoofScore.isFinite()) spoofScore else 0.0
+        val safeLiqVac = if (liquidityVacuum.isFinite()) liquidityVacuum else 0.0
+        val toxEff = clip(max(safeCompTox, max(safeSpoof, safeLiqVac)), 0.0, 0.85)
         val sVal = if (continuumScore.isFinite()) continuumScore else 0.26
         val wAlloc = clip(wLow + (wHigh - wLow) * clip((sVal - 0.26) / 0.30, 0.0, 1.0) * (1.0 - toxEff), wLow, wHigh)
 

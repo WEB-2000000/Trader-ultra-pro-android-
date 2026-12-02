@@ -193,7 +193,7 @@ static void test_bugs_abc_and_protobuf_batch() {
     }
     assert(std::isfinite(k.state().vpin[4]) && k.state().vpin[4] < 0.85f);
     assert(std::isfinite(k.state().ou_mean_x[4]));
-    assert(k.state().regime_code[4] != REGIME_TOXIC_AVALANCHE);
+    assert(k.state().regime[4] != REGIME_TOXIC_AVALANCHE);
     assert(k.state().exec_bid_px[4] <= k.state().best_bid[4] + 1e-12);
 
     // Protobuf v3 channel: "spot@public.aggre.deals.v3.api.pb@100ms@SOLUSDT" with 2 deals in tag 314->1
@@ -253,9 +253,151 @@ static void test_bugs_abc_and_protobuf_batch() {
     assert(AsciiFeedParser::scan(pb, p, pf));
     assert(pf.type == MSG_MEXC_DEAL && pf.sym == 2);
     assert(pf.deal_count == 2);
-    assert(std::fabs(pf.deal_prices[0] - 182.50) < 1e-6 && pf.deal_is_buy[0] == 1);
-    assert(std::fabs(pf.deal_prices[1] - 182.48) < 1e-6 && pf.deal_is_buy[1] == 0);
+    assert(std::fabs(pf.deal_px[0] - 182.50) < 1e-6 && pf.deal_is_buy[0] == 1);
+    assert(std::fabs(pf.deal_px[1] - 182.48) < 1e-6 && pf.deal_is_buy[1] == 0);
     std::printf("[PASS] Bugs A/B/C Fixes, Adaptive VPIN, Centered OU & Protobuf 314 Multi-Deal Batch\n");
+}
+
+static void test_anti_whipsaw_and_off_hot_path_snapshot_p99() {
+    UnifiedKernel k(10.0);
+    for (int i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+    }
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.on_binance_book(2, 100.00, 20.0, 100.02, 20.0, t);
+    assert(k.simulate_fill(2, true, 100.00, 0.08, t));
+
+    // Held < 3.5s (1.5s): even if toxic/underwater, Maker Sell must stay >= entry * (1 + 2.5e-4) (+2.5 bps floor)
+    k.mutable_state().p_hat_tox[2] = 0.90f;
+    const int32_t act_early = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 1'500'000'000LL, false);
+    assert(act_early == ACTION_PLACE_MAKER_SELL || act_early == ACTION_MODIFY_MAKER_SELL);
+    const double min_guard_ask = std::ceil((100.00 * (1.0 + EXIT_FEE_GUARD_RATIO)) / 0.01) * 0.01;
+    assert(k.state().exec_ask_px[2] >= min_guard_ask - 1e-9);
+
+    // Held >= 3.5s (3.6s): p_hat_tox > p_cut may now ratchet down to maker_safe_ask
+    const int32_t act_after = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 3'600'000'000LL, false);
+    assert(act_after == ACTION_MODIFY_MAKER_SELL);
+    assert(k.state().exec_ask_px[2] < min_guard_ask - 1e-6);
+
+    // 3% CB bypasses < 3.5s min hold immediately
+    UnifiedKernel k_cb(10.0);
+    k_cb.set_symbol_rules(2, 0.01, 0.01, 5.0);
+    assert(k_cb.simulate_fill(2, true, 100.00, 0.08, t));
+    const int32_t cb_act = k_cb.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 500'000'000LL, false);
+    assert(cb_act == ACTION_COLLAR_IOC_EXIT);
+    assert(k_cb.state().circuit_breaker_triggered == 1);
+
+    // Off-hot-path snapshot cadence P99 benchmark (< 300 us P99)
+    k.mutable_state().hot_hist.reset();
+    k.mutable_state().snap_hist.reset();
+    for (int i = 0; i < 20'000; ++i) {
+        t += 5'000'000LL;
+        k.on_binance_book(2, 100.00 + (i & 1) * 0.01, 20.0, 100.02 + (i & 1) * 0.01, 20.0, t);
+        k.on_tick(2, 99.99 + (i & 1) * 0.01, 20.0, 100.01 + (i & 1) * 0.01, 20.0, t + 1'000'000LL, false);
+        if ((i % 50) == 0) {
+            k.run_snapshot_slice(t + 2'000'000LL);
+        }
+    }
+    const double hot_p99 = k.state().hot_hist.p99_us();
+    const double snap_p99 = k.state().snap_hist.p99_us();
+    std::printf("[BENCH] Anti-whipsaw & Off-Hot-Path: hot_p99=%.3f us, snap_p99=%.3f us\n", hot_p99, snap_p99);
+    assert(hot_p99 < 8.0);
+    assert(snap_p99 < 300.0);
+    std::printf("[PASS] Anti-Whipsaw 3.5s/+2.5bps Guard, 3%% CB Bypass & <300us P99\n");
+}
+
+static void test_parser_nan_inf_and_decimal_overflow_shield() {
+    ParsedFrame pf{};
+    const char* nan_json = R"({"stream":"btcusdt@bookTicker","data":{"s":"BTCUSDT","b":"NaN","B":"1.0","a":"65000.0","A":"1.0"}})";
+    assert(!AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(nan_json), static_cast<int32_t>(std::strlen(nan_json)), pf));
+
+    const char* inf_json = R"({"channel":"spot@public.bookTicker.v3.api@ETHUSDT","s":"ETHUSDT","d":{"b":"Infinity","B":"1.0","a":"3200.0","A":"1.0"}})";
+    assert(!AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(inf_json), static_cast<int32_t>(std::strlen(inf_json)), pf));
+
+    // Oversized decimal string (>18 fractional digits) must parse cleanly without uint64 overflow
+    const char* long_dec = R"({"stream":"solusdt@bookTicker","data":{"s":"SOLUSDT","b":"182.123456789012345678901","B":"12.5","a":"182.223456789012345678901","A":"8.5"}})";
+    assert(AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(long_dec), static_cast<int32_t>(std::strlen(long_dec)), pf));
+    assert(pf.sym == 2);
+    assert(std::isfinite(pf.bid_px) && std::fabs(pf.bid_px - 182.123456789) < 1e-6);
+    assert(std::isfinite(pf.ask_px) && std::fabs(pf.ask_px - 182.223456789) < 1e-6);
+    std::printf("[PASS] AsciiFeedParser NaN/Inf Rejection & Long-Mantissa Safe Parsing\n");
+}
+
+static void test_ghost_order_nonce_fsm_and_partial_fill_conservation() {
+    UnifiedKernel k(10.0);
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.set_symbol_rules(2, 0.01, 0.01, 5.0);
+
+    // Register resting BUY bid nonce=10 with total 0.08 SOL @ $100.00 ($8.00)
+    k.mutable_state().bid_order_nonce[2] = 10ULL;
+    assert(k.reconcile_order_state(2, true, 10ULL, ORDER_OPEN, 100.00, 0.0, 0.08, t));
+    assert(k.state().bid_order_state[2] == ORDER_OPEN);
+
+    // 50% partial fill (0.04 SOL @ $100.00) keeps state ORDER_PARTIALLY_FILLED and remaining qty = 0.04
+    assert(k.simulate_fill(2, true, 100.00, 0.04, t + 1'000'000LL));
+    assert(k.state().bid_order_state[2] == ORDER_PARTIALLY_FILLED);
+    assert(std::fabs(k.state().own_bid_qty[2] - 0.04) < 1e-9);
+    assert(k.state().conservation_delta() < 0.001);
+
+    // Stale async exchange callback carrying nonce=9 must be rejected when active nonce is 10
+    assert(!k.reconcile_order_state(2, true, 9ULL, ORDER_EVICTED, 100.00, 0.04, 0.08, t + 2'000'000LL));
+    assert(k.state().bid_order_state[2] == ORDER_PARTIALLY_FILLED);
+
+    // Transition to ORDER_PENDING_CANCEL then evict with matching nonce=10
+    assert(k.reconcile_order_state(2, true, 10ULL, ORDER_PENDING_CANCEL, 100.00, 0.04, 0.08, t + 3'000'000LL));
+    assert(k.state().bid_order_state[2] == ORDER_PENDING_CANCEL);
+    assert(k.reconcile_order_state(2, true, 10ULL, ORDER_EVICTED, 100.00, 0.04, 0.08, t + 4'000'000LL));
+    assert(k.state().bid_order_state[2] == ORDER_EVICTED);
+    assert(k.state().bid_order_nonce[2] != 10ULL); // Nonce rotates on eviction
+    assert(k.state().conservation_delta() < 0.001);
+    std::printf("[PASS] Ghost Order Nonce FSM & 50%% Partial Fill 4-Bucket Conservation\n");
+}
+
+static void test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers() {
+    // 1. Single-pass JSON parser: Binance @aggTrade & MEXC deals
+    ParsedFrame pf{};
+    const char* bn_trade = R"({"stream":"solusdt@aggTrade","data":{"e":"aggTrade","E":1700000001000,"s":"SOLUSDT","p":"182.55","q":"1.25","T":1700000001001,"m":true}})";
+    assert(AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(bn_trade), static_cast<int32_t>(std::strlen(bn_trade)), pf));
+    assert(pf.type == MSG_BINANCE_AGG_TRADE && pf.sym == 2);
+    assert(std::fabs(pf.trade_px - 182.55) < 1e-6 && std::fabs(pf.trade_qty - 1.25) < 1e-6);
+    assert(!pf.is_buy_aggressor);
+
+    const char* mx_deal = R"({"channel":"spot@public.deals.v3.api@SOLUSDT","s":"SOLUSDT","d":{"deals":[{"p":"182.50","v":"0.80","S":1,"t":1700000002000}]}})";
+    assert(AsciiFeedParser::scan(reinterpret_cast<const uint8_t*>(mx_deal), static_cast<int32_t>(std::strlen(mx_deal)), pf));
+    assert(pf.type == MSG_MEXC_DEAL && pf.sym == 2);
+    assert(pf.deal_count == 1 && pf.deal_is_buy[0] == 1);
+    assert(std::fabs(pf.trade_px - 182.50) < 1e-6 && std::fabs(pf.trade_qty - 0.80) < 1e-6);
+
+    // 2. Competitive BBO quoting under REGIME_BENIGN + MIN_TOXIC_CANCEL_HOLD_NS protection against transient trending_defense
+    UnifiedKernel k(10.0);
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+    }
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.on_binance_book(2, 100.01, 20.0, 100.03, 20.0, t);
+    const int32_t place_act = k.on_tick(2, 100.00, 20.0, 100.04, 20.0, t + 1'000'000LL, false);
+    assert(place_act == ACTION_PLACE_MAKER_BUY);
+    assert(std::fabs(k.state().exec_bid_px[2] - 100.00) < 1e-9);
+    assert(k.state().last_micro_ns > 0ULL || k.state().last_risk_ns > 0ULL || k.state().last_exec_ns > 0ULL);
+
+    // Inject transient trending_defense before 1.2s MIN_TOXIC_CANCEL_HOLD_NS elapses -> resting bid MUST be preserved
+    k.mutable_state().trending_defense[2] = 1;
+    const int32_t early_td_act = k.on_tick(2, 100.00, 20.0, 100.04, 20.0, t + 400'000'000LL, false);
+    assert(early_td_act != ACTION_CANCEL_BUY);
+    assert(k.state().active_bid_px[2] > 0.0);
+
+    // After MIN_TOXIC_CANCEL_HOLD_NS (1.2s), sustained trending_defense evicts the bid
+    k.mutable_state().trending_defense[2] = 1;
+    const int32_t late_td_act = k.on_tick(2, 100.00, 20.0, 100.04, 20.0, t + 1'300'000'000LL, false);
+    assert(late_td_act == ACTION_CANCEL_BUY);
+    assert(k.state().bid_order_state[2] == ORDER_EVICTED);
+
+    // 3. Reconcile adopts Kotlin nonce cleanly after ORDER_EVICTED
+    assert(k.reconcile_order_state(2, true, 777ULL, ORDER_OPEN, 100.00, 0.0, 0.08, t + 1'400'000'000LL));
+    assert(k.state().bid_order_nonce[2] == 777ULL);
+    assert(k.state().bid_order_state[2] == ORDER_OPEN);
+    check_no_nan_inf(k.state());
+    std::printf("[PASS] Single-Pass Parser, BBO Benign Quoting, 1.2s Toxic Hold & Post-Evict Nonce Adoption\n");
 }
 
 int main() {
@@ -265,6 +407,10 @@ int main() {
     test_rg4_rg5_spot_accounting_and_pulse_rvga();
     test_ascii_parser_and_sub8us_latency_benchmark();
     test_bugs_abc_and_protobuf_batch();
+    test_anti_whipsaw_and_off_hot_path_snapshot_p99();
+    test_parser_nan_inf_and_decimal_overflow_shield();
+    test_ghost_order_nonce_fsm_and_partial_fill_conservation();
+    test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers();
     std::printf("ALL SOVEREIGN C++20 KERNEL AUDIT TESTS PASSED.\n");
     return 0;
 }

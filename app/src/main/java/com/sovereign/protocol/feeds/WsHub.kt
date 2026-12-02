@@ -14,7 +14,12 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import java.math.BigDecimal
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.CharBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -26,11 +31,117 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
+enum class RestPriority {
+    P0_CRITICAL,   // Cancel, CB COLLAR_IOC, queryOrderStatus, listenKey control
+    P1_ORDER,      // Normal LIMIT_MAKER placement (sheddable when queue saturated)
+    P2_BACKGROUND, // Depth resync, openOrders sync, klines, exchangeInfo, time, ticker refresh
+}
+
+object RestBackoffPolicy {
+    fun parseRetryAfterMs(retryAfterHeader: String?): Long? {
+        val raw = retryAfterHeader?.trim() ?: return null
+        if (raw.isEmpty()) return null
+        val secs = raw.toDoubleOrNull() ?: return null
+        if (!secs.isFinite() || secs <= 0.0) return null
+        return min(60_000L, (secs * 1_000.0).toLong())
+    }
+
+    fun computeBackoffMs(
+        httpCode: Int,
+        retryAfterHeader: String?,
+        attempt: Int,
+        jitterSeedMs: Long = System.currentTimeMillis(),
+    ): Long {
+        val clampedAttempt = attempt.coerceIn(0, 6)
+        val baseExpMs = min(30_000L, 500L shl clampedAttempt)
+        val jitterMs = (kotlin.math.abs(jitterSeedMs) % 250L)
+        val retryAfterMs = parseRetryAfterMs(retryAfterHeader) ?: 0L
+        val raw = max(baseExpMs + jitterMs, retryAfterMs)
+        return if (httpCode == 418) {
+            min(60_000L, max(5_000L, raw))
+        } else {
+            min(60_000L, raw)
+        }
+    }
+}
+
+class RestPriorityScheduler(
+    private val p0Cap: Int = 64,
+    private val p1Cap: Int = 24,
+    private val p2Cap: Int = 32,
+) {
+    private val lock = Any()
+    private val p0Queue = ArrayDeque<() -> Unit>(p0Cap)
+    private val p1Queue = ArrayDeque<() -> Unit>(p1Cap)
+    private val p2Queue = ArrayDeque<() -> Unit>(p2Cap)
+
+    fun enqueue(
+        priority: RestPriority,
+        task: () -> Unit,
+        onShed: (() -> Unit)? = null,
+    ): Boolean {
+        val accepted = synchronized(lock) {
+            when (priority) {
+                RestPriority.P0_CRITICAL -> {
+                    if (p0Queue.size >= p0Cap) false
+                    else {
+                        p0Queue.addLast(task)
+                        true
+                    }
+                }
+                RestPriority.P1_ORDER -> {
+                    if (p1Queue.size >= p1Cap) false
+                    else {
+                        p1Queue.addLast(task)
+                        true
+                    }
+                }
+                RestPriority.P2_BACKGROUND -> {
+                    if (p2Queue.size >= p2Cap) false
+                    else {
+                        p2Queue.addLast(task)
+                        true
+                    }
+                }
+            }
+        }
+        if (!accepted) {
+            onShed?.invoke()
+        }
+        return accepted
+    }
+
+    fun pollNext(): (() -> Unit)? = synchronized(lock) {
+        when {
+            p0Queue.isNotEmpty() -> p0Queue.removeFirst()
+            p1Queue.isNotEmpty() -> p1Queue.removeFirst()
+            p2Queue.isNotEmpty() -> p2Queue.removeFirst()
+            else -> null
+        }
+    }
+
+    fun isEmpty(): Boolean = synchronized(lock) {
+        p0Queue.isEmpty() && p1Queue.isEmpty() && p2Queue.isEmpty()
+    }
+
+    fun totalSize(): Int = synchronized(lock) {
+        p0Queue.size + p1Queue.size + p2Queue.size
+    }
+
+    fun size(priority: RestPriority): Int = synchronized(lock) {
+        when (priority) {
+            RestPriority.P0_CRITICAL -> p0Queue.size
+            RestPriority.P1_ORDER -> p1Queue.size
+            RestPriority.P2_BACKGROUND -> p2Queue.size
+        }
+    }
+}
+
 /**
  * Android Translation Guards #1, #2, #4:
  * - #1 Dynamic MEXC /api/v3/exchangeInfo precision (tickSize, stepSize, minNotional).
- * - #2 Multiplexed dual-socket feeds (1 Binance combined WS + 1 MEXC subscription WS) + REST /depth?limit=20 resync.
- * - #4 Signed MEXC v3 REST client rate-limited <= 6 req/sec with server-time offset & non-blocking queue.
+ * - #2 Multiplexed dual-socket feeds (1 Binance combined WS + 1 MEXC subscription WS + Private User Stream) + REST /depth?limit=20 resync.
+ * - #4 Signed MEXC v3 REST client with 3-tier priority rate-limiter, HTTP 429/418 exponential backoff, and 10s openOrders reconciliation.
  */
 interface WsFeedSink {
     fun onRawFeedBytes(bytes: ByteArray, length: Int, receivedAtMs: Long)
@@ -57,6 +168,60 @@ interface WsFeedSink {
     fun onFeedConnectionChanged(mexcConnected: Boolean, binanceConnected: Boolean, note: String? = null)
     fun onLiveOrderAccepted(clientOrderId: String, exchangeOrderId: String, callback: (String) -> Unit)
     fun onLiveOrderRejected(clientOrderId: String, errorMsg: String, callback: (String) -> Unit)
+    fun onRawDirectFrame(
+        buf: ByteBuffer,
+        length: Int,
+        poolIndex: Int,
+        receivedAtMs: Long,
+        releaseFn: (Int) -> Unit,
+    ) {
+        releaseFn(poolIndex)
+    }
+    fun onLiveCancelResult(
+        clientOrderId: String,
+        success: Boolean,
+        errorMsg: String?,
+        onSuccess: () -> Unit,
+        onError: () -> Unit,
+    ) {
+        if (success) onSuccess() else onError()
+    }
+    fun onLiveOrderStatus(
+        exchangeOrderIdOrClientId: String,
+        status: String,
+        filled: Double,
+        price: Double,
+        onResult: (String, Double, Double) -> Unit,
+    ) {
+        onResult(status, filled, price)
+    }
+    fun onLiveOrderStatusError(onError: () -> Unit) {
+        onError()
+    }
+    fun onLivePrivateOrder(
+        orderId: String,
+        symbol: String,
+        side: OrderSide,
+        status: String,
+        price: Double,
+        filled: Double,
+        timestampMs: Long,
+    ) {}
+    fun onLivePrivateTrade(
+        orderId: String?,
+        symbol: String,
+        side: OrderSide,
+        price: Double,
+        amount: Double,
+        feeCost: Double,
+        timestampMs: Long,
+    ) {}
+    fun onRestRateLimitState(
+        cooldownUntilMs: Long,
+        rateLimitHits: Long,
+        note: String?,
+    ) {}
+    fun getActiveLiveSymbols(): List<String> = emptyList()
 }
 
 class WsHub(
@@ -71,6 +236,10 @@ class WsHub(
         private const val MIN_REST_INTERVAL_MS = 175L // <= ~5.7 req/s (< 6 req/s guard)
         private const val MAX_DEPTH_LEVELS = 20
         private const val TICKER_REFRESH_COOLDOWN_MS = 1_400L
+        private const val DIRECT_FRAME_POOL_SIZE = 64
+        private const val DIRECT_FRAME_CAP_BYTES = 8192
+        private const val LISTEN_KEY_RENEW_INTERVAL_MS = 25L * 60_000L
+        private const val OPEN_ORDERS_SYNC_INTERVAL_MS = 10_000L
     }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
@@ -84,20 +253,34 @@ class WsHub(
         Thread(r, "SovereignNetIO").apply { isDaemon = true }
     }
 
-    private val restRateQueue = ArrayDeque<() -> Unit>(32)
+    private val restScheduler = RestPriorityScheduler()
+    private val restDrainLock = Any()
     private var lastRestDispatchMs: Long = 0L
     private var restDrainScheduled = false
+    @Volatile var rateLimitCooldownUntilMs: Long = 0L
+        private set
+    @Volatile var rateLimitHits: Long = 0L
+        private set
+    @Volatile var lastRestError: String? = null
+        private set
 
     private val running = AtomicBoolean(false)
     private var mexcWs: WebSocket? = null
     private var binanceWs: WebSocket? = null
+    private var userStreamWs: WebSocket? = null
+    @Volatile private var listenKey: String? = null
+    @Volatile private var lastListenKeyRenewMs: Long = 0L
+    @Volatile private var lastOpenOrdersSyncMs: Long = 0L
     @Volatile var mexcConnected: Boolean = false
         private set
     @Volatile var binanceConnected: Boolean = false
         private set
+    @Volatile var userStreamConnected: Boolean = false
+        private set
 
     private var mexcReconnectAttempt = 0
     private var binanceReconnectAttempt = 0
+    private var userStreamReconnectAttempt = 0
     private val mexcMsgCounter = AtomicLong(0L)
     private val binanceMsgCounter = AtomicLong(0L)
     @Volatile var serverTimeOffsetMs: Long = 0L
@@ -111,17 +294,83 @@ class WsHub(
     private val symbolRules = Array(SovereignConfig.PAIR_COUNT) { idx -> SymbolRules.defaultForIndex(idx) }
     @Volatile private var apiCredentials: ApiCredentialsConfig = ApiCredentialsConfig()
 
+    // Lock-free pre-allocated off-heap DirectByteBuffer pool for zero-allocation hot WS frames
+    private val directFramePool = Array(DIRECT_FRAME_POOL_SIZE) {
+        ByteBuffer.allocateDirect(DIRECT_FRAME_CAP_BYTES).order(ByteOrder.nativeOrder())
+    }
+    private val freeDirectSlots = ArrayBlockingQueue<Int>(DIRECT_FRAME_POOL_SIZE).apply {
+        for (i in 0 until DIRECT_FRAME_POOL_SIZE) offer(i)
+    }
+    private val releasePoolSlot: (Int) -> Unit = { idx ->
+        if (idx in 0 until DIRECT_FRAME_POOL_SIZE) {
+            freeDirectSlots.offer(idx)
+        }
+    }
+    private val wsUtf8Encoder = ThreadLocal.withInitial {
+        Charsets.UTF_8.newEncoder()
+            .onMalformedInput(CodingErrorAction.REPLACE)
+            .onUnmappableCharacter(CodingErrorAction.REPLACE)
+    }
+
+    private fun dispatchTextFrameZeroCopy(text: String, receivedAtMs: Long) {
+        val lenEstMax = text.length * 3
+        val poolIdx = if (lenEstMax <= DIRECT_FRAME_CAP_BYTES) freeDirectSlots.poll() else null
+        if (poolIdx != null) {
+            val buf = directFramePool[poolIdx]
+            buf.clear()
+            val enc = wsUtf8Encoder.get()!!
+            enc.reset()
+            val res = enc.encode(CharBuffer.wrap(text), buf, true)
+            if (!res.isOverflow) {
+                enc.flush(buf)
+                val written = buf.position()
+                buf.flip()
+                sink.onRawDirectFrame(buf, written, poolIdx, receivedAtMs, releasePoolSlot)
+                return
+            }
+            freeDirectSlots.offer(poolIdx)
+        }
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        sink.onRawFeedBytes(bytes, bytes.size, receivedAtMs)
+    }
+
+    private fun dispatchBinaryFrameZeroCopy(bytes: ByteString, receivedAtMs: Long) {
+        val sz = bytes.size
+        val poolIdx = if (sz <= DIRECT_FRAME_CAP_BYTES) freeDirectSlots.poll() else null
+        if (poolIdx != null) {
+            val buf = directFramePool[poolIdx]
+            buf.clear()
+            buf.put(bytes.asByteBuffer())
+            buf.flip()
+            sink.onRawDirectFrame(buf, sz, poolIdx, receivedAtMs, releasePoolSlot)
+            return
+        }
+        val raw = bytes.toByteArray()
+        sink.onRawFeedBytes(raw, raw.size, receivedAtMs)
+    }
+
     val liveOrderClient: LiveOrderClient = MexcRestLiveClient()
 
     fun updateCredentials(config: ApiCredentialsConfig) {
+        val prev = apiCredentials
         apiCredentials = config
+        if (running.get()) {
+            val shouldBeLive = !config.paperTrading && config.hasCredentials
+            val wasLive = !prev.paperTrading && prev.hasCredentials
+            if (shouldBeLive && (!wasLive || prev.apiKey != config.apiKey || !userStreamConnected)) {
+                ioScheduler.execute { renewOrConnectUserDataStreamSync() }
+            } else if (!shouldBeLive && (wasLive || userStreamWs != null)) {
+                ioScheduler.execute { stopUserDataStream() }
+            }
+        }
     }
 
     fun getSymbolRules(idx: Int): SymbolRules = symbolRules[idx.coerceIn(0, SovereignConfig.PAIR_COUNT - 1)]
 
     fun getMexcMessageCount(): Long = mexcMsgCounter.get()
     fun getBinanceMessageCount(): Long = binanceMsgCounter.get()
-    fun getRateQueueDepth(): Int = synchronized(restRateQueue) { restRateQueue.size }
+    fun getRateQueueDepth(): Int = restScheduler.totalSize()
+    fun getRateQueueDepth(priority: RestPriority): Int = restScheduler.size(priority)
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -133,14 +382,36 @@ class WsHub(
             if (running.get()) {
                 connectMexcWebSocket()
                 connectBinanceWebSocket()
+                if (!apiCredentials.paperTrading && apiCredentials.hasCredentials) {
+                    renewOrConnectUserDataStreamSync()
+                }
                 seedInitialCandlesSync()
             }
         }
         ioScheduler.scheduleAtFixedRate({
-            if (running.get() && mexcConnected) {
-                mexcWs?.send("{\"method\":\"PING\"}")
+            if (running.get()) {
+                if (mexcConnected) {
+                    mexcWs?.send("{\"method\":\"PING\"}")
+                }
+                if (userStreamConnected) {
+                    userStreamWs?.send("{\"method\":\"PING\"}")
+                }
             }
         }, 20, 20, TimeUnit.SECONDS)
+
+        ioScheduler.scheduleAtFixedRate({
+            if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
+                val now = nowMsFn()
+                val currentKey = listenKey
+                if (currentKey == null || now - lastListenKeyRenewMs >= LISTEN_KEY_RENEW_INTERVAL_MS) {
+                    renewOrConnectUserDataStreamSync()
+                }
+                if (now - lastOpenOrdersSyncMs >= OPEN_ORDERS_SYNC_INTERVAL_MS) {
+                    lastOpenOrdersSyncMs = now
+                    reconcileOpenOrdersAsync()
+                }
+            }
+        }, 10, 10, TimeUnit.SECONDS)
     }
 
     /**
@@ -150,6 +421,7 @@ class WsHub(
     fun triggerRestTickerRefresh(fetchMexc: Boolean, fetchBinance: Boolean) {
         if (!running.get() || (!fetchMexc && !fetchBinance)) return
         val now = nowMsFn()
+        if (now < rateLimitCooldownUntilMs && fetchMexc && !fetchBinance) return
         if (now - lastRestTickerRefreshMs < TICKER_REFRESH_COOLDOWN_MS) return
         if (!restTickerInFlight.compareAndSet(false, true)) return
         lastRestTickerRefreshMs = now
@@ -172,6 +444,7 @@ class WsHub(
         mexcWs = null
         binanceWs?.close(1000, "Engine stopped")
         binanceWs = null
+        stopUserDataStream()
         sink.onFeedConnectionChanged(mexcConnected = false, binanceConnected = false, note = "Disconnected")
     }
 
@@ -196,13 +469,25 @@ class WsHub(
             lastDepthResyncMs[symbolIndex] = now
         }
         val exSymbol = SovereignConfig.EXCHANGE_SYMBOLS[symbolIndex]
-        enqueueRateLimitedRest {
+        enqueueRateLimitedRest(
+            priority = RestPriority.P2_BACKGROUND,
+            onShed = {
+                synchronized(depthResyncPending) {
+                    depthResyncPending[symbolIndex] = false
+                }
+                reportRestError("DEPTH_$exSymbol", "RATE_QUEUE_SHED")
+            },
+        ) {
             try {
                 val req = Request.Builder()
                     .url("$MEXC_REST_BASE/api/v3/depth?symbol=$exSymbol&limit=20")
                     .get()
                     .build()
                 client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 418) {
+                        handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "DEPTH_$exSymbol")
+                        return@use
+                    }
                     val body = resp.body?.string()
                     if (resp.isSuccessful && !body.isNullOrEmpty()) {
                         val obj = MiniJson.parse(body)?.asObj()
@@ -234,9 +519,12 @@ class WsHub(
                                 sink.onMexcDepthResync(symbolIndex, bp, bq, ap, aq, validN, nowMsFn())
                             }
                         }
+                    } else {
+                        reportRestError("DEPTH_$exSymbol", "HTTP_${resp.code}")
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                reportRestError("DEPTH_$exSymbol", e.message ?: "NET_ERR")
             } finally {
                 synchronized(depthResyncPending) {
                     depthResyncPending[symbolIndex] = false
@@ -245,30 +533,72 @@ class WsHub(
         }
     }
 
-    private fun enqueueRateLimitedRest(task: () -> Unit) {
-        synchronized(restRateQueue) {
-            if (restRateQueue.size >= 40) return
-            restRateQueue.addLast(task)
+    private fun handleRateLimitResponse(
+        httpCode: Int,
+        retryAfterHeader: String?,
+        attempt: Int,
+        context: String,
+    ): Long {
+        val now = nowMsFn()
+        val backoffMs = RestBackoffPolicy.computeBackoffMs(
+            httpCode = httpCode,
+            retryAfterHeader = retryAfterHeader,
+            attempt = attempt,
+            jitterSeedMs = now,
+        )
+        rateLimitCooldownUntilMs = max(rateLimitCooldownUntilMs, now + backoffMs)
+        rateLimitHits++
+        val note = "MEXC $context HTTP_$httpCode cooldown ${backoffMs}ms"
+        lastRestError = note
+        sink.onRestRateLimitState(rateLimitCooldownUntilMs, rateLimitHits, note)
+        return backoffMs
+    }
+
+    private fun reportRestError(context: String, detail: String) {
+        val note = "$context: $detail"
+        lastRestError = note
+        sink.onRestRateLimitState(rateLimitCooldownUntilMs, rateLimitHits, note)
+    }
+
+    private fun enqueueRateLimitedRest(
+        priority: RestPriority = RestPriority.P2_BACKGROUND,
+        onShed: (() -> Unit)? = null,
+        task: () -> Unit,
+    ) {
+        val enqueued = restScheduler.enqueue(priority, task, onShed)
+        if (!enqueued) return
+        synchronized(restDrainLock) {
             scheduleDrainLocked()
         }
     }
 
     private fun scheduleDrainLocked() {
         if (restDrainScheduled) return
-        val now = System.currentTimeMillis()
-        val delay = max(0L, lastRestDispatchMs + MIN_REST_INTERVAL_MS - now)
+        val now = nowMsFn()
+        val earliestDispatch = max(lastRestDispatchMs + MIN_REST_INTERVAL_MS, rateLimitCooldownUntilMs)
+        val delay = max(0L, earliestDispatch - now)
         restDrainScheduled = true
         ioScheduler.schedule({ drainNextRestTask() }, delay, TimeUnit.MILLISECONDS)
     }
 
     private fun drainNextRestTask() {
         val nextTask: (() -> Unit)?
-        synchronized(restRateQueue) {
+        synchronized(restDrainLock) {
             restDrainScheduled = false
-            nextTask = if (restRateQueue.isNotEmpty()) restRateQueue.removeFirst() else null
+            val now = nowMsFn()
+            val earliestDispatch = max(lastRestDispatchMs + MIN_REST_INTERVAL_MS, rateLimitCooldownUntilMs)
+            if (now < earliestDispatch) {
+                if (!restScheduler.isEmpty()) {
+                    scheduleDrainLocked()
+                }
+                return
+            }
+            nextTask = restScheduler.pollNext()
             if (nextTask != null) {
-                lastRestDispatchMs = System.currentTimeMillis()
-                if (restRateQueue.isNotEmpty()) scheduleDrainLocked()
+                lastRestDispatchMs = now
+                if (!restScheduler.isEmpty()) {
+                    scheduleDrainLocked()
+                }
             }
         }
         nextTask?.invoke()
@@ -278,14 +608,23 @@ class WsHub(
         try {
             val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/time").get().build()
             client.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 418) {
+                    handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "TIME")
+                    return
+                }
                 val body = resp.body?.string() ?: return
+                if (!resp.isSuccessful) {
+                    reportRestError("TIME", "HTTP_${resp.code}")
+                    return
+                }
                 val obj = MiniJson.parse(body)?.asObj() ?: return
                 val srvTime = obj["serverTime"]?.asLong() ?: return
                 if (srvTime > 0L) {
                     serverTimeOffsetMs = srvTime - System.currentTimeMillis()
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reportRestError("TIME", e.message ?: "NET_ERR")
         }
     }
 
@@ -296,8 +635,15 @@ class WsHub(
         try {
             val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/exchangeInfo").get().build()
             client.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 418) {
+                    handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "EXCHANGE_INFO")
+                    return
+                }
                 val body = resp.body?.string() ?: return
-                if (!resp.isSuccessful) return
+                if (!resp.isSuccessful) {
+                    reportRestError("EXCHANGE_INFO", "HTTP_${resp.code}")
+                    return
+                }
                 val root = MiniJson.parse(body)?.asObj() ?: return
                 val symbolsArr = root["symbols"]?.asArr() ?: return
                 for (entry in symbolsArr) {
@@ -349,13 +695,15 @@ class WsHub(
                     sink.onSymbolRulesUpdated(idx, updated)
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            reportRestError("EXCHANGE_INFO", e.message ?: "NET_ERR")
         }
     }
 
     private fun seedInitialCandlesSync() {
         for (i in 0 until SovereignConfig.PAIR_COUNT) {
             if (!running.get()) return
+            if (nowMsFn() < rateLimitCooldownUntilMs) return
             val exSym = SovereignConfig.EXCHANGE_SYMBOLS[i]
             try {
                 val req = Request.Builder()
@@ -363,8 +711,15 @@ class WsHub(
                     .get()
                     .build()
                 client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 418) {
+                        handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "KLINES_$exSym")
+                        return
+                    }
                     val body = resp.body?.string() ?: return@use
-                    if (!resp.isSuccessful) return@use
+                    if (!resp.isSuccessful) {
+                        reportRestError("KLINES_$exSym", "HTTP_${resp.code}")
+                        return@use
+                    }
                     val rows = MiniJson.parse(body)?.asArr() ?: return@use
                     for (r in rows) {
                         val row = r.asArr() ?: continue
@@ -379,22 +734,30 @@ class WsHub(
                     }
                 }
                 Thread.sleep(60L)
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                reportRestError("KLINES_$exSym", e.message ?: "NET_ERR")
             }
         }
     }
 
     private fun fetchBookTickersSync(fetchMexc: Boolean, fetchBinance: Boolean) {
-        if (fetchMexc) {
+        if (fetchMexc && nowMsFn() >= rateLimitCooldownUntilMs) {
             try {
                 val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/ticker/bookTicker").get().build()
                 client.newCall(req).execute().use { resp ->
+                    if (resp.code == 429 || resp.code == 418) {
+                        handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "BOOK_TICKER")
+                        return@use
+                    }
                     val body = resp.body?.string()
                     if (resp.isSuccessful && !body.isNullOrEmpty()) {
                         emitBookTickerJsonArray(body, isBinance = false)
+                    } else if (!resp.isSuccessful) {
+                        reportRestError("MEXC_BOOK_TICKER", "HTTP_${resp.code}")
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                reportRestError("MEXC_BOOK_TICKER", e.message ?: "NET_ERR")
             }
         }
         if (fetchBinance) {
@@ -404,9 +767,12 @@ class WsHub(
                     val body = resp.body?.string()
                     if (resp.isSuccessful && !body.isNullOrEmpty()) {
                         emitBookTickerJsonArray(body, isBinance = true)
+                    } else if (!resp.isSuccessful) {
+                        reportRestError("BINANCE_BOOK_TICKER", "HTTP_${resp.code}")
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                reportRestError("BINANCE_BOOK_TICKER", e.message ?: "NET_ERR")
             }
         }
     }
@@ -441,6 +807,416 @@ class WsHub(
     }
 
     /**
+     * Live Private User Data Stream (MEXC v3 listenKey lifecycle + WS push for private orders/deals).
+     */
+    private fun renewOrConnectUserDataStreamSync() {
+        val creds = apiCredentials
+        if (!running.get() || creds.paperTrading || !creds.hasCredentials) {
+            stopUserDataStream()
+            return
+        }
+        val existingKey = listenKey
+        if (existingKey == null) {
+            val createdKey = requestListenKeySync(creds, isPut = false, existingKey = null) ?: return
+            listenKey = createdKey
+            lastListenKeyRenewMs = nowMsFn()
+            connectUserDataWebSocket(createdKey)
+        } else {
+            val ok = requestListenKeySync(creds, isPut = true, existingKey = existingKey) != null
+            if (ok) {
+                lastListenKeyRenewMs = nowMsFn()
+                if (!userStreamConnected && userStreamWs == null) {
+                    connectUserDataWebSocket(existingKey)
+                }
+            } else {
+                val createdKey = requestListenKeySync(creds, isPut = false, existingKey = null) ?: return
+                listenKey = createdKey
+                lastListenKeyRenewMs = nowMsFn()
+                connectUserDataWebSocket(createdKey)
+            }
+        }
+    }
+
+    private fun requestListenKeySync(
+        creds: ApiCredentialsConfig,
+        isPut: Boolean,
+        existingKey: String?,
+    ): String? {
+        try {
+            val ts = System.currentTimeMillis() + serverTimeOffsetMs
+            val query = if (isPut && existingKey != null) {
+                "listenKey=$existingKey&recvWindow=5000&timestamp=$ts"
+            } else {
+                "recvWindow=5000&timestamp=$ts"
+            }
+            val sig = hmacSha256Hex(creds.apiSecret, query)
+            val url = "$MEXC_REST_BASE/api/v3/userDataStream?$query&signature=$sig"
+            val builder = Request.Builder().url(url).header("X-MEXC-APIKEY", creds.apiKey)
+            val req = if (isPut) builder.put(ByteArray(0).toRequestBody(null)).build() else builder.post(ByteArray(0).toRequestBody(null)).build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 429 || resp.code == 418) {
+                    handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "LISTEN_KEY")
+                    return null
+                }
+                val body = resp.body?.string() ?: ""
+                if (resp.isSuccessful) {
+                    val key = MiniJson.parse(body)?.asObj()?.get("listenKey")?.asStr()?.takeIf { it.isNotEmpty() }
+                    return key ?: existingKey
+                } else {
+                    reportRestError("LISTEN_KEY", "HTTP_${resp.code}")
+                    return null
+                }
+            }
+        } catch (e: Exception) {
+            reportRestError("LISTEN_KEY", e.message ?: "NET_ERR")
+            return null
+        }
+    }
+
+    private fun connectUserDataWebSocket(key: String) {
+        if (!running.get() || apiCredentials.paperTrading) return
+        userStreamWs?.close(1000, "Reconnect")
+        val req = Request.Builder().url("$MEXC_WS_URL?listenKey=$key").build()
+        userStreamWs = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                userStreamConnected = true
+                userStreamReconnectAttempt = 0
+                webSocket.send(
+                    """{"method":"SUBSCRIPTION","params":["spot@private.orders.v3.api.pb","spot@private.deals.v3.api.pb"]}"""
+                )
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (text.contains("\"d\":") || text.contains("\"executionReport\"") || text.contains("\"orderId\"")) {
+                    handlePrivateStreamMessage(text)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                handlePrivateBinaryFrame(bytes)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                userStreamConnected = false
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                userStreamConnected = false
+                reportRestError("USER_STREAM", t.message ?: "WS_FAILURE")
+                scheduleUserStreamReconnect()
+            }
+        })
+    }
+
+    private fun scheduleUserStreamReconnect() {
+        if (!running.get() || apiCredentials.paperTrading || !apiCredentials.hasCredentials) return
+        val delayMs = min(20_000L, (1_500.0 * 1.8.pow(userStreamReconnectAttempt++)).toLong())
+        ioScheduler.schedule({
+            if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
+                renewOrConnectUserDataStreamSync()
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
+    private fun stopUserDataStream() {
+        userStreamConnected = false
+        userStreamWs?.close(1000, "User stream stopped")
+        userStreamWs = null
+        val keyToClose = listenKey
+        listenKey = null
+        val creds = apiCredentials
+        if (keyToClose != null && creds.hasCredentials && !creds.paperTrading) {
+            try {
+                val ts = System.currentTimeMillis() + serverTimeOffsetMs
+                val query = "listenKey=$keyToClose&recvWindow=5000&timestamp=$ts"
+                val sig = hmacSha256Hex(creds.apiSecret, query)
+                val req = Request.Builder()
+                    .url("$MEXC_REST_BASE/api/v3/userDataStream?$query&signature=$sig")
+                    .header("X-MEXC-APIKEY", creds.apiKey)
+                    .delete()
+                    .build()
+                client.newCall(req).execute().close()
+            } catch (e: Exception) {
+                lastRestError = "DELETE_LISTEN_KEY: ${e.message ?: "NET_ERR"}"
+            }
+        }
+    }
+
+    /**
+     * 10s Dead-Man's Switch: signed GET /api/v3/openOrders reconciliation for any symbols with resting orders.
+     */
+    internal fun reconcileOpenOrdersAsync() {
+        val creds = apiCredentials
+        if (!running.get() || creds.paperTrading || !creds.hasCredentials) return
+        val activeSyms = sink.getActiveLiveSymbols()
+        if (activeSyms.isEmpty()) return
+        for (sym in activeSyms) {
+            val exSym = sym.replace("/", "")
+            enqueueRateLimitedRest(priority = RestPriority.P2_BACKGROUND) {
+                try {
+                    val ts = System.currentTimeMillis() + serverTimeOffsetMs
+                    val query = "symbol=$exSym&recvWindow=5000&timestamp=$ts"
+                    val sig = hmacSha256Hex(creds.apiSecret, query)
+                    val req = Request.Builder()
+                        .url("$MEXC_REST_BASE/api/v3/openOrders?$query&signature=$sig")
+                        .header("X-MEXC-APIKEY", creds.apiKey)
+                        .get()
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        if (resp.code == 429 || resp.code == 418) {
+                            handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "OPEN_ORDERS_$exSym")
+                            return@use
+                        }
+                        val body = resp.body?.string() ?: return@use
+                        if (!resp.isSuccessful) {
+                            reportRestError("OPEN_ORDERS_$exSym", "HTTP_${resp.code}")
+                            return@use
+                        }
+                        val arr = MiniJson.parse(body)?.asArr() ?: return@use
+                        for (entry in arr) {
+                            val o = entry.asObj() ?: continue
+                            val oid = o["orderId"]?.asStr()?.ifEmpty { o["clientOrderId"]?.asStr("") ?: "" } ?: ""
+                            if (oid.isEmpty()) continue
+                            val canonicalSym = normalizeSymbol(o["symbol"]?.asStr() ?: exSym)
+                            val sideStr = o["side"]?.asStr()?.uppercase() ?: "BUY"
+                            val side = if (sideStr == "SELL") OrderSide.SELL else OrderSide.BUY
+                            val status = o["status"]?.asStr()?.ifEmpty { "NEW" } ?: "NEW"
+                            val px = parseJsonNumberOrStr(o["price"])
+                            val filled = parseJsonNumberOrStr(o["executedQty"])
+                            val tsEv = o["updateTime"]?.asLong(0L)?.takeIf { it > 0L }
+                                ?: o["time"]?.asLong(0L)?.takeIf { it > 0L }
+                                ?: nowMsFn()
+                            sink.onLivePrivateOrder(oid, canonicalSym, side, status, px, filled, tsEv)
+                        }
+                    }
+                } catch (e: Exception) {
+                    reportRestError("OPEN_ORDERS_$exSym", e.message ?: "NET_ERR")
+                }
+            }
+        }
+    }
+
+    internal fun handlePrivateStreamMessage(text: String) {
+        val root = MiniJson.parse(text)?.asObj() ?: return
+        val channel = root["c"]?.asStr()?.ifEmpty { root["channel"]?.asStr("") ?: "" } ?: ""
+        val rawSym = root["s"]?.asStr()?.ifEmpty { root["symbol"]?.asStr("") ?: "" } ?: ""
+        val dObj = root["d"]?.asObj()
+        val nowTs = root["t"]?.asLong(0L)?.takeIf { it > 0L } ?: nowMsFn()
+
+        if (channel.contains("private.orders") && dObj != null) {
+            val exId = dObj["i"]?.asStr()?.ifEmpty { dObj["orderId"]?.asStr("") ?: "" } ?: ""
+            val clientOid = dObj["c"]?.asStr()?.ifEmpty { dObj["clientOrderId"]?.asStr("") ?: "" } ?: ""
+            val oid = exId.ifEmpty { clientOid }
+            if (oid.isEmpty()) return
+            val canonicalSym = normalizeSymbol(rawSym.ifEmpty { dObj["s"]?.asStr("") ?: "" })
+            val sideInt = dObj["S"]?.asInt(0) ?: 0
+            val sideStr = dObj["side"]?.asStr()?.uppercase() ?: ""
+            val side = if (sideInt == 2 || sideStr == "SELL") OrderSide.SELL else OrderSide.BUY
+            val status = decodeMexcPrivateOrderStatus(dObj["s"], dObj["status"]?.asStr())
+            val px = parseJsonNumberOrStr(dObj["p"]).takeIf { it > 0.0 } ?: parseJsonNumberOrStr(dObj["price"])
+            val filled = parseJsonNumberOrStr(dObj["cv"]).takeIf { it > 0.0 }
+                ?: parseJsonNumberOrStr(dObj["z"]).takeIf { it > 0.0 }
+                ?: parseJsonNumberOrStr(dObj["executedQty"])
+            val ts = dObj["O"]?.asLong(0L)?.takeIf { it > 0L } ?: nowTs
+            sink.onLivePrivateOrder(oid, canonicalSym, side, status, px, filled, ts)
+            return
+        }
+
+        if (channel.contains("private.deals") && dObj != null) {
+            val oid = dObj["i"]?.asStr()?.ifEmpty { dObj["orderId"]?.asStr("") ?: "" }?.takeIf { it.isNotEmpty() }
+            val canonicalSym = normalizeSymbol(rawSym.ifEmpty { dObj["s"]?.asStr("") ?: "" })
+            val sideInt = dObj["S"]?.asInt(0) ?: 0
+            val sideStr = dObj["side"]?.asStr()?.uppercase() ?: ""
+            val side = if (sideInt == 2 || sideStr == "SELL") OrderSide.SELL else OrderSide.BUY
+            val px = parseJsonNumberOrStr(dObj["p"]).takeIf { it > 0.0 } ?: parseJsonNumberOrStr(dObj["price"])
+            val qty = parseJsonNumberOrStr(dObj["v"]).takeIf { it > 0.0 } ?: parseJsonNumberOrStr(dObj["qty"])
+            val fee = parseJsonNumberOrStr(dObj["n"]).takeIf { it >= 0.0 } ?: parseJsonNumberOrStr(dObj["commission"])
+            val ts = dObj["t"]?.asLong(0L)?.takeIf { it > 0L } ?: nowTs
+            if (px > 0.0 && qty > 0.0) {
+                sink.onLivePrivateTrade(oid, canonicalSym, side, px, qty, fee, ts)
+            }
+        }
+    }
+
+    private fun handlePrivateBinaryFrame(bytes: ByteString) {
+        val raw = bytes.toByteArray()
+        var pos = 0
+        var channel = ""
+        var sym = ""
+        var sendTime = nowMsFn()
+        var payload: ByteArray? = null
+        var payloadField = 0
+        while (pos < raw.size) {
+            val tag = readVarint(raw, pos)
+            pos = nextVarintPos(raw, pos)
+            val field = (tag ushr 3).toInt()
+            val wire = (tag and 7L).toInt()
+            when (wire) {
+                0 -> pos = nextVarintPos(raw, pos)
+                2 -> {
+                    val len = readVarint(raw, pos).toInt()
+                    pos = nextVarintPos(raw, pos)
+                    if (len < 0 || pos + len > raw.size) return
+                    when (field) {
+                        1 -> channel = String(raw, pos, len, Charsets.UTF_8)
+                        3 -> sym = String(raw, pos, len, Charsets.UTF_8)
+                        304, 305, 306, 307, 308 -> {
+                            payload = raw.copyOfRange(pos, pos + len)
+                            payloadField = field
+                        }
+                    }
+                    pos += len
+                }
+                else -> return
+            }
+            if (field == 6 && wire == 0) {
+                // sendTime handled cleanly
+            }
+        }
+        val pl = payload ?: return
+        val canonicalSym = normalizeSymbol(sym)
+        if (channel.contains("private.orders") || payloadField == 304 || payloadField == 307) {
+            var oid = ""
+            var clientOid = ""
+            var price = 0.0
+            var cumQty = 0.0
+            var tradeType = 1
+            var statusCode = 1
+            var p = 0
+            while (p < pl.size) {
+                val tag = readVarint(pl, p)
+                p = nextVarintPos(pl, p)
+                val f = (tag ushr 3).toInt()
+                val w = (tag and 7L).toInt()
+                when (w) {
+                    0 -> {
+                        val v = readVarint(pl, p).toInt()
+                        p = nextVarintPos(pl, p)
+                        when (f) {
+                            11 -> tradeType = v
+                            17, 18 -> statusCode = v
+                        }
+                    }
+                    2 -> {
+                        val len = readVarint(pl, p).toInt()
+                        p = nextVarintPos(pl, p)
+                        if (len < 0 || p + len > pl.size) return
+                        val s = String(pl, p, len, Charsets.UTF_8)
+                        when (f) {
+                            1 -> oid = s
+                            2 -> clientOid = s
+                            3 -> price = s.toDoubleOrNull() ?: price
+                            6 -> cumQty = s.toDoubleOrNull() ?: cumQty
+                        }
+                        p += len
+                    }
+                    else -> return
+                }
+            }
+            val finalId = oid.ifEmpty { clientOid }
+            if (finalId.isNotEmpty()) {
+                val side = if (tradeType == 2) OrderSide.SELL else OrderSide.BUY
+                val statusStr = when (statusCode) {
+                    2 -> "FILLED"
+                    3 -> "PARTIALLY_FILLED"
+                    4 -> "CANCELED"
+                    5 -> "CANCELED"
+                    else -> "NEW"
+                }
+                sink.onLivePrivateOrder(finalId, canonicalSym, side, statusStr, price, cumQty, sendTime)
+            }
+        } else if (channel.contains("private.deals") || payloadField == 306) {
+            var oid: String? = null
+            var price = 0.0
+            var qty = 0.0
+            var fee = 0.0
+            var tradeType = 1
+            var p = 0
+            while (p < pl.size) {
+                val tag = readVarint(pl, p)
+                p = nextVarintPos(pl, p)
+                val f = (tag ushr 3).toInt()
+                val w = (tag and 7L).toInt()
+                when (w) {
+                    0 -> {
+                        val v = readVarint(pl, p).toInt()
+                        p = nextVarintPos(pl, p)
+                        if (f == 3 || f == 4) tradeType = v
+                    }
+                    2 -> {
+                        val len = readVarint(pl, p).toInt()
+                        p = nextVarintPos(pl, p)
+                        if (len < 0 || p + len > pl.size) return
+                        val s = String(pl, p, len, Charsets.UTF_8)
+                        when (f) {
+                            1 -> price = s.toDoubleOrNull() ?: price
+                            2 -> qty = s.toDoubleOrNull() ?: qty
+                            5 -> oid = s
+                            7 -> fee = s.toDoubleOrNull() ?: fee
+                        }
+                        p += len
+                    }
+                    else -> return
+                }
+            }
+            if (price > 0.0 && qty > 0.0) {
+                val side = if (tradeType == 2) OrderSide.SELL else OrderSide.BUY
+                sink.onLivePrivateTrade(oid, canonicalSym, side, price, qty, fee, sendTime)
+            }
+        }
+    }
+
+    private fun readVarint(buf: ByteArray, start: Int): Long {
+        var v = 0L
+        var shift = 0
+        var idx = start
+        while (idx < buf.size && shift < 63) {
+            val b = buf[idx].toInt() and 0xFF
+            v = v or ((b and 0x7F).toLong() shl shift)
+            if ((b and 0x80) == 0) break
+            shift += 7
+            idx++
+        }
+        return v
+    }
+
+    private fun nextVarintPos(buf: ByteArray, start: Int): Int {
+        var idx = start
+        while (idx < buf.size) {
+            if ((buf[idx].toInt() and 0x80) == 0) return idx + 1
+            idx++
+        }
+        return idx
+    }
+
+    private fun decodeMexcPrivateOrderStatus(sVal: MiniJson.Val?, statusStr: String?): String {
+        if (!statusStr.isNullOrBlank()) return statusStr.uppercase()
+        return when (sVal) {
+            is MiniJson.Val.Num -> when (sVal.v.toInt()) {
+                1 -> "NEW"
+                2 -> "FILLED"
+                3 -> "PARTIALLY_FILLED"
+                4 -> "CANCELED"
+                5 -> "CANCELED"
+                else -> "NEW"
+            }
+            is MiniJson.Val.Str -> when (sVal.v.uppercase()) {
+                "1" -> "NEW"
+                "2" -> "FILLED"
+                "3" -> "PARTIALLY_FILLED"
+                "4", "5" -> "CANCELED"
+                else -> sVal.v.uppercase()
+            }
+            else -> "NEW"
+        }
+    }
+
+    private fun normalizeSymbol(raw: String): String {
+        val idx = SovereignConfig.symbolIndexOf(raw)
+        return if (idx >= 0) SovereignConfig.TRADING_PAIRS[idx] else raw
+    }
+
+    /**
      * Android Translation Guard #2: 1 combined MEXC subscription socket (wbs-api.mexc.com, Protobuf .pb streams, 20 <= 30 cap).
      */
     private fun connectMexcWebSocket() {
@@ -469,15 +1245,13 @@ class WsHub(
                 // Text messages on wbs-api.mexc.com are JSON control ACKs / PONGs; only market frames contain "d":
                 if (text.contains("\"d\":")) {
                     mexcMsgCounter.incrementAndGet()
-                    val bytes = text.toByteArray(Charsets.UTF_8)
-                    sink.onRawFeedBytes(bytes, bytes.size, nowMsFn())
+                    dispatchTextFrameZeroCopy(text, nowMsFn())
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 mexcMsgCounter.incrementAndGet()
-                val raw = bytes.toByteArray()
-                sink.onRawFeedBytes(raw, raw.size, nowMsFn())
+                dispatchBinaryFrameZeroCopy(bytes, nowMsFn())
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -513,14 +1287,12 @@ class WsHub(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 binanceMsgCounter.incrementAndGet()
-                val bytes = text.toByteArray(Charsets.UTF_8)
-                sink.onRawFeedBytes(bytes, bytes.size, nowMsFn())
+                dispatchTextFrameZeroCopy(text, nowMsFn())
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 binanceMsgCounter.incrementAndGet()
-                val raw = bytes.toByteArray()
-                sink.onRawFeedBytes(raw, raw.size, nowMsFn())
+                dispatchBinaryFrameZeroCopy(bytes, nowMsFn())
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -554,6 +1326,17 @@ class WsHub(
         else -> 0.0
     }
 
+    private fun hmacSha256Hex(secret: String, data: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        val bytes = mac.doFinal(data.toByteArray(Charsets.UTF_8))
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            sb.append(String.format(Locale.US, "%02x", b))
+        }
+        return sb.toString()
+    }
+
     private inner class MexcRestLiveClient : LiveOrderClient {
         override fun createPostOnlyLimitOrderAsync(
             symbol: String,
@@ -574,7 +1357,12 @@ class WsHub(
             val qtyStr = BigDecimal.valueOf(amount).stripTrailingZeros().toPlainString()
             val priceStr = BigDecimal.valueOf(price).stripTrailingZeros().toPlainString()
 
-            enqueueRateLimitedRest {
+            enqueueRateLimitedRest(
+                priority = RestPriority.P1_ORDER,
+                onShed = {
+                    sink.onLiveOrderRejected(clientOrderId, "RATE_QUEUE_SHED", onRejected)
+                },
+            ) {
                 try {
                     val ts = System.currentTimeMillis() + serverTimeOffsetMs
                     val query = "symbol=$exSym&side=$sideStr&type=LIMIT_MAKER&quantity=$qtyStr&price=$priceStr&newClientOrderId=$clientOrderId&recvWindow=5000&timestamp=$ts"
@@ -586,12 +1374,17 @@ class WsHub(
                         .build()
                     client.newCall(req).execute().use { resp ->
                         val body = resp.body?.string() ?: ""
+                        if (resp.code == 429 || resp.code == 418) {
+                            handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "NEW_ORDER_$exSym")
+                        }
                         if (resp.isSuccessful) {
                             val exId = MiniJson.parse(body)?.asObj()?.get("orderId")?.asStr()?.ifEmpty { clientOrderId }
                                 ?: clientOrderId
                             sink.onLiveOrderAccepted(clientOrderId, exId, onAccepted)
                         } else {
-                            sink.onLiveOrderRejected(clientOrderId, "HTTP_${resp.code}", onRejected)
+                            val errCode = MiniJson.parse(body)?.asObj()?.get("code")?.asInt(0) ?: 0
+                            val errMsg = if (errCode != 0) "HTTP_${resp.code}_$errCode" else "HTTP_${resp.code}"
+                            sink.onLiveOrderRejected(clientOrderId, errMsg, onRejected)
                         }
                     }
                 } catch (e: Exception) {
@@ -606,19 +1399,52 @@ class WsHub(
             val exSym = symbol.replace("/", "")
             val qtyStr = BigDecimal.valueOf(amount).stripTrailingZeros().toPlainString()
             val priceStr = BigDecimal.valueOf(collarPrice).stripTrailingZeros().toPlainString()
-            enqueueRateLimitedRest {
-                try {
-                    val ts = System.currentTimeMillis() + serverTimeOffsetMs
-                    val query = "symbol=$exSym&side=SELL&type=LIMIT&timeInForce=IOC&quantity=$qtyStr&price=$priceStr&recvWindow=5000&timestamp=$ts"
-                    val sig = hmacSha256Hex(creds.apiSecret, query)
-                    val req = Request.Builder()
-                        .url("$MEXC_REST_BASE/api/v3/order?$query&signature=$sig")
-                        .header("X-MEXC-APIKEY", creds.apiKey)
-                        .post(ByteArray(0).toRequestBody(null))
-                        .build()
-                    client.newCall(req).execute().close()
-                } catch (_: Exception) {
+            enqueueRateLimitedRest(priority = RestPriority.P0_CRITICAL) {
+                var lastErr = "UNKNOWN"
+                for (attempt in 0 until 3) {
+                    try {
+                        val ts = System.currentTimeMillis() + serverTimeOffsetMs
+                        val query = "symbol=$exSym&side=SELL&type=LIMIT&timeInForce=IOC&quantity=$qtyStr&price=$priceStr&recvWindow=5000&timestamp=$ts"
+                        val sig = hmacSha256Hex(creds.apiSecret, query)
+                        val req = Request.Builder()
+                            .url("$MEXC_REST_BASE/api/v3/order?$query&signature=$sig")
+                            .header("X-MEXC-APIKEY", creds.apiKey)
+                            .post(ByteArray(0).toRequestBody(null))
+                            .build()
+                        client.newCall(req).execute().use { resp ->
+                            val body = resp.body?.string() ?: ""
+                            if (resp.isSuccessful) {
+                                val obj = MiniJson.parse(body)?.asObj()
+                                val oid = obj?.get("orderId")?.asStr()?.ifEmpty { null }
+                                val filled = parseJsonNumberOrStr(obj?.get("executedQty"))
+                                val px = parseJsonNumberOrStr(obj?.get("price")).takeIf { it > 0.0 } ?: collarPrice
+                                val status = obj?.get("status")?.asStr()?.ifEmpty { "FILLED" } ?: "FILLED"
+                                if (oid != null && filled > 0.0) {
+                                    sink.onLivePrivateOrder(oid, normalizeSymbol(exSym), OrderSide.SELL, status, px, filled, nowMsFn())
+                                }
+                                return@enqueueRateLimitedRest
+                            }
+                            if (resp.code == 429 || resp.code == 418) {
+                                val waitMs = handleRateLimitResponse(resp.code, resp.header("Retry-After"), attempt, "CB_IOC_$exSym")
+                                lastErr = "HTTP_${resp.code}"
+                                if (attempt < 2) Thread.sleep(min(2_500L, waitMs))
+                            } else if (resp.code in 500..599 && attempt < 2) {
+                                lastErr = "HTTP_${resp.code}"
+                                Thread.sleep(250L shl attempt)
+                            } else {
+                                val errCode = MiniJson.parse(body)?.asObj()?.get("code")?.asInt(0) ?: 0
+                                reportRestError("CB_IOC_$exSym", "HTTP_${resp.code}_$errCode")
+                                return@enqueueRateLimitedRest
+                            }
+                        }
+                    } catch (e: Exception) {
+                        lastErr = e.message ?: "NET_ERR"
+                        if (attempt < 2) {
+                            try { Thread.sleep(250L shl attempt) } catch (_: InterruptedException) { break }
+                        }
+                    }
                 }
+                reportRestError("CB_IOC_$exSym", "FAILED_AFTER_RETRIES: $lastErr")
             }
         }
 
@@ -630,12 +1456,12 @@ class WsHub(
         ) {
             val creds = apiCredentials
             if (!creds.hasCredentials || creds.paperTrading) {
-                onError()
+                sink.onLiveCancelResult(exchangeOrderIdOrClientId, false, "NO_LIVE_CREDENTIALS", onSuccess, onError)
                 return
             }
             val exSym = symbol.replace("/", "")
             val paramName = if (exchangeOrderIdOrClientId.startsWith("mk-")) "origClientOrderId" else "orderId"
-            enqueueRateLimitedRest {
+            enqueueRateLimitedRest(priority = RestPriority.P0_CRITICAL) {
                 try {
                     val ts = System.currentTimeMillis() + serverTimeOffsetMs
                     val query = "symbol=$exSym&$paramName=$exchangeOrderIdOrClientId&recvWindow=5000&timestamp=$ts"
@@ -646,23 +1472,84 @@ class WsHub(
                         .delete()
                         .build()
                     client.newCall(req).execute().use { resp ->
-                        if (resp.isSuccessful) onSuccess() else onError()
+                        val body = resp.body?.string() ?: ""
+                        if (resp.code == 429 || resp.code == 418) {
+                            handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "CANCEL_$exSym")
+                        }
+                        if (resp.isSuccessful) {
+                            sink.onLiveCancelResult(exchangeOrderIdOrClientId, true, null, onSuccess, onError)
+                        } else {
+                            val errCode = MiniJson.parse(body)?.asObj()?.get("code")?.asInt(0) ?: 0
+                            val msg = if (errCode != 0) "HTTP_${resp.code}_$errCode" else "HTTP_${resp.code}"
+                            sink.onLiveCancelResult(exchangeOrderIdOrClientId, false, msg, onSuccess, onError)
+                        }
                     }
-                } catch (_: Exception) {
-                    onError()
+                } catch (e: Exception) {
+                    sink.onLiveCancelResult(
+                        exchangeOrderIdOrClientId,
+                        false,
+                        e.message ?: "NET_ERR",
+                        onSuccess,
+                        onError,
+                    )
                 }
             }
         }
 
-        private fun hmacSha256Hex(secret: String, data: String): String {
-            val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(secret.toByteArray(Charsets.UTF_8), "HmacSHA256"))
-            val bytes = mac.doFinal(data.toByteArray(Charsets.UTF_8))
-            val sb = StringBuilder(bytes.size * 2)
-            for (b in bytes) {
-                sb.append(String.format(Locale.US, "%02x", b))
+        override fun queryOrderStatusAsync(
+            exchangeOrderIdOrClientId: String,
+            symbol: String,
+            onResult: (status: String, filled: Double, price: Double) -> Unit,
+            onError: () -> Unit,
+        ) {
+            val creds = apiCredentials
+            if (!creds.hasCredentials || creds.paperTrading) {
+                sink.onLiveOrderStatusError(onError)
+                return
             }
-            return sb.toString()
+            val exSym = symbol.replace("/", "")
+            val paramName = if (exchangeOrderIdOrClientId.startsWith("mk-")) "origClientOrderId" else "orderId"
+            enqueueRateLimitedRest(priority = RestPriority.P0_CRITICAL) {
+                try {
+                    val ts = System.currentTimeMillis() + serverTimeOffsetMs
+                    val query = "symbol=$exSym&$paramName=$exchangeOrderIdOrClientId&recvWindow=5000&timestamp=$ts"
+                    val sig = hmacSha256Hex(creds.apiSecret, query)
+                    val req = Request.Builder()
+                        .url("$MEXC_REST_BASE/api/v3/order?$query&signature=$sig")
+                        .header("X-MEXC-APIKEY", creds.apiKey)
+                        .get()
+                        .build()
+                    client.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string() ?: ""
+                        if (resp.code == 429 || resp.code == 418) {
+                            handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "QUERY_ORDER_$exSym")
+                        }
+                        if (resp.isSuccessful && body.isNotEmpty()) {
+                            val obj = MiniJson.parse(body)?.asObj()
+                            if (obj != null) {
+                                val status = obj["status"]?.asStr()?.ifEmpty { "NEW" } ?: "NEW"
+                                val filled = parseJsonNumberOrStr(obj["executedQty"])
+                                val rawPx = parseJsonNumberOrStr(obj["price"])
+                                val cumQuote = parseJsonNumberOrStr(obj["cummulativeQuoteQty"])
+                                val px = if (rawPx > 0.0) {
+                                    rawPx
+                                } else if (filled > 0.0 && cumQuote > 0.0) {
+                                    cumQuote / filled
+                                } else {
+                                    0.0
+                                }
+                                sink.onLiveOrderStatus(exchangeOrderIdOrClientId, status, filled, px, onResult)
+                                return@enqueueRateLimitedRest
+                            }
+                        }
+                        reportRestError("QUERY_ORDER_$exSym", "HTTP_${resp.code}")
+                        sink.onLiveOrderStatusError(onError)
+                    }
+                } catch (e: Exception) {
+                    reportRestError("QUERY_ORDER_$exSym", e.message ?: "NET_ERR")
+                    sink.onLiveOrderStatusError(onError)
+                }
+            }
         }
     }
 }

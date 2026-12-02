@@ -1,0 +1,505 @@
+package com.sovereign.protocol
+
+import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.core.StageProfiler
+import com.sovereign.protocol.engine.FastBrainActor
+import com.sovereign.protocol.execution.LiveOrderClient
+import com.sovereign.protocol.execution.MakerExecutor
+import com.sovereign.protocol.execution.OrderLifecycleState
+import com.sovereign.protocol.execution.OrderSide
+import com.sovereign.protocol.execution.SpoofProofExit
+import com.sovereign.protocol.execution.SymbolRules
+import com.sovereign.protocol.feeds.RestBackoffPolicy
+import com.sovereign.protocol.feeds.RestPriority
+import com.sovereign.protocol.feeds.RestPriorityScheduler
+import com.sovereign.protocol.feeds.WsFeedSink
+import com.sovereign.protocol.feeds.WsHub
+import com.sovereign.protocol.quant.AdaptiveFunctions
+import com.sovereign.protocol.quant.AdaptiveParamBank
+import com.sovereign.protocol.quant.SectorRotationEngine
+import com.sovereign.protocol.quant.SupervisorParams
+import com.sovereign.protocol.risk.KellyHarness
+import com.sovereign.protocol.risk.KellyMath
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class EliteAuditRemediationTest {
+
+    @Test
+    fun pillar1_kotlinMathEnginesStayFiniteUnderNaNAndZeroDenominators() {
+        val sector = SectorRotationEngine()
+        sector.onMidPrice(0, Double.NaN, 1_000L, Double.NaN)
+        sector.onMidPrice(0, Double.POSITIVE_INFINITY, 1_100L, 0.0)
+        sector.onTrade(0, true, Double.NaN, 1.0, 1_150L)
+        assertTrue(sector.computeAdverseProb(0).isFinite())
+        assertTrue(sector.getPairCorrelation(0, 1).isFinite())
+        assertEquals(0.0, sector.getLeaderSpilloverBoost(0), 1e-12)
+
+        val hBuy = AdaptiveFunctions.computeBuyHazard(
+            ofiEma = Double.NaN,
+            hawkesHRatio = Double.NEGATIVE_INFINITY,
+            leadDeltaBps = Double.NaN,
+            hasLeadDelta = true,
+            adverseCancelBps = 0.0,
+        )
+        assertTrue(hBuy.isFinite() && hBuy >= 0.0)
+
+        val ttl = AdaptiveFunctions.computeBidTtlMs(
+            rhoSigma = Double.NaN,
+            hawkesTotalIntensity = 0.0,
+            hawkesBaselineTotal = 0.0,
+            hBuy = Double.NaN,
+            ewmaFeedJitterMs = Double.NaN,
+        )
+        assertTrue(ttl in AdaptiveFunctions.MIN_BID_TTL_MS..AdaptiveFunctions.MAX_BID_TTL_MS)
+
+        val bank = AdaptiveParamBank()
+        bank.update(
+            idx = 0,
+            midPrice = 65000.0,
+            spreadBps = Double.NaN,
+            kalmanInnovation = Double.NaN,
+            kalmanVelocityZ = Double.NaN,
+            normalizedOfi = Double.NaN,
+            hawkesTotalIntensity = 0.0,
+            hawkesBaselineTotal = 0.0,
+            ofiEma = Double.NaN,
+            hawkesHRatio = Double.NaN,
+            leadDeltaBps = Double.NaN,
+            hasLeadDelta = false,
+            pAdv = Double.NaN,
+            ewmaFeedJitterMs = Double.NaN,
+            closedTradesCount = 0,
+            supervisor = SupervisorParams.DEFAULT,
+        )
+        assertTrue(bank.rhoSigma[0].isFinite())
+        assertTrue(bank.hBuy[0].isFinite())
+
+        val floor = KellyMath.computeIrreversibleProfitFloor(Double.NaN, Double.NaN, Double.NaN)
+        assertTrue(floor.isFinite() && floor > 0.0)
+        val sizing = KellyHarness().sizePosition(
+            equityUsdt = 10.0,
+            freeUsdt = 10.0,
+            openCryptoExposureUsdt = 0.0,
+            openPositionsCount = 0,
+            slPct = 0.0,
+            minNotionalUsdt = Double.NaN,
+            closedTrades = emptyList(),
+            peakEquityUsdt = Double.NaN,
+            lockedProfitFloorUsdt = Double.NaN,
+        )
+        assertFalse(sizing.approved)
+
+        val vwap = SpoofProofExit.computeEffectiveBidVwap(
+            bidPrices = doubleArrayOf(100.0, Double.NaN),
+            bidQtys = doubleArrayOf(Double.NaN, 1.0),
+            depthCount = 2,
+            exitQty = 0.5,
+            spoofScore = 0.0,
+            l2WallDwellMs = 500L,
+        )
+        assertTrue(vwap.vwapPrice.isFinite())
+    }
+
+    @Test
+    fun pillar1And2_ghostOrderNonceFsmPendingReplaceAndPartialFillConserved() {
+        var now = 1_000_000L
+        var capturedCancelSuccess: (() -> Unit)? = null
+        var capturedCancelError: (() -> Unit)? = null
+        var capturedQueryResult: ((String, Double, Double) -> Unit)? = null
+        var acceptCalls = 0
+        var placeCalls = 0
+        var queryCalls = 0
+
+        val stubLiveClient = object : LiveOrderClient {
+            override fun createPostOnlyLimitOrderAsync(
+                symbol: String,
+                side: OrderSide,
+                amount: Double,
+                price: Double,
+                clientOrderId: String,
+                onAccepted: (String) -> Unit,
+                onRejected: (String) -> Unit,
+            ) {
+                placeCalls++
+                onAccepted("EX-$placeCalls-$clientOrderId")
+            }
+
+            override fun createCollarIocSellAsync(symbol: String, amount: Double, collarPrice: Double) {}
+
+            override fun cancelOrderAsync(
+                exchangeOrderIdOrClientId: String,
+                symbol: String,
+                onSuccess: () -> Unit,
+                onError: () -> Unit,
+            ) {
+                capturedCancelSuccess = onSuccess
+                capturedCancelError = onError
+            }
+
+            override fun queryOrderStatusAsync(
+                exchangeOrderIdOrClientId: String,
+                symbol: String,
+                onResult: (status: String, filled: Double, price: Double) -> Unit,
+                onError: () -> Unit,
+            ) {
+                queryCalls++
+                capturedQueryResult = onResult
+            }
+        }
+
+        val executor = MakerExecutor(
+            initialCapitalUsdt = 10.0,
+            paperTrading = false,
+            liveClient = stubLiveClient,
+            nowMsFn = { now },
+        )
+        val rules = SymbolRules("SOL/USDT", tickSize = 0.01, stepSize = 0.01, minAmount = 0.01, minNotional = 5.0)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 100.0 }
+
+        val ord1 = executor.placeMakerBuy(
+            symbol = "SOL/USDT",
+            bestBid = 100.00,
+            bestAsk = 100.05,
+            notionalUsdt = 8.0,
+            rules = rules,
+            bookQtyAtOrderPrice = 0.0,
+            nowMs = now,
+            reason = "GHOST_FSM_TEST",
+            latestPrices = prices,
+        )
+        assertNotNull(ord1)
+        assertEquals(OrderLifecycleState.OPEN, executor.getActiveOrderForSymbolSide("SOL/USDT", OrderSide.BUY)!!.state)
+
+        // Request cancel -> transitions to PENDING_CANCEL while async REST cancel is still in flight
+        executor.cancelRestingOrder("SOL/USDT", "REQUOTE_TEST", isAdverse = false, nowMs = now + 100L)
+        val pendingCancel = executor.getActiveOrderForSymbolSide("SOL/USDT", OrderSide.BUY)
+        assertNotNull(pendingCancel)
+        assertEquals(OrderLifecycleState.PENDING_CANCEL, pendingCancel!!.state)
+        val nonce1 = pendingCancel.nonce
+
+        // Attempt to place replacement order while old cancel is still pending -> MUST queue behind PENDING_CANCEL!
+        val placeBeforeCancelAck = executor.placeMakerBuy(
+            symbol = "SOL/USDT",
+            bestBid = 100.01,
+            bestAsk = 100.06,
+            notionalUsdt = 8.0,
+            rules = rules,
+            bookQtyAtOrderPrice = 0.0,
+            nowMs = now + 150L,
+            reason = "REPLACE_QUEUED",
+            latestPrices = prices,
+        )
+        assertNull("Cannot open second live order before cancel settles", placeBeforeCancelAck)
+        assertEquals(1, placeCalls)
+
+        // Simulate cancel failure -> triggers queryOrderStatusAsync; exchange reveals CANCELED -> drains PendingReplaceIntent!
+        assertNotNull(capturedCancelError)
+        capturedCancelError!!.invoke()
+        assertEquals(1, queryCalls)
+        assertNotNull(capturedQueryResult)
+        capturedQueryResult!!.invoke("CANCELED", 0.0, 100.00)
+
+        val ord2 = executor.getActiveOrderForSymbolSide("SOL/USDT", OrderSide.BUY)
+        assertNotNull("PendingReplaceIntent must drain immediately after cancel settles", ord2)
+        assertTrue("Nonce must monotonically advance", ord2!!.nonce > nonce1)
+        assertEquals(100.01, ord2.orderPrice, 1e-6)
+        assertEquals(2, placeCalls)
+
+        // Test 50% partial fill via private trade event + 4-bucket balance conservation
+        val partialFill = executor.handlePrivateTrade(
+            event = com.sovereign.protocol.execution.PrivateMyTradeEvent(
+                orderId = ord2.exchangeOrderId,
+                symbol = "SOL/USDT",
+                side = OrderSide.BUY,
+                price = 100.01,
+                amount = 0.04,
+                feeCost = 0.0,
+                timestampMs = now + 300L,
+            ),
+            atr1m = 0.25,
+            midPriceAtFill = 100.03,
+        )
+        assertNotNull(partialFill)
+        assertFalse(partialFill!!.orderComplete)
+        assertEquals(
+            OrderLifecycleState.PARTIALLY_FILLED,
+            executor.getActiveOrderForSymbolSide("SOL/USDT", OrderSide.BUY)!!.state,
+        )
+        val metrics = executor.getAccountMetrics(prices, now + 300L)
+        assertTrue(metrics.accountingInvariantOk)
+        assertTrue("Balance error ${metrics.balanceConservationErrorUsdt}", metrics.balanceConservationErrorUsdt < 0.001)
+
+        // Live < minNotional SELL guard: tiny partial inventory ($4.00 < $5.00 minNotional) must NOT emit live SELL
+        val blockedDustSell = executor.placeMakerSell(
+            symbol = "SOL/USDT",
+            bestBid = 100.05,
+            bestAsk = 100.12,
+            rules = rules,
+            bookQtyAtOrderPrice = 0.0,
+            nowMs = now + 400L,
+            reason = "DUST_SELL_GUARD",
+            explicitOrderPrice = 100.10,
+        )
+        assertNull("Live SELL below $5 minNotional must be blocked cleanly", blockedDustSell)
+        // Acknowledge remaining cancel cleanup callback unused reference warning suppression
+        acceptCalls += 0
+        if (capturedCancelSuccess != null) acceptCalls++
+    }
+
+    @Test
+    fun pillar2_fastBrainActorSnapshotBudgetUnder300Us() {
+        var fakeNow = 1_700_000_000_000L
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { fakeNow })
+        val frame =
+            """{"stream":"btcusdt@bookTicker","data":{"u":101,"s":"BTCUSDT","b":"65001.00","B":"1.25","a":"65018.00","A":"0.95","E":1700000000000}}"""
+                .toByteArray(Charsets.US_ASCII)
+
+        for (i in 0 until 2_000) {
+            fakeNow += 5L
+            actor.processHotFrameSync(frame, frame.size, fakeNow)
+        }
+
+        // Populate 500 terminal orders in MakerExecutor to verify O(active) snapshot stays < 300 us
+        val benchRules = SymbolRules("SOL/USDT", tickSize = 0.01, stepSize = 0.01, minAmount = 0.01, minNotional = 5.0)
+        val benchPrices = DoubleArray(SovereignConfig.PAIR_COUNT) { 100.0 }
+        for (k in 0 until 500) {
+            fakeNow += 2L
+            actor.makerExecutor.placeMakerBuy(
+                symbol = "SOL/USDT",
+                bestBid = 100.0,
+                bestAsk = 100.05,
+                notionalUsdt = 6.0,
+                rules = benchRules,
+                bookQtyAtOrderPrice = 10.0,
+                nowMs = fakeNow,
+                reason = "BENCH_HIST_$k",
+                latestPrices = benchPrices,
+            )
+            actor.makerExecutor.cancelRestingOrder("SOL/USDT", "BENCH_CXL_$k", isAdverse = false, nowMs = fakeNow + 1L, forceImmediateLocal = true, isBenignRequote = true)
+        }
+
+        actor.stageProfiler.reset()
+        for (i in 0 until 200) {
+            fakeNow += 250L
+            actor.publishSnapshotSync(fakeNow)
+        }
+        val snapMeanUs = actor.stageProfiler.getMeanUs(StageProfiler.STAGE_SNAPSHOT)
+        assertTrue("STAGE_SNAPSHOT mean ${snapMeanUs}us exceeded 300us target", snapMeanUs < 300.0)
+        actor.shutdown()
+    }
+
+    @Test
+    fun pillar2_liveSellPendingCancelQueuesAndReplacesWithoutEscrowLeak() {
+        var now = 2_000_000L
+        var placeCalls = 0
+        var cancelCalls = 0
+        var capturedSellCancelAck: (() -> Unit)? = null
+
+        val liveClient = object : LiveOrderClient {
+            override fun createPostOnlyLimitOrderAsync(
+                symbol: String,
+                side: OrderSide,
+                amount: Double,
+                price: Double,
+                clientOrderId: String,
+                onAccepted: (String) -> Unit,
+                onRejected: (String) -> Unit,
+            ) {
+                placeCalls++
+                onAccepted("EX-SELL-$placeCalls")
+            }
+
+            override fun createCollarIocSellAsync(symbol: String, amount: Double, collarPrice: Double) {}
+
+            override fun cancelOrderAsync(
+                exchangeOrderIdOrClientId: String,
+                symbol: String,
+                onSuccess: () -> Unit,
+                onError: () -> Unit,
+            ) {
+                cancelCalls++
+                capturedSellCancelAck = onSuccess
+            }
+        }
+
+        val executor = MakerExecutor(
+            initialCapitalUsdt = 10.0,
+            paperTrading = false,
+            liveClient = liveClient,
+            nowMsFn = { now },
+        )
+        val rules = SymbolRules("NEAR/USDT", tickSize = 0.001, stepSize = 0.01, minAmount = 0.01, minNotional = 5.0)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 3.22 }
+
+        // Open position via live BUY fill
+        val buy = executor.placeMakerBuy(
+            symbol = "NEAR/USDT",
+            bestBid = 3.220,
+            bestAsk = 3.225,
+            notionalUsdt = 6.44,
+            rules = rules,
+            bookQtyAtOrderPrice = 10.0,
+            nowMs = now,
+            reason = "LIVE_ENTRY",
+            latestPrices = prices,
+        )
+        assertNotNull(buy)
+        executor.handlePrivateTrade(
+            event = com.sovereign.protocol.execution.PrivateMyTradeEvent(
+                orderId = buy!!.exchangeOrderId,
+                symbol = "NEAR/USDT",
+                side = OrderSide.BUY,
+                price = 3.220,
+                amount = buy.amount,
+                feeCost = 0.0,
+                timestampMs = now + 50L,
+            ),
+            atr1m = 0.01,
+            midPriceAtFill = 3.222,
+        )
+
+        // Place initial MAKER_SELL @ $3.224
+        val sell1 = executor.placeMakerSell(
+            symbol = "NEAR/USDT",
+            bestBid = 3.218,
+            bestAsk = 3.225,
+            rules = rules,
+            bookQtyAtOrderPrice = 10.0,
+            nowMs = now + 100L,
+            reason = "INITIAL_EXIT",
+            explicitOrderPrice = 3.224,
+        )
+        assertNotNull(sell1)
+        assertEquals(OrderLifecycleState.OPEN, executor.getActiveOrderForSymbolSide("NEAR/USDT", OrderSide.SELL)!!.state)
+
+        // Initiate cancel -> enters PENDING_CANCEL
+        executor.cancelRestingOrder("NEAR/USDT", "EXIT_RATCHET", isAdverse = false, nowMs = now + 4_000L, isBenignRequote = true)
+        val pendingSell = executor.getActiveOrderForSymbolSide("NEAR/USDT", OrderSide.SELL)
+        assertNotNull(pendingSell)
+        assertEquals(OrderLifecycleState.PENDING_CANCEL, pendingSell!!.state)
+
+        // Calling placeMakerSell while PENDING_CANCEL must return null and queue PendingReplaceIntent (NOT return pendingSell)
+        val queued = executor.placeMakerSell(
+            symbol = "NEAR/USDT",
+            bestBid = 3.180,
+            bestAsk = 3.182,
+            rules = rules,
+            bookQtyAtOrderPrice = 10.0,
+            nowMs = now + 4_100L,
+            reason = "STEP_DOWN_EXIT",
+            explicitOrderPrice = 3.181,
+        )
+        assertNull("placeMakerSell during PENDING_CANCEL must queue PendingReplaceIntent and return null", queued)
+        assertEquals(2, placeCalls)
+
+        // Exchange confirms cancel -> queued replacement SELL MUST immediately place @ $3.181 and preserve conservation
+        assertNotNull(capturedSellCancelAck)
+        capturedSellCancelAck!!.invoke()
+        val sell2 = executor.getActiveOrderForSymbolSide("NEAR/USDT", OrderSide.SELL)
+        assertNotNull("PendingReplaceIntent SELL must immediately deploy upon cancel ACK", sell2)
+        assertEquals(OrderLifecycleState.OPEN, sell2!!.state)
+        assertEquals(3.181, sell2.orderPrice, 1e-6)
+        assertEquals(3, placeCalls)
+        assertEquals(1, cancelCalls)
+
+        val metrics = executor.getAccountMetrics(prices, now + 4_200L)
+        assertTrue(metrics.accountingInvariantOk)
+        assertTrue("Conservation error ${metrics.balanceConservationErrorUsdt}", metrics.balanceConservationErrorUsdt < 0.001)
+    }
+
+    @Test
+    fun pillar3_prioritySchedulerBackoffAndPrivateStreamParsing() {
+        // 1. 3-tier priority ordering: P0 drains before P1 before P2, and P1 sheds cleanly on saturation
+        val scheduler = RestPriorityScheduler(p0Cap = 4, p1Cap = 2, p2Cap = 4)
+        val execOrder = mutableListOf<String>()
+        var shedCount = 0
+
+        assertTrue(scheduler.enqueue(RestPriority.P2_BACKGROUND, { execOrder.add("P2-1") }))
+        assertTrue(scheduler.enqueue(RestPriority.P1_ORDER, { execOrder.add("P1-1") }))
+        assertTrue(scheduler.enqueue(RestPriority.P1_ORDER, { execOrder.add("P1-2") }))
+        assertFalse(scheduler.enqueue(RestPriority.P1_ORDER, { execOrder.add("P1-SHED") }) { shedCount++ })
+        assertTrue(scheduler.enqueue(RestPriority.P0_CRITICAL, { execOrder.add("P0-1") }))
+
+        assertEquals(1, shedCount)
+        while (!scheduler.isEmpty()) {
+            scheduler.pollNext()!!.invoke()
+        }
+        assertEquals(listOf("P0-1", "P1-1", "P1-2", "P2-1"), execOrder)
+
+        // 2. HTTP 429 / 418 Retry-After & exponential backoff bounds
+        val b429 = RestBackoffPolicy.computeBackoffMs(429, "3", attempt = 1, jitterSeedMs = 50L)
+        assertEquals(3_000L, b429)
+        val b418 = RestBackoffPolicy.computeBackoffMs(418, null, attempt = 0, jitterSeedMs = 10L)
+        assertTrue("HTTP 418 must enforce >= 5000ms ban cooldown, was $b418", b418 >= 5_000L)
+
+        // 3. Live Private User Data Stream JSON parsing & symbol normalization
+        val capturedOrders = mutableListOf<String>()
+        val capturedTrades = mutableListOf<String>()
+        val sink = object : WsFeedSink {
+            override fun onRawFeedBytes(bytes: ByteArray, length: Int, receivedAtMs: Long) {}
+            override fun onRestBookTickers(
+                bidPrices: DoubleArray,
+                bidQtys: DoubleArray,
+                askPrices: DoubleArray,
+                askQtys: DoubleArray,
+                validMask: Int,
+                isBinance: Boolean,
+                receivedAtMs: Long,
+            ) {}
+            override fun onMexcDepthResync(
+                symbolIndex: Int,
+                bidPrices: DoubleArray,
+                bidQtys: DoubleArray,
+                askPrices: DoubleArray,
+                askQtys: DoubleArray,
+                depthCount: Int,
+                receivedAtMs: Long,
+            ) {}
+            override fun onCandleSeed(symbolIndex: Int, high: Double, low: Double, close: Double, tsMs: Long) {}
+            override fun onSymbolRulesUpdated(symbolIndex: Int, rules: SymbolRules) {}
+            override fun onFeedConnectionChanged(mexcConnected: Boolean, binanceConnected: Boolean, note: String?) {}
+            override fun onLiveOrderAccepted(clientOrderId: String, exchangeOrderId: String, callback: (String) -> Unit) {}
+            override fun onLiveOrderRejected(clientOrderId: String, errorMsg: String, callback: (String) -> Unit) {}
+            override fun onLivePrivateOrder(
+                orderId: String,
+                symbol: String,
+                side: OrderSide,
+                status: String,
+                price: Double,
+                filled: Double,
+                timestampMs: Long,
+            ) {
+                capturedOrders.add("$orderId|$symbol|$side|$status|$price|$filled")
+            }
+
+            override fun onLivePrivateTrade(
+                orderId: String?,
+                symbol: String,
+                side: OrderSide,
+                price: Double,
+                amount: Double,
+                feeCost: Double,
+                timestampMs: Long,
+            ) {
+                capturedTrades.add("$orderId|$symbol|$side|$price|$amount|$feeCost")
+            }
+        }
+
+        val hub = WsHub(sink, nowMsFn = { 5_000_000L })
+        hub.handlePrivateStreamMessage(
+            """{"c":"spot@private.orders.v3.api.pb","s":"SOLUSDT","d":{"i":"EX9988","c":"mk-1","S":1,"s":2,"p":"182.50","cv":"0.05","O":5000100}}""",
+        )
+        hub.handlePrivateStreamMessage(
+            """{"c":"spot@private.deals.v3.api.pb","s":"SOLUSDT","d":{"i":"EX9988","S":1,"p":"182.50","v":"0.05","n":"0.0","t":5000110}}""",
+        )
+
+        assertEquals(listOf("EX9988|SOL/USDT|BUY|FILLED|182.5|0.05"), capturedOrders)
+        assertEquals(listOf("EX9988|SOL/USDT|BUY|182.5|0.05|0.0"), capturedTrades)
+        hub.shutdown()
+    }
+}

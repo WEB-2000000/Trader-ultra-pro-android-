@@ -26,9 +26,12 @@ inline constexpr double MIN_NOTIONAL_USDT = 5.0;
 inline constexpr double TWO_SLOT_EQUITY_USDT = 11.40;
 inline constexpr double CIRCUIT_BREAKER_DD_RATIO = 0.03;
 
-inline constexpr int64_t EPOCH_NS = 250'000'000LL;        // 250 ms ZOH snapshot slice
-inline constexpr int64_t PULSE_HORIZON_NS = 3'500'000'000LL; // 3.5s delayed markout horizon
-inline constexpr int64_t REPRICE_HYST_NS = 500'000'000LL;    // 500 ms reprice hysteresis
+inline constexpr int64_t EPOCH_NS = 250'000'000LL;            // 250 ms ZOH snapshot slice
+inline constexpr int64_t PULSE_HORIZON_NS = 3'500'000'000LL;   // 3.5s delayed markout horizon
+inline constexpr int64_t REPRICE_HYST_NS = 1'500'000'000LL;    // 1.5s downward reprice hysteresis
+inline constexpr int64_t MIN_TOXIC_CANCEL_HOLD_NS = 1'200'000'000LL; // 1.2s min bid hold vs transient trend veto
+inline constexpr int64_t MIN_HOLD_EXIT_NS = 3'500'000'000LL;   // 3.5s anti-whipsaw min hold
+inline constexpr double EXIT_FEE_GUARD_RATIO = 2.5e-4;         // +2.5 bps maker floor guard
 
 enum RegimeState : int32_t {
     REGIME_BENIGN = 0,
@@ -44,6 +47,16 @@ enum ExecAction : int32_t {
     ACTION_PLACE_MAKER_SELL = 4,
     ACTION_MODIFY_MAKER_SELL = 5,
     ACTION_COLLAR_IOC_EXIT = 6
+};
+
+enum OrderStateEnum : int32_t {
+    ORDER_NONE = 0,
+    ORDER_PENDING_NEW = 1,
+    ORDER_OPEN = 2,
+    ORDER_PARTIALLY_FILLED = 3,
+    ORDER_PENDING_CANCEL = 4,
+    ORDER_FILLED = 5,
+    ORDER_EVICTED = 6
 };
 
 // O(1) 64-Bucket Nanosecond Latency Histogram (125 ns linear buckets: [0..7875ns], bucket 63 = >=7875ns)
@@ -198,6 +211,24 @@ struct alignas(64) KernelState {
     alignas(64) double active_ask_px[N_PAD]{};
     alignas(64) int64_t inv_opened_ns[N_PAD]{};
 
+    // --- Ghost-Order Prevention FSM (OrderStateEnum + 64-bit Nonce + Tick-ID) ---
+    alignas(64) int32_t bid_order_state[N_PAD]{};
+    alignas(64) uint64_t bid_order_nonce[N_PAD]{};
+    alignas(64) uint64_t bid_state_tick_id[N_PAD]{};
+    alignas(64) double bid_order_qty[N_PAD]{};
+    alignas(64) double bid_order_filled[N_PAD]{};
+    alignas(64) int64_t bid_pending_cancel_ns[N_PAD]{};
+
+    alignas(64) int32_t ask_order_state[N_PAD]{};
+    alignas(64) uint64_t ask_order_nonce[N_PAD]{};
+    alignas(64) uint64_t ask_state_tick_id[N_PAD]{};
+    alignas(64) double ask_order_qty[N_PAD]{};
+    alignas(64) double ask_order_filled[N_PAD]{};
+    alignas(64) int64_t ask_pending_cancel_ns[N_PAD]{};
+
+    uint64_t next_order_nonce = 1ULL;
+    uint64_t state_tick_seq = 1ULL;
+
     alignas(64) double micro_mx_px[N_PAD]{};
     alignas(64) double micro_bn_px[N_PAD]{};
     alignas(64) int64_t last_exit_ns[N_PAD]{};
@@ -334,6 +365,13 @@ struct alignas(64) KernelState {
     uint64_t total_adverse_cancels = 0ULL;
     uint64_t total_stale_cancels = 0ULL;
 
+    // Per-tick stage telemetry (written on hot path, read off-heap by JNI)
+    uint64_t last_parse_ns = 0ULL;
+    uint64_t last_micro_ns = 0ULL;
+    uint64_t last_graph_ns = 0ULL;
+    uint64_t last_risk_ns = 0ULL;
+    uint64_t last_exec_ns = 0ULL;
+
     // --- Profilers & Ring Buffer ---
     Histogram64 hot_hist{};
     Histogram64 snap_hist{};
@@ -342,32 +380,40 @@ struct alignas(64) KernelState {
     inline double asset_value_usdt() const noexcept {
         double val = 0.0;
         for (int32_t i = 0; i < N_ACTIVE; ++i) {
-            if (inv_qty[i] > 0.0) {
-                const double mark = (best_bid[i] > 0.0 && best_ask[i] > 0.0)
+            if (std::isfinite(inv_qty[i]) && inv_qty[i] > 0.0) {
+                const double mark = (std::isfinite(best_bid[i]) && std::isfinite(best_ask[i]) &&
+                                     best_bid[i] > 0.0 && best_ask[i] > 0.0)
                     ? 0.5 * (best_bid[i] + best_ask[i])
                     : (anchor_price[i] > 0.0 ? anchor_price[i] : inv_entry_px[i]);
-                val += inv_qty[i] * mark;
+                if (std::isfinite(mark) && mark > 0.0) {
+                    val += inv_qty[i] * mark;
+                }
             }
         }
-        return val;
+        return std::isfinite(val) ? val : 0.0;
     }
 
     inline double equity_usdt() const noexcept {
-        return free_usdt + locked_usdt + asset_value_usdt();
+        const double eq = free_usdt + locked_usdt + asset_value_usdt();
+        return std::isfinite(eq) ? eq : initial_capital_usdt;
     }
 
     inline double unrealized_pnl_usdt() const noexcept {
         double cost = 0.0;
         for (int32_t i = 0; i < N_ACTIVE; ++i) {
-            if (inv_qty[i] > 0.0) cost += inv_cost_usdt[i];
+            if (std::isfinite(inv_qty[i]) && inv_qty[i] > 0.0 && std::isfinite(inv_cost_usdt[i])) {
+                cost += inv_cost_usdt[i];
+            }
         }
-        return asset_value_usdt() - cost;
+        const double upnl = asset_value_usdt() - cost;
+        return std::isfinite(upnl) ? upnl : 0.0;
     }
 
     inline double conservation_delta() const noexcept {
         const double lhs = free_usdt + locked_usdt + asset_value_usdt();
         const double rhs = initial_capital_usdt + realized_pnl_usdt + unrealized_pnl_usdt();
-        return std::fabs(lhs - rhs);
+        const double delta = std::fabs(lhs - rhs);
+        return std::isfinite(delta) ? delta : 0.0;
     }
 
     inline double fill_rate_pct() const noexcept {

@@ -1,0 +1,7 @@
+# ninja log v6
+3	931	1796198947787251148	CMakeFiles/sovereign_kernel.dir/src/jni_bridge.cpp.o	5760eb9127e36cc3
+1	1255	1796198947785864041	CMakeFiles/sovereign_kernel.dir/src/unified_kernel.cpp.o	d5650aba04575349
+1255	1302	1796198949039753047	/app/applet/app/build/intermediates/cxx/Debug/3s4tgq53/obj/x86_64/libsovereign_kernel.so	85b12849b2454eb6
+12	1114	1796203135445252257	CMakeFiles/sovereign_kernel.dir/src/jni_bridge.cpp.o	5760eb9127e36cc3
+11	1295	1796203135444113083	CMakeFiles/sovereign_kernel.dir/src/unified_kernel.cpp.o	d5650aba04575349
+1295	1339	1796203136728283983	/app/applet/app/build/intermediates/cxx/Debug/3s4tgq53/obj/x86_64/libsovereign_kernel.so	85b12849b2454eb6

@@ -26,7 +26,32 @@ class NativeKernelBridge(
         const val REGIME_TRANSIENT_EXPLOIT = 1
         const val REGIME_TOXIC_AVALANCHE = 2
 
+        const val ORDER_NONE = 0
+        const val ORDER_PENDING_NEW = 1
+        const val ORDER_OPEN = 2
+        const val ORDER_PARTIALLY_FILLED = 3
+        const val ORDER_PENDING_CANCEL = 4
+        const val ORDER_FILLED = 5
+        const val ORDER_EVICTED = 6
+
         private const val DIRECT_BUF_CAP = 8192
+        private const val HOT_SHARED_CAP = 1024
+        private const val SNAP_SHARED_CAP = 4096
+
+        private const val HOT_OFFSET_LONGS = 0
+        private const val HOT_OFFSET_DOUBLES = 96
+        private const val HOT_OFFSET_DEAL_PX = 176
+        private const val HOT_OFFSET_DEAL_QTY = 304
+        private const val HOT_OFFSET_DEAL_BUY = 432
+        private const val HOT_OFFSET_STAGE_NS = 512
+        private const val HOT_OFFSET_EXEC_METRICS = 560
+
+        private const val SNAP_OFFSET_SCALAR_D = 0
+        private const val SNAP_OFFSET_SCALAR_L = 128
+        private const val SNAP_OFFSET_SYM_D = 224
+        private const val SNAP_OFFSET_SYM_I = 2624
+        private const val SNAP_OFFSET_SYM_L = 3024
+
         private const val N = SovereignConfig.PAIR_COUNT
 
         val isLibraryLoaded: Boolean = try {
@@ -51,6 +76,16 @@ class NativeKernelBridge(
             ACTION_COLLAR_IOC_EXIT -> "COLLAR_IOC"
             else -> "NONE"
         }
+
+        fun orderStateName(code: Int): String = when (code) {
+            ORDER_PENDING_NEW -> "PENDING_NEW"
+            ORDER_OPEN -> "OPEN"
+            ORDER_PARTIALLY_FILLED -> "PARTIALLY_FILLED"
+            ORDER_PENDING_CANCEL -> "PENDING_CANCEL"
+            ORDER_FILLED -> "FILLED"
+            ORDER_EVICTED -> "EVICTED"
+            else -> "NONE"
+        }
     }
 
     private var nativeHandle: Long = if (isLibraryLoaded) {
@@ -62,12 +97,72 @@ class NativeKernelBridge(
     val isAvailable: Boolean
         get() = isLibraryLoaded && nativeHandle != 0L
 
-    // Pre-allocated off-heap DirectByteBuffer & flat primitive telemetry buffers (zero hot-path alloc)
+    // Pre-allocated off-heap DirectByteBuffers & flat primitive telemetry buffers (zero hot-path alloc)
     private val directBuf: ByteBuffer = ByteBuffer.allocateDirect(DIRECT_BUF_CAP).order(ByteOrder.nativeOrder())
+    private val hotActionSharedBuf: ByteBuffer = ByteBuffer.allocateDirect(HOT_SHARED_CAP).order(ByteOrder.nativeOrder())
+    private val snapshotSharedBuf: ByteBuffer = ByteBuffer.allocateDirect(SNAP_SHARED_CAP).order(ByteOrder.nativeOrder())
+    private val sharedBuffersBound: Boolean = if (nativeHandle != 0L) {
+        nativeBindSharedBuffers(nativeHandle, hotActionSharedBuf, snapshotSharedBuf)
+    } else {
+        false
+    }
     private val scalarOut = DoubleArray(13)
     private val longOut = LongArray(10)
     private val symDoubleOut = DoubleArray(N * 10)
     private val symIntOut = IntArray(N * 4)
+
+    private fun sliceSnapshotView(offset: Int, byteLen: Int): ByteBuffer =
+        snapshotSharedBuf.duplicate().apply {
+            position(offset)
+            limit(offset + byteLen)
+        }.slice().order(ByteOrder.nativeOrder())
+
+    private val snapScalarDView = sliceSnapshotView(SNAP_OFFSET_SCALAR_D, 16 * 8).asDoubleBuffer()
+    private val snapScalarLView = sliceSnapshotView(SNAP_OFFSET_SCALAR_L, 12 * 8).asLongBuffer()
+    private val snapSymDView = sliceSnapshotView(SNAP_OFFSET_SYM_D, N * 30 * 8).asDoubleBuffer()
+    private val snapSymIView = sliceSnapshotView(SNAP_OFFSET_SYM_I, N * 10 * 4).asIntBuffer()
+    private val snapSymLView = sliceSnapshotView(SNAP_OFFSET_SYM_L, N * 4 * 8).asLongBuffer()
+
+    val isZeroCopyBound: Boolean
+        get() = isAvailable && sharedBuffersBound
+
+    fun hotMsgType(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 0).toInt()
+    fun hotSymIdx(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 8).toInt()
+    fun hotAction(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 16).toInt()
+    fun hotRejectCode(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 24).toInt()
+    fun hotCrossedBook(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 32).toInt()
+    fun hotEventTsMs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 40)
+    fun hotIsBuyAggressor(): Boolean = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 48) != 0L
+    fun hotDealCount(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 56).toInt()
+    fun hotBidNonce(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 64)
+    fun hotAskNonce(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 72)
+    fun hotBidOrderState(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 80).toInt()
+    fun hotAskOrderState(): Int = hotActionSharedBuf.getLong(HOT_OFFSET_LONGS + 88).toInt()
+
+    fun hotExecPx(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 0)
+    fun hotExecQty(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 8)
+    fun hotBidPx(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 16)
+    fun hotAskPx(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 24)
+    fun hotBidQty(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 32)
+    fun hotAskQty(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 40)
+    fun hotTradePx(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 48)
+    fun hotTradeQty(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 56)
+    fun hotActiveBidPx(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 64)
+    fun hotActiveAskPx(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DOUBLES + 72)
+
+    fun hotStageParseNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 0)
+    fun hotStageMicroNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 8)
+    fun hotStageGraphNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 16)
+    fun hotStageRiskNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 24)
+    fun hotStageExecNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 32)
+
+    fun hotLeadDeltaBps(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_EXEC_METRICS + 0)
+    fun hotOfiNorm(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_EXEC_METRICS + 8)
+    fun hotPHatTox(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_EXEC_METRICS + 16)
+
+    fun hotDealPx(index: Int): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DEAL_PX + (index shl 3))
+    fun hotDealQty(index: Int): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DEAL_QTY + (index shl 3))
+    fun hotDealIsBuy(index: Int): Boolean = hotActionSharedBuf.getInt(HOT_OFFSET_DEAL_BUY + (index shl 2)) != 0
 
     fun resetPaper(initialCapitalUsdt: Double = SovereignConfig.DEFAULT_PAPER_BALANCE_USDT) {
         val h = nativeHandle
@@ -98,6 +193,21 @@ class NativeKernelBridge(
         }
     }
 
+    fun reconcileOrderState(
+        symIdx: Int,
+        isBuy: Boolean,
+        nonce: Long,
+        newState: Int,
+        orderPx: Double,
+        filledQty: Double,
+        totalQty: Double,
+        nowNs: Long,
+    ): Boolean {
+        val h = nativeHandle
+        if (h == 0L || symIdx !in 0 until N) return false
+        return nativeReconcileOrderState(h, symIdx, isBuy, nonce, newState, orderPx, filledQty, totalQty, nowNs)
+    }
+
     fun processRawFrame(bytes: ByteArray, length: Int, nowNs: Long): Int {
         val h = nativeHandle
         if (h == 0L || length <= 0 || length > DIRECT_BUF_CAP) return ACTION_NONE
@@ -105,6 +215,26 @@ class NativeKernelBridge(
         directBuf.put(bytes, 0, length)
         directBuf.flip()
         return nativeProcessDirectBuffer(h, directBuf, length, nowNs)
+    }
+
+    fun processDirectFrameZeroCopy(buf: ByteBuffer, length: Int, nowNs: Long): Int {
+        val h = nativeHandle
+        if (h == 0L || !sharedBuffersBound || length <= 0 || !buf.isDirect) return ACTION_NONE
+        return nativeProcessDirectFrameZeroCopy(h, buf, length, nowNs)
+    }
+
+    fun processBytesZeroCopy(bytes: ByteArray, length: Int, nowNs: Long): Int {
+        val h = nativeHandle
+        if (h == 0L || !sharedBuffersBound || length <= 0 || length > DIRECT_BUF_CAP) {
+            hotActionSharedBuf.putLong(HOT_OFFSET_LONGS + 0, 0L)
+            hotActionSharedBuf.putLong(HOT_OFFSET_LONGS + 8, -1L)
+            hotActionSharedBuf.putLong(HOT_OFFSET_LONGS + 16, ACTION_NONE.toLong())
+            return ACTION_NONE
+        }
+        directBuf.clear()
+        directBuf.put(bytes, 0, length)
+        directBuf.flip()
+        return nativeProcessDirectFrameZeroCopy(h, directBuf, length, nowNs)
     }
 
     fun processDirectFrame(
@@ -158,6 +288,80 @@ class NativeKernelBridge(
         return nativeOnMexcBook(h, symIdx, bidPx, bidQty, askPx, askQty, nowNs)
     }
 
+    fun onMexcBookZeroCopy(
+        symIdx: Int,
+        bidPx: Double,
+        bidQty: Double,
+        askPx: Double,
+        askQty: Double,
+        nowNs: Long,
+    ): Int {
+        val h = nativeHandle
+        if (h == 0L || !sharedBuffersBound || symIdx !in 0 until N) return ACTION_NONE
+        return nativeOnMexcBookZeroCopy(h, symIdx, bidPx, bidQty, askPx, askQty, nowNs)
+    }
+
+    fun runSnapshotSlice(nowNs: Long) {
+        val h = nativeHandle
+        if (h != 0L) nativeRunSnapshotSlice(h, nowNs)
+    }
+
+    fun runSnapshotSliceZeroCopy(nowNs: Long): Boolean {
+        val h = nativeHandle
+        if (h == 0L || !sharedBuffersBound) return false
+        nativeRunSnapshotSliceZeroCopy(h, nowNs)
+        return true
+    }
+
+    fun readSnapshotSharedInto(
+        fullScalarOut: DoubleArray,
+        fullLongOut: LongArray,
+        fullSymDoubleOut: DoubleArray,
+        fullSymIntOut: IntArray,
+        fullSymLongOut: LongArray? = null,
+    ): Boolean {
+        if (!sharedBuffersBound) return false
+        val sCount = minOf(16, fullScalarOut.size)
+        snapScalarDView.clear()
+        snapScalarDView.get(fullScalarOut, 0, sCount)
+
+        val lCount = minOf(12, fullLongOut.size)
+        snapScalarLView.clear()
+        snapScalarLView.get(fullLongOut, 0, lCount)
+
+        if (fullSymDoubleOut.size >= N * 30) {
+            snapSymDView.clear()
+            snapSymDView.get(fullSymDoubleOut, 0, N * 30)
+        } else {
+            val symStride = 26
+            for (sym in 0 until N) {
+                val dstBase = sym * symStride
+                val srcBase = sym * 30
+                for (k in 0 until symStride) {
+                    fullSymDoubleOut[dstBase + k] = snapshotSharedBuf.getDouble(SNAP_OFFSET_SYM_D + ((srcBase + k) shl 3))
+                }
+            }
+        }
+        if (fullSymIntOut.size >= N * 10) {
+            snapSymIView.clear()
+            snapSymIView.get(fullSymIntOut, 0, N * 10)
+        } else {
+            val intStride = 8
+            for (sym in 0 until N) {
+                val dstBase = sym * intStride
+                val srcBase = sym * 10
+                for (k in 0 until intStride) {
+                    fullSymIntOut[dstBase + k] = snapshotSharedBuf.getInt(SNAP_OFFSET_SYM_I + ((srcBase + k) shl 2))
+                }
+            }
+        }
+        if (fullSymLongOut != null && fullSymLongOut.size >= N * 4) {
+            snapSymLView.clear()
+            snapSymLView.get(fullSymLongOut, 0, N * 4)
+        }
+        return true
+    }
+
     fun onBinanceBook(
         symIdx: Int,
         bidPx: Double,
@@ -206,9 +410,17 @@ class NativeKernelBridge(
         fullLongOut: LongArray,
         fullSymDoubleOut: DoubleArray,
         fullSymIntOut: IntArray,
+        fullSymLongOut: LongArray? = null,
+        writeIfNeeded: Boolean = true,
     ): Boolean {
         val h = nativeHandle
         if (h == 0L) return false
+        if (sharedBuffersBound) {
+            if (writeIfNeeded) {
+                nativeWriteSnapshotShared(h)
+            }
+            return readSnapshotSharedInto(fullScalarOut, fullLongOut, fullSymDoubleOut, fullSymIntOut, fullSymLongOut)
+        }
         nativeGetFullTelemetryInto(h, fullScalarOut, fullLongOut, fullSymDoubleOut, fullSymIntOut)
         return true
     }
@@ -218,6 +430,7 @@ class NativeKernelBridge(
         fullLongOut: LongArray,
         fullSymDoubleOut: DoubleArray,
         fullSymIntOut: IntArray,
+        fullSymLongOut: LongArray? = null,
     ): ShadowKernelUiSnapshot {
         val totalTicks = fullLongOut[1]
         val ordersPlaced = fullLongOut[2]
@@ -228,7 +441,12 @@ class NativeKernelBridge(
         val fillRatePct = if (fullScalarOut.size > 12) fullScalarOut[12] else 0.0
         val cancelToFillRatio = if (fullScalarOut.size > 13) fullScalarOut[13] else 0.0
         val advRatePct = if (fullScalarOut.size > 14) fullScalarOut[14] else 0.0
-        val symStride = if (fullSymDoubleOut.size >= N * 26) 26 else 24
+        val symStride = when {
+            fullSymDoubleOut.size >= N * 30 -> 30
+            fullSymDoubleOut.size >= N * 26 -> 26
+            else -> 24
+        }
+        val intStride = if (fullSymIntOut.size >= N * 10) 10 else 8
 
         var worstRegime = REGIME_BENIGN
         var maxVpin = 0.0
@@ -237,7 +455,8 @@ class NativeKernelBridge(
 
         for (i in 0 until N) {
             val dBase = i * symStride
-            val iBase = i * 8
+            val iBase = i * intStride
+            val lBase = i * 4
             val reg = fullSymIntOut[iBase + 0]
             if (reg > worstRegime) worstRegime = reg
 
@@ -270,6 +489,10 @@ class NativeKernelBridge(
                     phiOu = fullSymDoubleOut[dBase + 23],
                     activeBidPx = if (symStride >= 26) fullSymDoubleOut[dBase + 24] else 0.0,
                     activeAskPx = if (symStride >= 26) fullSymDoubleOut[dBase + 25] else 0.0,
+                    bidOrderState = if (intStride >= 10) fullSymIntOut[iBase + 8] else 0,
+                    askOrderState = if (intStride >= 10) fullSymIntOut[iBase + 9] else 0,
+                    bidOrderNonce = if (fullSymLongOut != null && fullSymLongOut.size >= N * 4) fullSymLongOut[lBase + 0] else 0L,
+                    askOrderNonce = if (fullSymLongOut != null && fullSymLongOut.size >= N * 4) fullSymLongOut[lBase + 1] else 0L,
                 )
             )
         }
@@ -416,11 +639,23 @@ class NativeKernelBridge(
 
     private external fun nativeCreateKernel(initialCapitalUsdt: Double): Long
     private external fun nativeDestroyKernel(handle: Long)
+    private external fun nativeBindSharedBuffers(handle: Long, hotActionBuf: ByteBuffer, snapshotBuf: ByteBuffer): Boolean
     private external fun nativeResetPaper(handle: Long, initialCapitalUsdt: Double)
     private external fun nativeSetEngineFlags(handle: Long, halted: Boolean, paperTrading: Boolean, forceTrade: Boolean, warmupActive: Boolean)
     private external fun nativeResetCircuitBreaker(handle: Long)
     private external fun nativeSetSymbolRules(handle: Long, symIdx: Int, tickSize: Double, stepSize: Double, minNotional: Double)
     private external fun nativeSetOwnOrder(handle: Long, symIdx: Int, bidPx: Double, bidQty: Double, askPx: Double, askQty: Double)
+    private external fun nativeReconcileOrderState(
+        handle: Long,
+        symIdx: Int,
+        isBuy: Boolean,
+        nonce: Long,
+        newState: Int,
+        orderPx: Double,
+        filledQty: Double,
+        totalQty: Double,
+        nowNs: Long,
+    ): Boolean
     private external fun nativeProcessDirectBuffer(handle: Long, directBuf: ByteBuffer, length: Int, nowNs: Long): Int
     private external fun nativeProcessDirectFrame(
         handle: Long,
@@ -433,7 +668,12 @@ class NativeKernelBridge(
         dealQtyOut: DoubleArray,
         dealBuyOut: IntArray,
     ): Int
+    private external fun nativeProcessDirectFrameZeroCopy(handle: Long, directBuf: ByteBuffer, length: Int, nowNs: Long): Int
     private external fun nativeOnMexcBook(handle: Long, symIdx: Int, bidPx: Double, bidQty: Double, askPx: Double, askQty: Double, nowNs: Long): Int
+    private external fun nativeOnMexcBookZeroCopy(handle: Long, symIdx: Int, bidPx: Double, bidQty: Double, askPx: Double, askQty: Double, nowNs: Long): Int
+    private external fun nativeRunSnapshotSlice(handle: Long, nowNs: Long)
+    private external fun nativeRunSnapshotSliceZeroCopy(handle: Long, nowNs: Long)
+    private external fun nativeWriteSnapshotShared(handle: Long)
     private external fun nativeOnBinanceBook(handle: Long, symIdx: Int, bidPx: Double, bidQty: Double, askPx: Double, askQty: Double, nowNs: Long)
     private external fun nativeOnTrade(handle: Long, symIdx: Int, price: Double, qty: Double, isBuyAggressor: Boolean, isBinance: Boolean, nowNs: Long)
     private external fun nativeSimulateFill(handle: Long, symIdx: Int, isBuy: Boolean, fillPx: Double, fillQty: Double, nowNs: Long): Boolean

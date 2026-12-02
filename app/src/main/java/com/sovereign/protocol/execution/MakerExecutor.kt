@@ -134,6 +134,10 @@ data class RestingOrder(
     val entryAtrBps: Double = 2.0,
     val signalScore: Double = 0.0,
     val midPriceAtPlacement: Double = 0.0,
+    val nonce: Long = 0L,
+    val stateTickId: Long = 0L,
+    val cancelRequestedAtMs: Long? = null,
+    val statusQueryInFlight: Boolean = false,
 ) {
     val orderId: String get() = tracked.orderId
     val symbol: String get() = tracked.symbol
@@ -265,6 +269,13 @@ interface LiveOrderClient {
         onSuccess: () -> Unit,
         onError: () -> Unit,
     )
+
+    fun queryOrderStatusAsync(
+        exchangeOrderIdOrClientId: String,
+        symbol: String,
+        onResult: (status: String, filled: Double, price: Double) -> Unit,
+        onError: () -> Unit,
+    ) {}
 }
 
 object MakerPricing {
@@ -313,40 +324,52 @@ object MakerPricing {
         exitUrgency: ExitUrgency? = null,
         exitStageElapsedMs: Long = 0L,
         dwarfRecycle: Boolean = false,
+        holdDurationMs: Long = Long.MAX_VALUE,
     ): Double {
         val insideAsk = roundToTick(bestBid + tickSize, tickSize, TickRoundMode.CEIL)
         val safeInside = if (insideAsk > bestBid + EPS) insideAsk else roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
+        val hasEntry = avgEntryPrice > 0.0 && avgEntryPrice.isFinite()
+        val earlyHoldActive = hasEntry && holdDurationMs < SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS
+        val earlyHoldFloor = if (earlyHoldActive) {
+            roundToTick(avgEntryPrice * (1.0 + SpoofProofConstants.EXIT_FEE_GUARD_RATIO), tickSize, TickRoundMode.CEIL)
+        } else 0.0
 
-        if (dwarfRecycle && avgEntryPrice > 0.0 && avgEntryPrice.isFinite()) {
-            val dwarfFloor = roundToTick(avgEntryPrice * 1.0002, tickSize, TickRoundMode.CEIL)
+        fun clampEarlyHold(price: Double): Double =
+            if (earlyHoldActive && earlyHoldFloor > bestBid + EPS) max(price, earlyHoldFloor) else price
+
+        if (dwarfRecycle && hasEntry) {
+            val dwarfFloor = roundToTick(avgEntryPrice * (1.0 + SpoofProofConstants.EXIT_FEE_GUARD_RATIO), tickSize, TickRoundMode.CEIL)
             val lower = max(dwarfFloor, safeInside)
             val maxInside = roundToTick(bestAsk - tickSize, tickSize, TickRoundMode.FLOOR)
             if (bestAsk > dwarfFloor + tickSize + EPS && maxInside >= lower) {
-                return min(lower, maxInside)
+                return clampEarlyHold(min(lower, maxInside))
             }
-            return lower
+            return clampEarlyHold(lower)
         }
 
         if (exitUrgency == ExitUrgency.TIME_STOP || exitUrgency == ExitUrgency.NORMAL_STOP) {
             val spread = bestAsk - bestBid
-            if (spread >= 2.0 * tickSize - EPS) {
+            val rawUrgent = if (spread >= 2.0 * tickSize - EPS) {
                 val minValid = roundToTick(bestBid + tickSize, tickSize, TickRoundMode.CEIL)
                 val maxValid = roundToTick(bestAsk - tickSize, tickSize, TickRoundMode.FLOOR)
                 val stepDown = min(maxValid, minValid)
                 val stepDownThresholdMs = if (exitUrgency == ExitUrgency.NORMAL_STOP) 3_000L else 5_000L
                 if (exitStageElapsedMs >= stepDownThresholdMs) {
-                    return if (stepDown > bestBid + EPS) stepDown else roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
+                    if (stepDown > bestBid + EPS) stepDown else roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
+                } else {
+                    val midTarget = roundToTick(0.5 * (bestBid + bestAsk), tickSize, TickRoundMode.CEIL)
+                    val bisected = max(minValid, min(maxValid, midTarget))
+                    if (bisected > bestBid + EPS) bisected else roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
                 }
-                val midTarget = roundToTick(0.5 * (bestBid + bestAsk), tickSize, TickRoundMode.CEIL)
-                val bisected = max(minValid, min(maxValid, midTarget))
-                return if (bisected > bestBid + EPS) bisected else roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
+            } else {
+                roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
             }
-            return roundToTick(bestAsk, tickSize, TickRoundMode.CEIL)
+            return clampEarlyHold(rawUrgent)
         }
 
         val lockRatio = if (minLockRatio != null && minLockRatio.isFinite()) max(0.0004, minLockRatio) else 0.0004
 
-        if (breakevenLocked && avgEntryPrice > 0.0 && avgEntryPrice.isFinite()) {
+        if (breakevenLocked && hasEntry) {
             val lockFloor = roundToTick(avgEntryPrice * (1.0 + lockRatio), tickSize, TickRoundMode.CEIL)
             val lower = max(lockFloor, safeInside)
             val desired = if (bestBid > avgEntryPrice * (1.0 + lockRatio)) {
@@ -356,12 +379,12 @@ object MakerPricing {
             }
             val maxInside = roundToTick(bestAsk - tickSize, tickSize, TickRoundMode.FLOOR)
             if (bestAsk > lockFloor + tickSize + EPS && maxInside >= lower) {
-                return min(desired, maxInside)
+                return clampEarlyHold(min(desired, maxInside))
             }
-            return lower
+            return clampEarlyHold(lower)
         }
 
-        if (!(avgEntryPrice > 0.0 && avgEntryPrice.isFinite())) {
+        if (!hasEntry) {
             return computeMakerSellPrice(bestBid, bestAsk, tickSize, fairPrice)
         }
 
@@ -372,12 +395,12 @@ object MakerPricing {
                 val maxInside = roundToTick(bestAsk - tickSize, tickSize, TickRoundMode.FLOOR)
                 val upper = max(safeInside, maxInside)
                 val clamped = min(desired, upper)
-                return if (clamped > bestBid + EPS) clamped else safeInside
+                return clampEarlyHold(if (clamped > bestBid + EPS) clamped else safeInside)
             }
-            return safeInside
+            return clampEarlyHold(safeInside)
         }
 
-        return safeInside
+        return clampEarlyHold(safeInside)
     }
 
     fun evaluateAdverseSelectionCancel(
@@ -436,13 +459,7 @@ object MakerPricing {
                         nextLeadBreachCount = nextLeadBreachCount,
                         subCode = ExecutionLogRingBuffer.SUB_CANCEL_LEAD,
                         metricVal = diffBps,
-                        reason = String.format(
-                            java.util.Locale.US,
-                            "Lead Escape: adjBinance %.2f bps < -%.2f bps (streak=%d)",
-                            diffBps,
-                            thetaLead,
-                            nextLeadBreachCount,
-                        ),
+                        reason = "Lead Escape: adjBinance breach",
                     )
                 }
             }
@@ -454,7 +471,6 @@ object MakerPricing {
             (ln(adjBinancePrice) - ln(mexcMicroPrice)) * 1e4
         } else 0.0
 
-        val baselineTotal = max(0.05, hawkesBaselineTotal)
         val effectiveLeadDeltaForHazard = if (jitterMs > 250.0 && ofiEma >= 0.0 && hRatio >= 0.0 && nextLeadBreachCount < 2) {
             0.0
         } else {
@@ -498,9 +514,9 @@ object MakerPricing {
                 subCode = ExecutionLogRingBuffer.SUB_CANCEL_HAZARD,
                 metricVal = effectiveHBuy,
                 reason = if (effectiveHBuy >= cancelGate) {
-                    String.format(java.util.Locale.US, "Hazard Pull: hBuy >= %.2f (hBuy=%.2f, ttl=%dms)", cancelGate, effectiveHBuy, effectiveTtlMs)
+                    "Hazard Pull: hBuy >= gate"
                 } else {
-                    String.format(java.util.Locale.US, "Adaptive Toxic Pull: ttl=%dms < 500ms & hBuy=%.2f >= %.2f", effectiveTtlMs, effectiveHBuy, subGate)
+                    "Adaptive Toxic Pull: ttl < 500ms & hBuy >= subGate"
                 },
             )
         }
@@ -519,18 +535,13 @@ object MakerPricing {
                 nextLeadBreachCount = nextLeadBreachCount,
                 subCode = if (isSpoofEvict) ExecutionLogRingBuffer.SUB_CANCEL_SPOOF else ExecutionLogRingBuffer.SUB_CANCEL_LEAD,
                 metricVal = if (isSpoofEvict) spoofScore else (adjLeadDiffBps ?: 0.0),
-                reason = String.format(
-                    java.util.Locale.US,
-                    "Pre-Fill Toxic Flow Eviction: Spoof=%.2f, OFI=%.3f, H=%.3f",
-                    spoofScore,
-                    ofiEma,
-                    hRatio,
-                ),
+                reason = "Pre-Fill Toxic Flow Eviction",
             )
         }
 
         // 3. Dual-Confirmed Sustained Flow Collapse after minFlowFlipHoldMs (>= 1.2s)
         //    Prevents routine OFI dips on incoming seller hits (bringing fills!) from pulling resting bids.
+        val baselineTotal = max(0.05, hawkesBaselineTotal)
         val flowFlipCorroborated = (hRatio < -0.20 && hawkesTotalIntensity > 1.5 * baselineTotal) ||
             (adjLeadDiffBps != null && adjLeadDiffBps < -2.5) ||
             effectiveHBuy >= 0.62
@@ -544,7 +555,7 @@ object MakerPricing {
                 nextLeadBreachCount = nextLeadBreachCount,
                 subCode = ExecutionLogRingBuffer.SUB_CANCEL_FLOW_FLIP,
                 metricVal = ofiEma,
-                reason = String.format(java.util.Locale.US, "Flow Flip (Dual): age=%dms, OFI=%.3f, H=%.3f", orderAgeMs, ofiEma, hRatio),
+                reason = "Flow Flip (Dual)",
             )
         }
 
@@ -559,7 +570,7 @@ object MakerPricing {
                 nextLeadBreachCount = nextLeadBreachCount,
                 subCode = ExecutionLogRingBuffer.SUB_CANCEL_SPREAD,
                 metricVal = spread / tickSize,
-                reason = String.format(java.util.Locale.US, "Spread Compression: %.6f < 1 tick", spread),
+                reason = "Spread Compression: < 1 tick",
             )
         }
 
@@ -571,7 +582,7 @@ object MakerPricing {
                 nextLeadBreachCount = nextLeadBreachCount,
                 subCode = ExecutionLogRingBuffer.SUB_CANCEL_TTL,
                 metricVal = orderAgeMs.toDouble(),
-                reason = String.format(java.util.Locale.US, "Stale TTL: age=%dms (ttl=%dms)", orderAgeMs, effectiveTtlMs),
+                reason = "Stale TTL: expired",
             )
         }
 
@@ -591,15 +602,20 @@ object MakerPricing {
         breakevenLocked: Boolean = false,
         minLockRatio: Double? = null,
         dwarfRecycle: Boolean = false,
+        holdDurationMs: Long = Long.MAX_VALUE,
         out: MutableSellRequoteDecision,
     ) {
         val hasEntry = avgEntryPrice.isFinite() && avgEntryPrice > 0.0
+        val earlyHoldActive = hasEntry && holdDurationMs < SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS
         val isDwarfRecycle = dwarfRecycle || order.reason.contains("DWARF_PARTIAL_FAST_RECYCLE")
         val isOppRotate = order.reason.contains("OPPORTUNITY_COST_ROTATION")
         val hasMinRecycleFloor = isDwarfRecycle || isOppRotate
         val isUrgentExit = exitUrgency == ExitUrgency.TIME_STOP || exitUrgency == ExitUrgency.NORMAL_STOP
         val lockRatio = when {
-            hasMinRecycleFloor -> 0.0002
+            hasMinRecycleFloor -> SpoofProofConstants.EXIT_FEE_GUARD_RATIO
+            breakevenLocked && minLockRatio != null && minLockRatio.isFinite() -> max(0.0004, minLockRatio)
+            breakevenLocked -> 0.0004
+            earlyHoldActive -> SpoofProofConstants.EXIT_FEE_GUARD_RATIO
             minLockRatio != null && minLockRatio.isFinite() -> max(0.0004, minLockRatio)
             else -> 0.0004
         }
@@ -614,6 +630,7 @@ object MakerPricing {
             exitUrgency = exitUrgency,
             exitStageElapsedMs = exitStageElapsedMs,
             dwarfRecycle = hasMinRecycleFloor,
+            holdDurationMs = holdDurationMs,
         )
         out.newSellPrice = newSellPrice
         if (order.side != OrderSide.SELL) {
@@ -625,13 +642,13 @@ object MakerPricing {
         val priceDiff = abs(newSellPrice - order.orderPrice)
         val strictDownward = newSellPrice < order.orderPrice - tickSize * 0.5 && newSellPrice > bestBid + EPS
 
-        if (hasEntry && !isUrgentExit && (breakevenLocked || hasMinRecycleFloor)) {
+        if (hasEntry && (earlyHoldActive || (!isUrgentExit && (breakevenLocked || hasMinRecycleFloor)))) {
             val beFloor = roundToTick(avgEntryPrice * (1.0 + lockRatio), tickSize, TickRoundMode.CEIL)
             val canTightenDown = strictDownward && newSellPrice >= beFloor - EPS
             val mustRestoreFloor = order.orderPrice < beFloor - tickSize * 0.5 && newSellPrice > bestBid + EPS
             if (priceDiff >= tickSize * 0.5 && (canTightenDown || mustRestoreFloor)) {
                 out.shouldRequote = true
-                out.reason = String.format(java.util.Locale.US, "Inside-Ask BE-Locked Re-Peg: %.4f -> %.4f", order.orderPrice, newSellPrice)
+                out.reason = "Inside-Ask BE-Locked Re-Peg"
                 return
             }
             out.shouldRequote = false
@@ -641,7 +658,7 @@ object MakerPricing {
 
         if (priceDiff >= tickSize * 0.5 && strictDownward) {
             out.shouldRequote = true
-            out.reason = String.format(java.util.Locale.US, "Monotonic Exit Ratchet: %.4f -> %.4f", order.orderPrice, newSellPrice)
+            out.reason = "Monotonic Exit Ratchet"
             return
         }
         out.shouldRequote = false
@@ -661,11 +678,12 @@ object MakerPricing {
         breakevenLocked: Boolean = false,
         minLockRatio: Double? = null,
         dwarfRecycle: Boolean = false,
+        holdDurationMs: Long = Long.MAX_VALUE,
     ): SellRequoteDecision {
         val tmp = MutableSellRequoteDecision()
         evaluateMakerSellRequoteInto(
             order, bestBid, bestAsk, fairPrice, tickSize, exitUrgency,
-            exitStageElapsedMs, avgEntryPrice, breakevenLocked, minLockRatio, dwarfRecycle, tmp,
+            exitStageElapsedMs, avgEntryPrice, breakevenLocked, minLockRatio, dwarfRecycle, holdDurationMs, tmp,
         )
         return SellRequoteDecision(tmp.shouldRequote, tmp.newSellPrice, tmp.reason)
     }
@@ -676,14 +694,45 @@ class MakerExecutor(
     var paperTrading: Boolean = true,
     var liveClient: LiveOrderClient? = null,
     private val onPersist: ((PersistedPortfolioV2) -> Unit)? = null,
+    private val nowMsFn: () -> Long = { System.currentTimeMillis() },
 ) {
     private data class CancelBackoffEntry(val consecutiveCancels: Int, val backoffUntilMs: Long)
     private data class SymbolLossPenalty(val lossCount: Int, val cooldownUntilMs: Long, val lastLossAtMs: Long)
+    private data class PendingReplaceIntent(
+        val symbol: String,
+        val side: OrderSide,
+        val bestBid: Double,
+        val bestAsk: Double,
+        val notionalUsdt: Double,
+        val rules: SymbolRules,
+        val bookQtyAtOrderPrice: Double,
+        val reason: String,
+        val quoteTtlMs: Long,
+        val squeezePreArmed: Boolean = false,
+        val hBuy: Double = 0.0,
+        val hBuyCancelGate: Double = MakerConstants.HAZARD_PULL_THRESHOLD,
+        val slPct: Double = 0.0024,
+        val entryAtrBps: Double = 2.0,
+        val maxConcurrentSlots: Int? = null,
+        val exposureCapRatio: Double? = null,
+        val sigmaFastRatio: Double = 0.0004,
+        val isTopUp: Boolean = false,
+        val signalScore: Double = 0.0,
+        val initialCancelAheadRatePerSec: Double = 0.0,
+        val explicitOrderPrice: Double? = null,
+        val microPrice: Double = bestAsk,
+        val exitUrgency: ExitUrgency? = null,
+        val exitStageElapsedMs: Long = 0L,
+        val breakevenLocked: Boolean? = null,
+        val minLockRatio: Double? = null,
+        val latestPricesRef: DoubleArray? = null,
+    )
 
     private val queueTracker = QueueTracker()
     private val ordersByClientId = HashMap<String, RestingOrder>(64)
     private val activeOrderIdsBySymbol = HashMap<String, ArrayList<String>>(16)
     private val clientIdByExchangeId = HashMap<String, String>(64)
+    private val pendingReplaceByKey = HashMap<String, PendingReplaceIntent>(8)
     private val slotSymbolsScratch = HashSet<String>(8)
     private val cancelBackoffBySymbol = HashMap<String, CancelBackoffEntry>(16)
     private val postExitCooldownBySymbol = HashMap<String, PostExitCooldownRecord>(16)
@@ -718,6 +767,8 @@ class MakerExecutor(
     private var circuitBreakerTriggered: Boolean = false
     private var reconciling: Boolean = false
     private var orderSeq: Long = 0L
+    private var orderNonceSeq: Long = 0L
+    private var stateTickSeq: Long = 0L
 
     private var totalOrdersPlaced: Int = 0
     private var totalFilledOrders: Int = 0
@@ -726,6 +777,23 @@ class MakerExecutor(
     private var totalBenignRequotes: Int = 0
     private var totalSlippageBpsSum: Double = 0.0
     private var legacy100Migrated: Boolean = false
+
+    @Volatile var deferHotPathPersist: Boolean = false
+    @Volatile private var portfolioDirtyVersion: Long = 0L
+    private var lastFlushedPersistVersion: Long = 0L
+
+    var onOrderLifecycleSynced: (
+        (
+            symbol: String,
+            side: OrderSide,
+            nonce: Long,
+            state: OrderLifecycleState,
+            orderPrice: Double,
+            filled: Double,
+            amount: Double,
+            nowMs: Long,
+        ) -> Unit
+    )? = null
 
     private val deferCancelConfirmation: Boolean
         get() = !paperTrading && liveClient != null
@@ -827,10 +895,35 @@ class MakerExecutor(
         enqueuePersist(nowMs)
     }
 
-    private fun enqueuePersist(nowMs: Long = System.currentTimeMillis()) {
+    private fun enqueuePersist(nowMs: Long = nowMsFn()) {
         lastPeakPersistMs = nowMs
         lastPersistedPeakEquityUsdt = peakEquityUsdt
-        onPersist?.invoke(exportPortfolioState())
+        if (deferHotPathPersist) {
+            portfolioDirtyVersion++
+        } else {
+            onPersist?.invoke(exportPortfolioState())
+        }
+    }
+
+    fun flushDirtyPersistIfNeeded(force: Boolean = false) {
+        val ver = portfolioDirtyVersion
+        if (force || ver != lastFlushedPersistVersion) {
+            lastFlushedPersistVersion = ver
+            onPersist?.invoke(exportPortfolioState())
+        }
+    }
+
+    private fun notifyOrderLifecycle(order: RestingOrder, nowMs: Long) {
+        onOrderLifecycleSynced?.invoke(
+            order.symbol,
+            order.side,
+            order.nonce,
+            order.state,
+            order.orderPrice,
+            order.filled,
+            order.amount,
+            nowMs,
+        )
     }
 
     fun resetToDefaultCapital(
@@ -840,6 +933,7 @@ class MakerExecutor(
         ordersByClientId.clear()
         activeOrderIdsBySymbol.clear()
         clientIdByExchangeId.clear()
+        pendingReplaceByKey.clear()
         cancelBackoffBySymbol.clear()
         postExitCooldownBySymbol.clear()
         positions.clear()
@@ -1143,17 +1237,35 @@ class MakerExecutor(
     }
 
     fun getActiveBuyOrders(): List<RestingOrder> {
-        val out = ArrayList<RestingOrder>()
-        for (ord in ordersByClientId.values) {
-            if (ord.side == OrderSide.BUY && ord.state.isActive) out.add(ord)
+        val out = ArrayList<RestingOrder>(4)
+        for (ids in activeOrderIdsBySymbol.values) {
+            var i = 0
+            while (i < ids.size) {
+                val ord = ordersByClientId[ids[i]]
+                if (ord != null && ord.state.isActive) {
+                    if (ord.side == OrderSide.BUY) out.add(ord)
+                    i++
+                } else {
+                    ids.removeAt(i)
+                }
+            }
         }
         return out
     }
 
     fun getAllRestingOrders(): List<RestingOrder> {
-        val out = ArrayList<RestingOrder>()
-        for (ord in ordersByClientId.values) {
-            if (ord.state.isActive) out.add(ord)
+        val out = ArrayList<RestingOrder>(8)
+        for (ids in activeOrderIdsBySymbol.values) {
+            var i = 0
+            while (i < ids.size) {
+                val ord = ordersByClientId[ids[i]]
+                if (ord != null && ord.state.isActive) {
+                    out.add(ord)
+                    i++
+                } else {
+                    ids.removeAt(i)
+                }
+            }
         }
         return out
     }
@@ -1367,7 +1479,7 @@ class MakerExecutor(
 
         val totalCash = freeUsdt + lockedOrderUsdt
         val totalEquityUsdt = totalCash + openExposure
-        if (totalEquityUsdt > peakEquityUsdt) {
+        if (totalEquityUsdt.isFinite() && totalEquityUsdt > peakEquityUsdt) {
             peakEquityUsdt = totalEquityUsdt
             val equityDeltaRatio = if (lastPersistedPeakEquityUsdt > 0.0) {
                 (totalEquityUsdt - lastPersistedPeakEquityUsdt) / lastPersistedPeakEquityUsdt
@@ -1428,15 +1540,24 @@ class MakerExecutor(
 
         var expectedBuyEscrow = 0.0
         var restingOrdersValue = 0.0
-        for (ord in ordersByClientId.values) {
-            if (!ord.state.isActive) continue
-            val rem = max(0.0, ord.amount - ord.filled)
-            if (ord.side == OrderSide.BUY) {
-                val escrow = rem * ord.orderPrice
-                expectedBuyEscrow += escrow
-                restingOrdersValue += escrow
-            } else {
-                restingOrdersValue += rem * ord.orderPrice
+        for (ids in activeOrderIdsBySymbol.values) {
+            if (ids.isEmpty()) continue
+            var i = 0
+            while (i < ids.size) {
+                val ord = ordersByClientId[ids[i]]
+                if (ord == null || !ord.state.isActive) {
+                    ids.removeAt(i)
+                    continue
+                }
+                val rem = max(0.0, ord.amount - ord.filled)
+                if (ord.side == OrderSide.BUY) {
+                    val escrow = rem * ord.orderPrice
+                    expectedBuyEscrow += escrow
+                    restingOrdersValue += escrow
+                } else {
+                    restingOrdersValue += rem * ord.orderPrice
+                }
+                i++
             }
         }
 
@@ -1496,10 +1617,40 @@ class MakerExecutor(
         isTopUp: Boolean = false,
         signalScore: Double = 0.0,
         initialCancelAheadRatePerSec: Double = 0.0,
+        overrideNonce: Long? = null,
     ): RestingOrder? {
         rulesBySymbol[symbol] = rules
         if (hBuy.isFinite() && hBuy >= hBuyCancelGate) return null
-        if (reconciling || circuitBreakerTriggered || hasActiveOrder(symbol) || isInCancelBackoff(symbol, nowMs)) {
+        if (reconciling || circuitBreakerTriggered || isInCancelBackoff(symbol, nowMs)) {
+            return null
+        }
+        val activeForSym = getActiveOrdersForSymbol(symbol)
+        if (activeForSym.isNotEmpty()) {
+            if (deferCancelConfirmation && activeForSym.all { it.state == OrderLifecycleState.PENDING_CANCEL }) {
+                pendingReplaceByKey["$symbol:BUY"] = PendingReplaceIntent(
+                    symbol = symbol,
+                    side = OrderSide.BUY,
+                    bestBid = bestBid,
+                    bestAsk = bestAsk,
+                    notionalUsdt = notionalUsdt,
+                    rules = rules,
+                    bookQtyAtOrderPrice = bookQtyAtOrderPrice,
+                    reason = reason,
+                    quoteTtlMs = quoteTtlMs,
+                    squeezePreArmed = squeezePreArmed,
+                    hBuy = hBuy,
+                    hBuyCancelGate = hBuyCancelGate,
+                    slPct = slPct,
+                    entryAtrBps = entryAtrBps,
+                    maxConcurrentSlots = maxConcurrentSlots,
+                    exposureCapRatio = exposureCapRatio,
+                    sigmaFastRatio = sigmaFastRatio,
+                    isTopUp = isTopUp,
+                    signalScore = signalScore,
+                    initialCancelAheadRatePerSec = initialCancelAheadRatePerSec,
+                    latestPricesRef = latestPrices,
+                )
+            }
             return null
         }
 
@@ -1528,9 +1679,13 @@ class MakerExecutor(
 
         if (existingPos == null && getActiveSlotSymbolsCount() >= maxConcurrentPositions) return null
 
+        if (!bestBid.isFinite() || !bestAsk.isFinite() || bestBid <= 0.0 || bestAsk <= bestBid) return null
+        if (!notionalUsdt.isFinite() || notionalUsdt <= 0.0 || !rules.tickSize.isFinite() || rules.tickSize <= 0.0 || !rules.stepSize.isFinite() || rules.stepSize <= 0.0) {
+            return null
+        }
         // Invariant 3: Strict bestBid discipline (allowTickImprove = false)
         val orderPrice = MakerPricing.computeMakerBuyPrice(bestBid, bestAsk, rules.tickSize)
-        if (orderPrice <= 0.0 || orderPrice >= bestAsk) return null
+        if (!orderPrice.isFinite() || orderPrice <= 0.0 || orderPrice >= bestAsk) return null
 
         var amount = roundToStep(notionalUsdt / orderPrice, rules.stepSize)
         var actualNotional = amount * orderPrice
@@ -1546,7 +1701,7 @@ class MakerExecutor(
                 actualNotional = minStepNotional
             }
         }
-        if (amount < rules.minAmount || actualNotional < effectiveMinNotional - 1e-9 || actualNotional > freeUsdt + 1e-9) {
+        if (!amount.isFinite() || !actualNotional.isFinite() || amount < rules.minAmount || actualNotional < effectiveMinNotional - 1e-9 || actualNotional > freeUsdt + 1e-9) {
             return null
         }
         if (totalEquityUsdt >= 11.40 && openExposure + lockedOrderUsdt + actualNotional > effCapRatio * totalEquityUsdt + 1e-9) {
@@ -1558,6 +1713,13 @@ class MakerExecutor(
         lockedOrderUsdt += actualNotional
 
         val clientOrderId = "mk-buy-${++orderSeq}-$nowMs"
+        val nonce = if (overrideNonce != null && overrideNonce > 0L) {
+            if (overrideNonce > orderNonceSeq) orderNonceSeq = overrideNonce
+            overrideNonce
+        } else {
+            ++orderNonceSeq
+        }
+        val stateTickId = ++stateTickSeq
         val tracked = queueTracker.createOrder(
             orderId = clientOrderId,
             symbol = symbol,
@@ -1582,13 +1744,16 @@ class MakerExecutor(
             squeezePreArmed = squeezePreArmed,
             quoteTtlMs = quoteTtlMs,
             entryMode = EntryRegimeMode.CONTINUUM,
-            slPct = slPct,
-            entryAtrBps = entryAtrBps,
-            signalScore = signalScore,
+            slPct = if (slPct.isFinite() && slPct > 0.0) slPct else 0.0024,
+            entryAtrBps = if (entryAtrBps.isFinite() && entryAtrBps > 0.0) entryAtrBps else 2.0,
+            signalScore = if (signalScore.isFinite()) signalScore else 0.0,
             midPriceAtPlacement = 0.5 * (bestBid + bestAsk),
+            nonce = nonce,
+            stateTickId = stateTickId,
         )
         putOrder(order)
         totalOrdersPlaced++
+        notifyOrderLifecycle(order, nowMs)
 
         val client = liveClient
         if (!paperTrading && client != null) {
@@ -1599,20 +1764,37 @@ class MakerExecutor(
                 price = orderPrice,
                 clientOrderId = clientOrderId,
                 onAccepted = { exchangeOrderId ->
+                    val ts = nowMsFn()
                     val cur = ordersByClientId[clientOrderId] ?: return@createPostOnlyLimitOrderAsync
-                    if (cur.state == OrderLifecycleState.PENDING_CANCEL || cur.state == OrderLifecycleState.CANCELLED) {
-                        putOrder(cur.copy(exchangeOrderId = exchangeOrderId))
-                        client.cancelOrderAsync(exchangeOrderId, cur.symbol, {
-                            confirmOrderCancelled(cur.clientOrderId, nowMs, "DEFERRED_PENDING_NEW_CANCEL", false, applyBackoff = false, isBenignRequote = true)
-                        }, {})
+                    if (cur.nonce != nonce || cur.state.isTerminal) return@createPostOnlyLimitOrderAsync
+                    if (cur.state == OrderLifecycleState.PENDING_CANCEL) {
+                        val updatedPending = cur.copy(
+                            exchangeOrderId = exchangeOrderId,
+                            stateTickId = ++stateTickSeq,
+                            cancelRequestedAtMs = cur.cancelRequestedAtMs ?: ts,
+                        )
+                        putOrder(updatedPending)
+                        client.cancelOrderAsync(
+                            exchangeOrderId,
+                            cur.symbol,
+                            onSuccess = {
+                                val cNow = ordersByClientId[clientOrderId]
+                                if (cNow != null && cNow.nonce == nonce) {
+                                    confirmOrderCancelled(clientOrderId, nowMsFn(), "DEFERRED_PENDING_NEW_CANCEL", false, applyBackoff = false, isBenignRequote = true)
+                                }
+                            },
+                            onError = {
+                                onLiveCancelFailed(clientOrderId, nonce, nowMsFn())
+                            },
+                        )
                         return@createPostOnlyLimitOrderAsync
                     }
-                    if (!cur.state.isTerminal) {
-                        val nextState = if (cur.state == OrderLifecycleState.PENDING_NEW) OrderLifecycleState.OPEN else cur.state
-                        putOrder(cur.copy(exchangeOrderId = exchangeOrderId, state = nextState))
-                    }
+                    val nextState = if (cur.state == OrderLifecycleState.PENDING_NEW) OrderLifecycleState.OPEN else cur.state
+                    val opened = cur.copy(exchangeOrderId = exchangeOrderId, state = nextState, stateTickId = ++stateTickSeq)
+                    putOrder(opened)
+                    notifyOrderLifecycle(opened, ts)
                 },
-                onRejected = { markOrderRejected(clientOrderId, nowMs) },
+                onRejected = { markOrderRejected(clientOrderId, nowMsFn(), expectedNonce = nonce) },
             )
         }
         return order
@@ -1633,23 +1815,95 @@ class MakerExecutor(
         exitStageElapsedMs: Long = 0L,
         breakevenLocked: Boolean? = null,
         minLockRatio: Double? = null,
+        overrideNonce: Long? = null,
     ): RestingOrder? {
         rulesBySymbol[symbol] = rules
+        if (!bestBid.isFinite() || !bestAsk.isFinite() || bestBid <= 0.0 || bestAsk <= bestBid) return null
         val pos = positions[symbol] ?: return null
-        if (pos.quantity <= 0.0) return null
+        if (!pos.quantity.isFinite() || pos.quantity <= 0.0) return null
 
         val existingSell = getActiveOrderForSymbolSide(symbol, OrderSide.SELL)
-        if (existingSell != null) return existingSell
+        if (existingSell != null) {
+            if (existingSell.state == OrderLifecycleState.PENDING_CANCEL) {
+                if (deferCancelConfirmation) {
+                    pendingReplaceByKey["$symbol:SELL"] = PendingReplaceIntent(
+                        symbol = symbol,
+                        side = OrderSide.SELL,
+                        bestBid = bestBid,
+                        bestAsk = bestAsk,
+                        notionalUsdt = 0.0,
+                        rules = rules,
+                        bookQtyAtOrderPrice = bookQtyAtOrderPrice,
+                        reason = reason,
+                        quoteTtlMs = quoteTtlMs,
+                        explicitOrderPrice = explicitOrderPrice,
+                        microPrice = microPrice,
+                        exitUrgency = exitUrgency,
+                        exitStageElapsedMs = exitStageElapsedMs,
+                        breakevenLocked = breakevenLocked,
+                        minLockRatio = minLockRatio,
+                    )
+                    return null
+                }
+                confirmOrderCancelled(
+                    clientOrderId = existingSell.clientOrderId,
+                    nowMs = nowMs,
+                    reason = "EXIT_REPLACE_SETTLED",
+                    isAdverse = false,
+                    applyBackoff = false,
+                    isBenignRequote = true,
+                )
+            } else {
+                return existingSell
+            }
+        }
 
         val existingBuy = getActiveOrderForSymbolSide(symbol, OrderSide.BUY)
         if (existingBuy != null) {
             if (existingBuy.state != OrderLifecycleState.PENDING_CANCEL) {
-                putOrder(existingBuy.copy(state = OrderLifecycleState.PENDING_CANCEL))
+                val pendingCancel = existingBuy.copy(
+                    state = OrderLifecycleState.PENDING_CANCEL,
+                    stateTickId = ++stateTickSeq,
+                    cancelRequestedAtMs = nowMs,
+                )
+                putOrder(pendingCancel)
+                notifyOrderLifecycle(pendingCancel, nowMs)
                 if (!paperTrading) {
-                    liveClient?.cancelOrderAsync(existingBuy.exchangeOrderId ?: existingBuy.clientOrderId, symbol, {}, {})
+                    liveClient?.cancelOrderAsync(
+                        existingBuy.exchangeOrderId ?: existingBuy.clientOrderId,
+                        symbol,
+                        onSuccess = {
+                            val cur = ordersByClientId[existingBuy.clientOrderId]
+                            if (cur != null && cur.nonce == existingBuy.nonce) {
+                                confirmOrderCancelled(existingBuy.clientOrderId, nowMsFn(), "EXIT_REPLACES_BUY", false, applyBackoff = false)
+                            }
+                        },
+                        onError = {
+                            onLiveCancelFailed(existingBuy.clientOrderId, existingBuy.nonce, nowMsFn())
+                        },
+                    )
                 }
             }
-            if (deferCancelConfirmation) return null
+            if (deferCancelConfirmation) {
+                pendingReplaceByKey["$symbol:SELL"] = PendingReplaceIntent(
+                    symbol = symbol,
+                    side = OrderSide.SELL,
+                    bestBid = bestBid,
+                    bestAsk = bestAsk,
+                    notionalUsdt = 0.0,
+                    rules = rules,
+                    bookQtyAtOrderPrice = bookQtyAtOrderPrice,
+                    reason = reason,
+                    quoteTtlMs = quoteTtlMs,
+                    explicitOrderPrice = explicitOrderPrice,
+                    microPrice = microPrice,
+                    exitUrgency = exitUrgency,
+                    exitStageElapsedMs = exitStageElapsedMs,
+                    breakevenLocked = breakevenLocked,
+                    minLockRatio = minLockRatio,
+                )
+                return null
+            }
             confirmOrderCancelled(existingBuy.clientOrderId, nowMs, "EXIT_REPLACES_BUY", false, applyBackoff = false)
         }
 
@@ -1658,7 +1912,7 @@ class MakerExecutor(
         val hasMinRecycleFloor = isDwarfRecycle || isOppRotate
         val effectiveMinLockRatio = when {
             reason.contains("POST_BE_STAGNATION_HARVEST") -> max(0.0010, minLockRatio ?: pos.waveHighProfitFloorRatio ?: 0.0)
-            hasMinRecycleFloor -> 0.0002
+            hasMinRecycleFloor -> SpoofProofConstants.EXIT_FEE_GUARD_RATIO
             else -> minLockRatio ?: pos.waveHighProfitFloorRatio
         }
         val explicitSafe = if (explicitOrderPrice != null && explicitOrderPrice.isFinite() && explicitOrderPrice > bestBid + EPS) {
@@ -1668,6 +1922,7 @@ class MakerExecutor(
             )
         } else 0.0
 
+        val holdDurationMs = max(0L, nowMs - pos.openedAtMs)
         val orderPrice = if (explicitSafe > bestBid + EPS) {
             explicitSafe
         } else {
@@ -1682,9 +1937,10 @@ class MakerExecutor(
                 exitUrgency = exitUrgency,
                 exitStageElapsedMs = exitStageElapsedMs,
                 dwarfRecycle = hasMinRecycleFloor,
+                holdDurationMs = holdDurationMs,
             )
         }
-        if (orderPrice <= bestBid) return null
+        if (!orderPrice.isFinite() || orderPrice <= bestBid) return null
 
         val freeAsset = assetBalances[symbol] ?: pos.quantity
         val amount = min(freeAsset, roundToStep(pos.quantity, rules.stepSize))
@@ -1698,11 +1954,25 @@ class MakerExecutor(
             return null
         }
 
+        // 50% Partial-Fill Live Guard: never submit an illegal < minNotional ($5) live SELL order to MEXC;
+        // retain spot inventory for DWARF_TOPUP completion or CB liquidation instead of hitting exchange reject loops.
+        val sellNotional = amount * orderPrice
+        if (!paperTrading && (!sellNotional.isFinite() || sellNotional < rules.minNotional - 1e-9)) {
+            return null
+        }
+
         assetBalances[symbol] = max(0.0, freeAsset - amount)
         lockedAssetBalances[symbol] = (lockedAssetBalances[symbol] ?: 0.0) + amount
         flatPosDirty = true
 
         val clientOrderId = "mk-sell-${++orderSeq}-$nowMs"
+        val nonce = if (overrideNonce != null && overrideNonce > 0L) {
+            if (overrideNonce > orderNonceSeq) orderNonceSeq = overrideNonce
+            overrideNonce
+        } else {
+            ++orderNonceSeq
+        }
+        val stateTickId = ++stateTickSeq
         val tracked = queueTracker.createOrder(
             orderId = clientOrderId,
             symbol = symbol,
@@ -1722,9 +1992,12 @@ class MakerExecutor(
             leadBreachCount = 0,
             quoteTtlMs = quoteTtlMs,
             midPriceAtPlacement = 0.5 * (bestBid + bestAsk),
+            nonce = nonce,
+            stateTickId = stateTickId,
         )
         putOrder(order)
         totalOrdersPlaced++
+        notifyOrderLifecycle(order, nowMs)
 
         val client = liveClient
         if (!paperTrading && client != null) {
@@ -1735,20 +2008,37 @@ class MakerExecutor(
                 price = orderPrice,
                 clientOrderId = clientOrderId,
                 onAccepted = { exchangeOrderId ->
+                    val ts = nowMsFn()
                     val cur = ordersByClientId[clientOrderId] ?: return@createPostOnlyLimitOrderAsync
-                    if (cur.state == OrderLifecycleState.PENDING_CANCEL || cur.state == OrderLifecycleState.CANCELLED) {
-                        putOrder(cur.copy(exchangeOrderId = exchangeOrderId))
-                        client.cancelOrderAsync(exchangeOrderId, cur.symbol, {
-                            confirmOrderCancelled(cur.clientOrderId, nowMs, "DEFERRED_PENDING_NEW_CANCEL", false, applyBackoff = false, isBenignRequote = true)
-                        }, {})
+                    if (cur.nonce != nonce || cur.state.isTerminal) return@createPostOnlyLimitOrderAsync
+                    if (cur.state == OrderLifecycleState.PENDING_CANCEL) {
+                        val updatedPending = cur.copy(
+                            exchangeOrderId = exchangeOrderId,
+                            stateTickId = ++stateTickSeq,
+                            cancelRequestedAtMs = cur.cancelRequestedAtMs ?: ts,
+                        )
+                        putOrder(updatedPending)
+                        client.cancelOrderAsync(
+                            exchangeOrderId,
+                            cur.symbol,
+                            onSuccess = {
+                                val cNow = ordersByClientId[clientOrderId]
+                                if (cNow != null && cNow.nonce == nonce) {
+                                    confirmOrderCancelled(clientOrderId, nowMsFn(), "DEFERRED_PENDING_NEW_CANCEL", false, applyBackoff = false, isBenignRequote = true)
+                                }
+                            },
+                            onError = {
+                                onLiveCancelFailed(clientOrderId, nonce, nowMsFn())
+                            },
+                        )
                         return@createPostOnlyLimitOrderAsync
                     }
-                    if (!cur.state.isTerminal) {
-                        val nextState = if (cur.state == OrderLifecycleState.PENDING_NEW) OrderLifecycleState.OPEN else cur.state
-                        putOrder(cur.copy(exchangeOrderId = exchangeOrderId, state = nextState))
-                    }
+                    val nextState = if (cur.state == OrderLifecycleState.PENDING_NEW) OrderLifecycleState.OPEN else cur.state
+                    val opened = cur.copy(exchangeOrderId = exchangeOrderId, state = nextState, stateTickId = ++stateTickSeq)
+                    putOrder(opened)
+                    notifyOrderLifecycle(opened, ts)
                 },
-                onRejected = { markOrderRejected(clientOrderId, nowMs) },
+                onRejected = { markOrderRejected(clientOrderId, nowMsFn(), expectedNonce = nonce) },
             )
         }
         return order
@@ -1776,13 +2066,20 @@ class MakerExecutor(
         isAdverse: Boolean = false,
         applyBackoff: Boolean = true,
         isBenignRequote: Boolean = false,
+        expectedNonce: Long? = null,
     ): RestingOrder? {
         val existing = ordersByClientId[clientOrderId] ?: return null
+        if (expectedNonce != null && existing.nonce != expectedNonce) return null
         if (existing.state.isTerminal) return null
 
         releaseOrderRemainingEscrow(existing)
-        val cancelled = existing.copy(state = OrderLifecycleState.CANCELLED)
+        val cancelled = existing.copy(
+            state = OrderLifecycleState.CANCELLED,
+            stateTickId = ++stateTickSeq,
+            statusQueryInFlight = false,
+        )
         putOrder(cancelled)
+        notifyOrderLifecycle(cancelled, nowMs)
 
         if (lockedOrderUsdt > 0.0 && !hasActiveBuyOrder()) {
             freeUsdt += lockedOrderUsdt
@@ -1816,15 +2113,201 @@ class MakerExecutor(
         }
 
         enqueuePersist(nowMs)
+
+        // Dispatch any queued PendingReplaceIntent waiting for this order's cancel confirmation
+        val sellIntent = pendingReplaceByKey.remove("${existing.symbol}:SELL")
+        if (sellIntent != null && !circuitBreakerTriggered && positions.containsKey(existing.symbol)) {
+            placeMakerSell(
+                symbol = sellIntent.symbol,
+                bestBid = sellIntent.bestBid,
+                bestAsk = sellIntent.bestAsk,
+                rules = sellIntent.rules,
+                bookQtyAtOrderPrice = sellIntent.bookQtyAtOrderPrice,
+                nowMs = nowMs,
+                reason = sellIntent.reason,
+                explicitOrderPrice = sellIntent.explicitOrderPrice,
+                microPrice = sellIntent.microPrice,
+                quoteTtlMs = sellIntent.quoteTtlMs,
+                exitUrgency = sellIntent.exitUrgency,
+                exitStageElapsedMs = sellIntent.exitStageElapsedMs,
+                breakevenLocked = sellIntent.breakevenLocked,
+                minLockRatio = sellIntent.minLockRatio,
+            )
+        }
+        val buyIntent = pendingReplaceByKey.remove("${existing.symbol}:BUY")
+        if (buyIntent != null && sellIntent == null && !circuitBreakerTriggered && !hasActiveOrder(existing.symbol)) {
+            val lp = buyIntent.latestPricesRef
+            if (lp != null) {
+                placeMakerBuy(
+                    symbol = buyIntent.symbol,
+                    bestBid = buyIntent.bestBid,
+                    bestAsk = buyIntent.bestAsk,
+                    notionalUsdt = buyIntent.notionalUsdt,
+                    rules = buyIntent.rules,
+                    bookQtyAtOrderPrice = buyIntent.bookQtyAtOrderPrice,
+                    nowMs = nowMs,
+                    reason = buyIntent.reason,
+                    latestPrices = lp,
+                    quoteTtlMs = buyIntent.quoteTtlMs,
+                    squeezePreArmed = buyIntent.squeezePreArmed,
+                    hBuy = buyIntent.hBuy,
+                    hBuyCancelGate = buyIntent.hBuyCancelGate,
+                    slPct = buyIntent.slPct,
+                    entryAtrBps = buyIntent.entryAtrBps,
+                    maxConcurrentSlots = buyIntent.maxConcurrentSlots,
+                    exposureCapRatio = buyIntent.exposureCapRatio,
+                    sigmaFastRatio = buyIntent.sigmaFastRatio,
+                    isTopUp = buyIntent.isTopUp,
+                    signalScore = buyIntent.signalScore,
+                    initialCancelAheadRatePerSec = buyIntent.initialCancelAheadRatePerSec,
+                )
+            }
+        }
         return cancelled
     }
 
-    private fun markOrderRejected(clientOrderId: String, nowMs: Long = System.currentTimeMillis()) {
+    private fun markOrderRejected(
+        clientOrderId: String,
+        nowMs: Long = nowMsFn(),
+        expectedNonce: Long? = null,
+    ) {
         val existing = ordersByClientId[clientOrderId] ?: return
+        if (expectedNonce != null && existing.nonce != expectedNonce) return
         if (existing.state.isTerminal) return
         releaseOrderRemainingEscrow(existing)
-        putOrder(existing.copy(state = OrderLifecycleState.REJECTED))
+        val rejected = existing.copy(
+            state = OrderLifecycleState.REJECTED,
+            stateTickId = ++stateTickSeq,
+            statusQueryInFlight = false,
+        )
+        putOrder(rejected)
+        notifyOrderLifecycle(rejected, nowMs)
         enqueuePersist(nowMs)
+    }
+
+    fun onLiveCancelFailed(
+        clientOrderId: String,
+        expectedNonce: Long? = null,
+        nowMs: Long = nowMsFn(),
+    ) {
+        val existing = ordersByClientId[clientOrderId] ?: return
+        if (expectedNonce != null && existing.nonce != expectedNonce) return
+        if (existing.state.isTerminal || existing.statusQueryInFlight || paperTrading) return
+        val client = liveClient ?: return
+        val queried = existing.copy(statusQueryInFlight = true, stateTickId = ++stateTickSeq)
+        putOrder(queried)
+        client.queryOrderStatusAsync(
+            exchangeOrderIdOrClientId = existing.exchangeOrderId ?: existing.clientOrderId,
+            symbol = existing.symbol,
+            onResult = { status, filled, price ->
+                onOrderStatusReconciled(existing.clientOrderId, existing.nonce, status, filled, price, nowMsFn())
+            },
+            onError = {
+                val cur = ordersByClientId[clientOrderId]
+                if (cur != null && cur.nonce == existing.nonce && !cur.state.isTerminal) {
+                    putOrder(cur.copy(statusQueryInFlight = false))
+                }
+            },
+        )
+    }
+
+    fun reconcileStalledCancels(nowMs: Long, stallThresholdMs: Long = 3_000L) {
+        if (paperTrading) return
+        val client = liveClient ?: return
+        for (ids in activeOrderIdsBySymbol.values) {
+            for (k in 0 until ids.size) {
+                val id = ids[k]
+                val ord = ordersByClientId[id] ?: continue
+                if (ord.state == OrderLifecycleState.PENDING_CANCEL && !ord.statusQueryInFlight) {
+                    val reqAt = ord.cancelRequestedAtMs ?: ord.createdAtMs
+                    if (nowMs - reqAt >= stallThresholdMs) {
+                        putOrder(ord.copy(statusQueryInFlight = true))
+                        val exOrClientId = ord.exchangeOrderId ?: ord.clientOrderId
+                        client.queryOrderStatusAsync(
+                            exchangeOrderIdOrClientId = exOrClientId,
+                            symbol = ord.symbol,
+                            onResult = { status, filled, price ->
+                                onOrderStatusReconciled(ord.clientOrderId, ord.nonce, status, filled, price, nowMsFn())
+                            },
+                            onError = {
+                                val cur = ordersByClientId[ord.clientOrderId]
+                                if (cur != null && cur.nonce == ord.nonce && !cur.state.isTerminal) {
+                                    putOrder(cur.copy(statusQueryInFlight = false))
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun onOrderStatusReconciled(
+        clientOrderId: String,
+        expectedNonce: Long,
+        status: String,
+        filled: Double,
+        price: Double,
+        nowMs: Long = nowMsFn(),
+    ): ExecutedTradeEvent? {
+        val existing = ordersByClientId[clientOrderId] ?: return null
+        if (existing.nonce != expectedNonce || existing.state.isTerminal) return null
+
+        val clearedQuery = existing.copy(statusQueryInFlight = false, stateTickId = ++stateTickSeq)
+        putOrder(clearedQuery)
+
+        val upper = status.uppercase()
+        var fillEvent: ExecutedTradeEvent? = null
+        val safeFilled = if (filled.isFinite() && filled > 0.0) min(existing.amount, filled) else existing.filled
+        val fillDelta = max(0.0, safeFilled - existing.filled)
+        val execPrice = if (price.isFinite() && price > 0.0) price else existing.orderPrice
+        if (fillDelta > EPS) {
+            val isFilledNow = upper == "FILLED" || safeFilled >= existing.amount - EPS
+            val updated = clearedQuery.copy(
+                tracked = clearedQuery.tracked.copy(filled = safeFilled),
+                state = if (isFilledNow) OrderLifecycleState.FILLED else OrderLifecycleState.PARTIALLY_FILLED,
+            )
+            putOrder(updated)
+            fillEvent = applyFill(
+                order = updated,
+                fillQty = fillDelta,
+                fillPrice = execPrice,
+                feeUsdt = 0.0,
+                orderType = ExecutedOrderType.LIMIT_MAKER,
+                timestampMs = nowMs,
+                atr1m = null,
+                midPriceAtFill = execPrice,
+            )
+        }
+
+        val currentAfterFill = ordersByClientId[clientOrderId] ?: return fillEvent
+        if (currentAfterFill.state.isTerminal) return fillEvent
+
+        when (upper) {
+            "CANCELED", "CANCELLED", "EXPIRED" -> {
+                confirmOrderCancelled(clientOrderId, nowMs, "RECONCILED_$upper", isAdverse = false, applyBackoff = false, expectedNonce = expectedNonce)
+            }
+            "REJECTED" -> {
+                markOrderRejected(clientOrderId, nowMs, expectedNonce = expectedNonce)
+            }
+            "NEW", "PARTIALLY_FILLED" -> {
+                if (currentAfterFill.state == OrderLifecycleState.PENDING_CANCEL && !paperTrading) {
+                    val client = liveClient
+                    val exOrClientId = currentAfterFill.exchangeOrderId ?: currentAfterFill.clientOrderId
+                    val bumped = currentAfterFill.copy(cancelRequestedAtMs = nowMs)
+                    putOrder(bumped)
+                    client?.cancelOrderAsync(
+                        exOrClientId,
+                        bumped.symbol,
+                        onSuccess = {
+                            confirmOrderCancelled(clientOrderId, nowMsFn(), "RETRY_CANCEL_RECONCILED", false, applyBackoff = false, expectedNonce = expectedNonce)
+                        },
+                        onError = {},
+                    )
+                }
+            }
+        }
+        return fillEvent
     }
 
     fun cancelRestingOrder(
@@ -1852,14 +2335,27 @@ class MakerExecutor(
                 lastOrder = existing
                 continue
             }
-            val pendingCancel = existing.copy(state = OrderLifecycleState.PENDING_CANCEL)
+            val pendingCancel = existing.copy(
+                state = OrderLifecycleState.PENDING_CANCEL,
+                stateTickId = ++stateTickSeq,
+                cancelRequestedAtMs = nowMs,
+            )
             putOrder(pendingCancel)
+            notifyOrderLifecycle(pendingCancel, nowMs)
 
             val client = liveClient
-            if (!paperTrading && client != null && existing.exchangeOrderId != null) {
-                client.cancelOrderAsync(existing.exchangeOrderId, symbol, {
-                    confirmOrderCancelled(existing.clientOrderId, nowMs, reason, isAdverse, applyBackoff, isBenignRequote)
-                }, {})
+            if (!paperTrading && client != null) {
+                val targetId = existing.exchangeOrderId ?: existing.clientOrderId
+                client.cancelOrderAsync(
+                    targetId,
+                    symbol,
+                    onSuccess = {
+                        confirmOrderCancelled(existing.clientOrderId, nowMsFn(), reason, isAdverse, applyBackoff, isBenignRequote, expectedNonce = existing.nonce)
+                    },
+                    onError = {
+                        onLiveCancelFailed(existing.clientOrderId, existing.nonce, nowMsFn())
+                    },
+                )
             }
 
             lastOrder = if (deferCancelConfirmation && !forceImmediateLocal) {
@@ -1872,6 +2368,7 @@ class MakerExecutor(
     }
 
     fun cancelAllRestingOrders(reason: String, nowMs: Long = System.currentTimeMillis()): Int {
+        pendingReplaceByKey.clear()
         var count = 0
         for (symbol in activeOrderIdsBySymbol.keys.toList()) {
             if (cancelRestingOrder(symbol, reason, false, nowMs, forceImmediateLocal = true) != null) {
@@ -2184,6 +2681,9 @@ class MakerExecutor(
         atr1m: Double?,
         midPriceAtFill: Double,
     ): ExecutedTradeEvent? {
+        if (!fillQty.isFinite() || fillQty <= EPS || !fillPrice.isFinite() || fillPrice <= 0.0 || !feeUsdt.isFinite() || feeUsdt < 0.0) {
+            return null
+        }
         val valueUsdt = fillQty * fillPrice
         val baseAsset = order.symbol.substringBefore('/')
 
@@ -2214,7 +2714,7 @@ class MakerExecutor(
                 val newCost = existing.totalCostUsdt + totalCost
                 positions[order.symbol] = existing.copy(
                     quantity = newQty,
-                    avgEntryPrice = newCost / newQty,
+                    avgEntryPrice = if (newQty > EPS) newCost / newQty else fillPrice,
                     totalCostUsdt = newCost,
                     highestPrice = max(existing.highestPrice, fillPrice),
                     entryAtrBps = existing.entryAtrBps ?: entryAtrBps,
@@ -2254,18 +2754,24 @@ class MakerExecutor(
                     lockedOrderUsdt = max(0.0, lockedOrderUsdt - leftoverEscrow)
                     freeUsdt += leftoverEscrow
                 }
-                putOrder(order.copy(state = OrderLifecycleState.FILLED))
+                val filledOrder = order.copy(state = OrderLifecycleState.FILLED, stateTickId = ++stateTickSeq)
+                putOrder(filledOrder)
+                notifyOrderLifecycle(filledOrder, timestampMs)
                 if (lockedOrderUsdt > 0.0 && lockedOrderUsdt < 1e-10 && !hasActiveBuyOrder()) {
                     freeUsdt += lockedOrderUsdt
                     lockedOrderUsdt = 0.0
                 }
                 totalFilledOrders++
+                tradeCount++
+            } else {
+                val partialOrder = order.copy(state = OrderLifecycleState.PARTIALLY_FILLED, stateTickId = ++stateTickSeq)
+                putOrder(partialOrder)
+                notifyOrderLifecycle(partialOrder, timestampMs)
             }
 
             val refMid = if (order.midPriceAtPlacement > 0.0) order.midPriceAtPlacement else midPriceAtFill
             val slippageBps = if (refMid > 0.0) ((fillPrice - refMid) / refMid) * 1e4 else 0.0
-            totalSlippageBpsSum += slippageBps
-            tradeCount++
+            if (slippageBps.isFinite()) totalSlippageBpsSum += slippageBps
             enqueuePersist(timestampMs)
 
             return ExecutedTradeEvent(
@@ -2312,7 +2818,6 @@ class MakerExecutor(
 
         freeUsdt += netProceeds
         realizedPnlUsdt += profitUsdt
-        tradeCount++
 
         val remainingQty = existing.quantity - actualSellQty
         var isSellOrderComplete = order.state == OrderLifecycleState.FILLED || order.filled >= order.amount - EPS
@@ -2335,7 +2840,9 @@ class MakerExecutor(
             if (SovereignConfig.symbolIndexOf(order.symbol) >= 0) {
                 recordPostExitCooldown(order.symbol, timestampMs, profitRatio)
             }
-            putOrder(order.copy(state = OrderLifecycleState.FILLED))
+            val filledOrder = order.copy(state = OrderLifecycleState.FILLED, stateTickId = ++stateTickSeq)
+            putOrder(filledOrder)
+            notifyOrderLifecycle(filledOrder, timestampMs)
             totalFilledOrders++
             isSellOrderComplete = true
         } else {
@@ -2350,8 +2857,14 @@ class MakerExecutor(
                     lockedAssetBalances[order.symbol] = 0.0
                     assetBalances[order.symbol] = (assetBalances[order.symbol] ?: 0.0) + leftoverLocked
                 }
-                putOrder(order.copy(state = OrderLifecycleState.FILLED))
+                val filledOrder = order.copy(state = OrderLifecycleState.FILLED, stateTickId = ++stateTickSeq)
+                putOrder(filledOrder)
+                notifyOrderLifecycle(filledOrder, timestampMs)
                 totalFilledOrders++
+            } else {
+                val partialOrder = order.copy(state = OrderLifecycleState.PARTIALLY_FILLED, stateTickId = ++stateTickSeq)
+                putOrder(partialOrder)
+                notifyOrderLifecycle(partialOrder, timestampMs)
             }
         }
 
@@ -2359,9 +2872,12 @@ class MakerExecutor(
         if (sellRefMid > 0.0 && fillPrice > 0.0) {
             totalSlippageBpsSum += ((sellRefMid - fillPrice) / sellRefMid) * 1e4
         }
-        closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
-        if (closedTrades.size > 200) closedTrades.removeAt(0)
-        updateProfitLockOnTradeClose(order.symbol, profitUsdt, profitRatio, timestampMs)
+        if (isSellOrderComplete) {
+            tradeCount++
+            closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
+            if (closedTrades.size > 200) closedTrades.removeAt(0)
+            updateProfitLockOnTradeClose(order.symbol, profitUsdt, profitRatio, timestampMs)
+        }
         enqueuePersist(timestampMs)
 
         return ExecutedTradeEvent(
@@ -2433,18 +2949,20 @@ class MakerExecutor(
 
         val statusUpper = event.status.uppercase()
         if (statusUpper == "CANCELED" || statusUpper == "CANCELLED" || statusUpper == "EXPIRED") {
-            confirmOrderCancelled(existing.clientOrderId, event.timestampMs, "EXCHANGE_$statusUpper", isAdverse = false, applyBackoff = false)
+            confirmOrderCancelled(existing.clientOrderId, event.timestampMs, "EXCHANGE_$statusUpper", isAdverse = false, applyBackoff = false, expectedNonce = existing.nonce)
             return null
         }
         if (statusUpper == "REJECTED") {
-            markOrderRejected(existing.clientOrderId, event.timestampMs)
+            markOrderRejected(existing.clientOrderId, event.timestampMs, expectedNonce = existing.nonce)
             return null
         }
 
         val deltaFilled = max(0.0, event.filled - existing.filled)
         if (deltaFilled <= EPS) {
             if (existing.state == OrderLifecycleState.PENDING_NEW && statusUpper == "NEW") {
-                putOrder(existing.copy(exchangeOrderId = event.orderId, state = OrderLifecycleState.OPEN))
+                val opened = existing.copy(exchangeOrderId = event.orderId, state = OrderLifecycleState.OPEN, stateTickId = ++stateTickSeq)
+                putOrder(opened)
+                notifyOrderLifecycle(opened, event.timestampMs)
             }
             return null
         }

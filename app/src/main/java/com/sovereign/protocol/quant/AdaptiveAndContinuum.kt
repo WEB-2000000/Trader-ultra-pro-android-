@@ -101,18 +101,18 @@ object AdaptiveFunctions {
         val hasJitter = ewmaFeedJitterMs.isFinite()
         val maxTtl = if (hasJitter) 10_000.0 else MAX_BID_TTL_MS.toDouble()
         val minTtl = if (hasJitter) max(3_500.0, roundToLongDouble(3.5 * max(0.0, ewmaFeedJitterMs))) else MIN_BID_TTL_MS.toDouble()
-        val ttl0 = clip(baseTtlMs, 500.0, maxTtl)
+        val ttl0 = clip(if (baseTtlMs.isFinite()) baseTtlMs else NIMBLE_BASE_BID_TTL_MS.toDouble(), 500.0, maxTtl)
         val rho = clip(if (rhoSigma.isFinite()) rhoSigma else 1.0, 0.5, 2.5)
-        val mu0 = max(0.05, if (hawkesBaselineTotal > 0.0) hawkesBaselineTotal else 0.5)
-        val lambdaTotal = max(mu0, if (hawkesTotalIntensity > 0.0) hawkesTotalIntensity else mu0)
+        val mu0 = max(0.05, if (hawkesBaselineTotal.isFinite() && hawkesBaselineTotal > 0.0) hawkesBaselineTotal else 0.5)
+        val lambdaTotal = max(mu0, if (hawkesTotalIntensity.isFinite() && hawkesTotalIntensity > 0.0) hawkesTotalIntensity else mu0)
         val hSafe = if (hBuy.isFinite()) max(0.0, hBuy) else 0.0
         val scale4 = sqrt(sqrt(mu0 / (lambdaTotal * rho)))
         val hExp = if (hSafe > 1e-9) exp(-1.4 * hSafe) else 1.0
         val raw = (ttl0 / rho) * scale4 * hExp
-        return clip(raw, minTtl, maxTtl).roundToLong()
+        return clip(if (raw.isFinite()) raw else ttl0, minTtl, maxTtl).roundToLong()
     }
 
-    private fun roundToLongDouble(v: Double): Double = v.roundToLong().toDouble()
+    private fun roundToLongDouble(v: Double): Double = if (v.isFinite()) v.roundToLong().toDouble() else 0.0
 
     fun computeSpoofProofFairPrice(
         binanceActive: Boolean,
@@ -121,12 +121,18 @@ object AdaptiveFunctions {
         mexcKalmanLogPrice: Double,
         mexcMicroPrice: Double,
     ): Double {
-        val mexcKalmanPrice = if (mexcKalmanLogPrice != 0.0) exp(mexcKalmanLogPrice) else mexcMicroPrice
-        if (binanceActive && binanceKalmanLogPrice != 0.0) {
-            val adjBinance = exp(binanceKalmanLogPrice - basisDelta)
-            return 0.35 * adjBinance + 0.40 * mexcKalmanPrice + 0.25 * mexcMicroPrice
+        val safeMicro = if (mexcMicroPrice.isFinite() && mexcMicroPrice > 0.0) mexcMicroPrice else 0.0
+        val mexcKalmanPrice = if (mexcKalmanLogPrice.isFinite() && mexcKalmanLogPrice != 0.0) {
+            exp(clip(mexcKalmanLogPrice, -20.0, 20.0))
+        } else {
+            safeMicro
         }
-        return 0.60 * mexcKalmanPrice + 0.40 * mexcMicroPrice
+        val safeBasis = if (basisDelta.isFinite()) clip(basisDelta, -0.05, 0.05) else 0.0
+        if (binanceActive && binanceKalmanLogPrice.isFinite() && binanceKalmanLogPrice != 0.0) {
+            val adjBinance = exp(clip(binanceKalmanLogPrice - safeBasis, -20.0, 20.0))
+            return 0.35 * adjBinance + 0.40 * mexcKalmanPrice + 0.25 * safeMicro
+        }
+        return 0.60 * mexcKalmanPrice + 0.40 * safeMicro
     }
 }
 
@@ -359,7 +365,7 @@ object ContinuumConvictionEngine {
 
     // Padé [7/6] approximation of tanh(x), max error < 5e-9 on [-3.2, 3.2], saturates smoothly to +-1
     private fun fastTanh(x: Double): Double {
-        if (x == 0.0) return 0.0
+        if (x.isNaN() || x == 0.0) return 0.0
         if (x >= 4.97) return 1.0
         if (x <= -4.97) return -1.0
         if (x > 3.2) {

@@ -3,6 +3,7 @@
 #include "kernel_types.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 
@@ -95,20 +96,25 @@ public:
     }
 
     static inline double parse_fast_double(const char* buf, int32_t start, int32_t end) noexcept {
-        if (start >= end) return 0.0;
+        if (!buf || start >= end) return 0.0;
         double val = 0.0;
         double frac = 0.0;
         double div = 1.0;
         bool in_frac = false;
+        int32_t int_digits = 0;
+        int32_t frac_digits = 0;
         for (int32_t i = start; i < end; ++i) {
             const char c = buf[i];
             if (c >= '0' && c <= '9') {
                 const double d = static_cast<double>(c - '0');
                 if (!in_frac) {
+                    if (int_digits >= 16) return 0.0;
                     val = val * 10.0 + d;
-                } else {
+                    ++int_digits;
+                } else if (frac_digits < 15) {
                     frac = frac * 10.0 + d;
                     div *= 10.0;
+                    ++frac_digits;
                 }
             } else if (c == '.' && !in_frac) {
                 in_frac = true;
@@ -118,7 +124,8 @@ public:
                 break;
             }
         }
-        return val + (frac / div);
+        const double res = val + (frac / div);
+        return (std::isfinite(res) && res >= 0.0) ? res : 0.0;
     }
 
     static inline int64_t parse_fast_int64(const char* buf, int32_t start, int32_t end) noexcept {
@@ -162,6 +169,245 @@ public:
         return parse_fast_int64(buf, p, end);
     }
 
+    static inline bool scan_json_single_pass(const char* buf, int32_t first_idx, int32_t len, ParsedFrame& out) noexcept {
+        bool has_stream_or_e = false;
+        bool has_agg_trade_marker = false;
+        bool has_mexc_book_marker = false;
+        bool has_mexc_deal_marker = false;
+        bool has_b = false;
+        bool has_p = false;
+        bool m_is_true = false;
+        bool s_is_sell = false;
+
+        double val_b = 0.0, val_B = 0.0, val_a = 0.0, val_A = 0.0;
+        double val_p = 0.0, val_q = 0.0, val_v = 0.0;
+        int64_t val_E = 0, val_T = 0, val_t = 0;
+
+        auto skip_ws = [&](int32_t p) noexcept -> int32_t {
+            while (p < len && (buf[p] == ' ' || buf[p] == '\t' || buf[p] == '\n' || buf[p] == '\r')) ++p;
+            return p;
+        };
+
+        auto contains_ci = [&](int32_t s, int32_t slen, const char* needle, int32_t nlen) noexcept -> bool {
+            if (slen < nlen) return false;
+            for (int32_t k = 0; k <= slen - nlen; ++k) {
+                bool ok = true;
+                for (int32_t j = 0; j < nlen; ++j) {
+                    if (buf[s + k + j] != needle[j]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return true;
+            }
+            return false;
+        };
+
+        auto parse_str_or_num = [&](int32_t& p, double& dst_d) noexcept {
+            p = skip_ws(p);
+            if (p < len && buf[p] == '"') {
+                ++p;
+                const int32_t s = p;
+                while (p < len && buf[p] != '"') {
+                    if (buf[p] == '\\' && p + 1 < len) p += 2;
+                    else ++p;
+                }
+                if (s < p && buf[s] >= '0' && buf[s] <= '9') {
+                    dst_d = parse_fast_double(buf, s, p);
+                } else {
+                    dst_d = 0.0;
+                }
+                if (p < len && buf[p] == '"') ++p;
+            } else {
+                const int32_t s = p;
+                while (p < len && ((buf[p] >= '0' && buf[p] <= '9') || buf[p] == '.')) ++p;
+                if (s < p) {
+                    dst_d = parse_fast_double(buf, s, p);
+                } else {
+                    dst_d = 0.0;
+                }
+            }
+        };
+
+        auto parse_int_val = [&](int32_t& p, int64_t& dst_l) noexcept {
+            p = skip_ws(p);
+            const bool quoted = (p < len && buf[p] == '"');
+            if (quoted) ++p;
+            const int32_t s = p;
+            while (p < len && buf[p] >= '0' && buf[p] <= '9') ++p;
+            if (s < p) dst_l = parse_fast_int64(buf, s, p);
+            if (quoted && p < len && buf[p] == '"') ++p;
+        };
+
+        int32_t i = first_idx;
+        while (i < len) {
+            if (buf[i] != '"') {
+                ++i;
+                continue;
+            }
+            const int32_t ks = i + 1;
+            int32_t ke = ks;
+            while (ke < len && buf[ke] != '"') {
+                if (buf[ke] == '\\' && ke + 1 < len) ke += 2;
+                else ++ke;
+            }
+            if (ke >= len) break;
+            const int32_t klen = ke - ks;
+            int32_t p = skip_ws(ke + 1);
+            if (p >= len || buf[p] != ':') {
+                i = ke + 1;
+                continue;
+            }
+            ++p; // past ':'
+            p = skip_ws(p);
+
+            if (klen == 1) {
+                const char kc = buf[ks];
+                if (kc == 's') {
+                    if (p < len && buf[p] == '"') {
+                        ++p;
+                        const int32_t vs = p;
+                        while (p < len && buf[p] != '"') ++p;
+                        if (out.sym < 0) out.sym = match_symbol(buf + vs, p - vs);
+                        i = (p < len) ? (p + 1) : p;
+                        continue;
+                    }
+                } else if (kc == 'b') {
+                    has_b = true;
+                    parse_str_or_num(p, val_b);
+                    i = p;
+                    continue;
+                } else if (kc == 'B') {
+                    parse_str_or_num(p, val_B);
+                    i = p;
+                    continue;
+                } else if (kc == 'a') {
+                    parse_str_or_num(p, val_a);
+                    i = p;
+                    continue;
+                } else if (kc == 'A') {
+                    parse_str_or_num(p, val_A);
+                    i = p;
+                    continue;
+                } else if (kc == 'p') {
+                    has_p = true;
+                    parse_str_or_num(p, val_p);
+                    i = p;
+                    continue;
+                } else if (kc == 'q') {
+                    parse_str_or_num(p, val_q);
+                    i = p;
+                    continue;
+                } else if (kc == 'v') {
+                    parse_str_or_num(p, val_v);
+                    i = p;
+                    continue;
+                } else if (kc == 'E') {
+                    has_stream_or_e = true;
+                    parse_int_val(p, val_E);
+                    i = p;
+                    continue;
+                } else if (kc == 'T') {
+                    parse_int_val(p, val_T);
+                    i = p;
+                    continue;
+                } else if (kc == 't') {
+                    parse_int_val(p, val_t);
+                    i = p;
+                    continue;
+                } else if (kc == 'm') {
+                    if (p < len && buf[p] == 't') m_is_true = true;
+                    i = p;
+                    continue;
+                } else if (kc == 'S') {
+                    if (p < len && buf[p] == '2') s_is_sell = true;
+                    i = p;
+                    continue;
+                } else if (kc == 'c' && p < len && buf[p] == '"') {
+                    ++p;
+                    const int32_t vs = p;
+                    while (p < len && buf[p] != '"') ++p;
+                    const int32_t vlen = p - vs;
+                    if (contains_ci(vs, vlen, "bookTicker", 10)) has_mexc_book_marker = true;
+                    else if (contains_ci(vs, vlen, "deals", 5)) has_mexc_deal_marker = true;
+                    i = (p < len) ? (p + 1) : p;
+                    continue;
+                }
+            } else if ((klen == 6 && std::memcmp(buf + ks, "stream", 6) == 0) ||
+                       (klen == 7 && std::memcmp(buf + ks, "channel", 7) == 0)) {
+                if (p < len && buf[p] == '"') {
+                    ++p;
+                    const int32_t vs = p;
+                    while (p < len && buf[p] != '"') ++p;
+                    const int32_t vlen = p - vs;
+                    if (klen == 6) {
+                        has_stream_or_e = true;
+                        if (contains_ci(vs, vlen, "aggTrade", 8)) has_agg_trade_marker = true;
+                    } else {
+                        if (contains_ci(vs, vlen, "bookTicker", 10)) has_mexc_book_marker = true;
+                        else if (contains_ci(vs, vlen, "deals", 5)) has_mexc_deal_marker = true;
+                    }
+                    i = (p < len) ? (p + 1) : p;
+                    continue;
+                }
+            } else if (klen == 5 && std::memcmp(buf + ks, "deals", 5) == 0) {
+                has_mexc_deal_marker = true;
+            }
+            i = ke + 1;
+        }
+
+        if (out.sym < 0) return false;
+        const bool is_binance = has_stream_or_e || has_agg_trade_marker;
+
+        if (is_binance) {
+            if (has_agg_trade_marker || has_p) {
+                out.type = MSG_BINANCE_AGG_TRADE;
+                out.trade_px = val_p;
+                out.trade_qty = val_q;
+                out.event_ts_ms = (val_T > 0) ? val_T : val_E;
+                out.is_buy_aggressor = !m_is_true;
+                return std::isfinite(out.trade_px) && std::isfinite(out.trade_qty) &&
+                       out.trade_px > 0.0 && out.trade_qty > 0.0;
+            }
+            out.type = MSG_BINANCE_BOOK_TICKER;
+            out.bid_px = val_b;
+            out.bid_qty = (std::isfinite(val_B) && val_B > 0.0) ? val_B : 1.0;
+            out.ask_px = val_a;
+            out.ask_qty = (std::isfinite(val_A) && val_A > 0.0) ? val_A : 1.0;
+            out.event_ts_ms = val_E;
+            return std::isfinite(out.bid_px) && std::isfinite(out.ask_px) &&
+                   out.bid_px > 0.0 && out.ask_px > 0.0;
+        }
+
+        if (!has_mexc_book_marker && has_mexc_deal_marker) {
+            out.type = MSG_MEXC_DEAL;
+            out.trade_px = val_p;
+            out.trade_qty = val_v;
+            out.event_ts_ms = val_t;
+            out.is_buy_aggressor = !s_is_sell;
+            if (std::isfinite(out.trade_px) && std::isfinite(out.trade_qty) &&
+                out.trade_px > 0.0 && out.trade_qty > 0.0) {
+                out.deal_count = 1;
+                out.deal_px[0] = out.trade_px;
+                out.deal_qty[0] = out.trade_qty;
+                out.deal_is_buy[0] = out.is_buy_aggressor ? 1U : 0U;
+                return true;
+            }
+            return false;
+        }
+        if (has_mexc_book_marker || has_b) {
+            out.type = MSG_MEXC_BOOK_TICKER;
+            out.bid_px = val_b;
+            out.bid_qty = (std::isfinite(val_B) && val_B > 0.0) ? val_B : 1.0;
+            out.ask_px = val_a;
+            out.ask_qty = (std::isfinite(val_A) && val_A > 0.0) ? val_A : 1.0;
+            out.event_ts_ms = val_t;
+            return std::isfinite(out.bid_px) && std::isfinite(out.ask_px) &&
+                   out.bid_px > 0.0 && out.ask_px > 0.0;
+        }
+        return false;
+    }
+
     static inline bool scan(const uint8_t* raw, int32_t len, ParsedFrame& out) noexcept {
         out = ParsedFrame{};
         if (!raw || len <= 4) return false;
@@ -173,79 +419,9 @@ public:
         }
         if (first_idx >= len) return false;
 
-        // 1. ASCII JSON payloads (Binance combined or MEXC JSON)
+        // 1. O(len) single-pass ASCII JSON parser (Binance combined or MEXC JSON)
         if (buf[first_idx] == '{') {
-            const bool is_binance =
-                find_key(buf, len, "@bookTicker", 11) >= 0 ||
-                find_key(buf, len, "@aggTrade", 9) >= 0 ||
-                find_key(buf, len, "\"stream\"", 8) >= 0 ||
-                find_key(buf, len, "\"E\"", 3) >= 0;
-            const int32_t sym_pos = find_key(buf, len, "\"s\":\"", 5);
-            if (sym_pos >= 0) {
-                int32_t sym_end = sym_pos;
-                while (sym_end < len && buf[sym_end] != '"') ++sym_end;
-                out.sym = match_symbol(buf + sym_pos, sym_end - sym_pos);
-            }
-            if (out.sym < 0) return false;
-
-            if (is_binance) {
-                if (find_key(buf, len, "aggTrade", 8) >= 0 || find_key(buf, len, "\"p\"", 3) >= 0) {
-                    out.type = MSG_BINANCE_AGG_TRADE;
-                    out.trade_px = parse_json_num_after(buf, len, "\"p\"", 3);
-                    out.trade_qty = parse_json_num_after(buf, len, "\"q\"", 3);
-                    out.event_ts_ms = parse_json_long_after(buf, len, "\"T\"", 3);
-                    if (out.event_ts_ms <= 0) out.event_ts_ms = parse_json_long_after(buf, len, "\"E\"", 3);
-                    const int32_t mpos = find_key(buf, len, "\"m\":", 4);
-                    out.is_buy_aggressor = !(mpos >= 0 && mpos < len && buf[mpos] == 't');
-                    return out.trade_px > 0.0 && out.trade_qty > 0.0;
-                }
-                out.type = MSG_BINANCE_BOOK_TICKER;
-                out.bid_px = parse_json_num_after(buf, len, "\"b\"", 3);
-                out.bid_qty = parse_json_num_after(buf, len, "\"B\"", 3);
-                out.ask_px = parse_json_num_after(buf, len, "\"a\"", 3);
-                out.ask_qty = parse_json_num_after(buf, len, "\"A\"", 3);
-                out.event_ts_ms = parse_json_long_after(buf, len, "\"E\"", 3);
-                if (out.bid_qty <= 0.0) out.bid_qty = 1.0;
-                if (out.ask_qty <= 0.0) out.ask_qty = 1.0;
-                return out.bid_px > 0.0 && out.ask_px > 0.0;
-            } else {
-                const bool is_mexc_book =
-                    find_key(buf, len, "public.bookTicker", 17) >= 0 ||
-                    find_key(buf, len, "aggre.bookTicker", 16) >= 0;
-                const bool is_mexc_deal =
-                    !is_mexc_book &&
-                    (find_key(buf, len, "public.deals", 12) >= 0 ||
-                     find_key(buf, len, "aggre.deals", 11) >= 0 ||
-                     find_key(buf, len, "deals", 5) >= 0);
-                if (is_mexc_deal) {
-                    out.type = MSG_MEXC_DEAL;
-                    out.trade_px = parse_json_num_after(buf, len, "\"p\"", 3);
-                    out.trade_qty = parse_json_num_after(buf, len, "\"v\"", 3);
-                    out.event_ts_ms = parse_json_long_after(buf, len, "\"t\"", 3);
-                    const int32_t spos = find_key(buf, len, "\"S\":", 4);
-                    out.is_buy_aggressor = !(spos >= 0 && spos < len && buf[spos] == '2');
-                    if (out.trade_px > 0.0 && out.trade_qty > 0.0) {
-                        out.deal_count = 1;
-                        out.deal_px[0] = out.trade_px;
-                        out.deal_qty[0] = out.trade_qty;
-                        out.deal_is_buy[0] = out.is_buy_aggressor ? 1U : 0U;
-                        return true;
-                    }
-                    return false;
-                }
-                if (is_mexc_book || find_key(buf, len, "\"b\"", 3) >= 0) {
-                    out.type = MSG_MEXC_BOOK_TICKER;
-                    out.bid_px = parse_json_num_after(buf, len, "\"b\"", 3);
-                    out.bid_qty = parse_json_num_after(buf, len, "\"B\"", 3);
-                    out.ask_px = parse_json_num_after(buf, len, "\"a\"", 3);
-                    out.ask_qty = parse_json_num_after(buf, len, "\"A\"", 3);
-                    out.event_ts_ms = parse_json_long_after(buf, len, "\"t\"", 3);
-                    if (out.bid_qty <= 0.0) out.bid_qty = 1.0;
-                    if (out.ask_qty <= 0.0) out.ask_qty = 1.0;
-                    return out.bid_px > 0.0 && out.ask_px > 0.0;
-                }
-                return false;
-            }
+            return scan_json_single_pass(buf, first_idx, len, out);
         }
 
         // 2. MEXC PushDataV3ApiWrapper binary protobuf frame
@@ -358,10 +534,11 @@ private:
                 else if (f == 3U) out.ask_px = dv;
                 else if (f == 4U) out.ask_qty = dv;
             }
-            if (out.bid_qty <= 0.0) out.bid_qty = 1.0;
-            if (out.ask_qty <= 0.0) out.ask_qty = 1.0;
+            if (!std::isfinite(out.bid_qty) || out.bid_qty <= 0.0) out.bid_qty = 1.0;
+            if (!std::isfinite(out.ask_qty) || out.ask_qty <= 0.0) out.ask_qty = 1.0;
             out.type = MSG_MEXC_BOOK_TICKER;
-            return out.bid_px > 0.0 && out.ask_px > 0.0;
+            return std::isfinite(out.bid_px) && std::isfinite(out.ask_px) &&
+                   out.bid_px > 0.0 && out.ask_px > 0.0;
         }
 
         if (deals_off >= 0) {
@@ -405,7 +582,7 @@ private:
                                 dp += 4;
                             } else break;
                         }
-                        if (px > 0.0 && qty > 0.0) {
+                        if (std::isfinite(px) && std::isfinite(qty) && px > 0.0 && qty > 0.0) {
                             const int32_t idx = out.deal_count++;
                             out.deal_px[idx] = px;
                             out.deal_qty[idx] = qty;
