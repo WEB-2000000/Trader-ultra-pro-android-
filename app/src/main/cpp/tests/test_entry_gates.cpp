@@ -263,11 +263,46 @@ static void test_zero_heap_allocations_hot_path() {
     std::printf("[PASS] Zero Heap Allocations (allocs=%zu) & Kernel RANGING Entry Gate Integration\n", allocs);
 }
 
+static void test_asset_spread_and_calm_ranging_calibration() {
+    float base_as = 0.0f;
+    float vpin_slope = 0.0f;
+    float dyn_min_bps = 0.0f;
+    float spread_bps = 0.0f;
+
+    // Tier-1 ETH (sym=1) with 0.06 bps spread must pass calibrated ETH floor
+    compute_asset_spread_params_f32(1, GATE_BASE_AS_BPS, GATE_VPIN_SLOPE_BPS, &base_as, &vpin_slope);
+    const bool eth_ok = evaluate_spread_entry_gate_f32(
+        2000.00f,
+        2000.012f, // 0.06 bps
+        0.01f,
+        0.25f,
+        0.95f,
+        0.85f,
+        &dyn_min_bps,
+        &spread_bps,
+        base_as,
+        vpin_slope
+    );
+    assert(eth_ok);
+    assert(dyn_min_bps < 0.06f);
+
+    // Calm RANGING (-3.49 bps, NEAR/USDT) widens effective floor to -4.00 bps and passes
+    float eff_floor = 0.0f;
+    const bool near_ok = evaluate_ranging_lead_entry_gate_f32(ENTRY_REGIME_RANGING, -3.49f, 0.25f, 0.02f, &eff_floor);
+    assert(std::fabs(eff_floor + 4.00f) < 1e-4f);
+    assert(near_ok);
+    // Still blocks severe dump < -4.00 bps
+    assert(!evaluate_ranging_lead_entry_gate_f32(ENTRY_REGIME_RANGING, -4.25f, 0.25f, 0.02f, &eff_floor));
+
+    std::printf("[PASS] Tier-1 ETH 0.06bps Spread Floor & Calm RANGING -3.49bps/-4.00bps Lead Gate\n");
+}
+
 int main() {
     test_dynamic_spread_gate_high_entropy_ranging();
     test_regime_aware_lead_drift_gate();
     test_kelly_cap_and_min_notional_invariant();
     test_zero_heap_allocations_hot_path();
+    test_asset_spread_and_calm_ranging_calibration();
     std::printf("ALL SOVEREIGN ENTRY GATES C++20 TESTS PASSED.\n");
     return 0;
 }

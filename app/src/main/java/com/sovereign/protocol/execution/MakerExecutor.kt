@@ -731,11 +731,14 @@ class MakerExecutor(
     private val queueTracker = QueueTracker()
     private val ordersByClientId = HashMap<String, RestingOrder>(64)
     private val activeOrderIdsBySymbol = HashMap<String, ArrayList<String>>(16)
+    @Volatile var activeOrderSymbolMask: Int = 0
+        private set
     private val clientIdByExchangeId = HashMap<String, String>(64)
     private val pendingReplaceByKey = HashMap<String, PendingReplaceIntent>(8)
     private val slotSymbolsScratch = HashSet<String>(8)
     private val cancelBackoffBySymbol = HashMap<String, CancelBackoffEntry>(16)
-    private val postExitCooldownBySymbol = HashMap<String, PostExitCooldownRecord>(16)
+    private val postExitClosedAtMs = LongArray(SovereignConfig.PAIR_COUNT)
+    private val postExitPnlRatio = DoubleArray(SovereignConfig.PAIR_COUNT)
     private val symbolLossPenalties = HashMap<String, SymbolLossPenalty>(16)
     private val rulesBySymbol = HashMap<String, SymbolRules>(16)
     private val positions = HashMap<String, ExitPositionState>(8)
@@ -746,7 +749,8 @@ class MakerExecutor(
     private var flatPosDirty = true
     private val assetBalances = HashMap<String, Double>(8)
     private val lockedAssetBalances = HashMap<String, Double>(8)
-    private val closedTrades = ArrayList<ClosedTradeStat>(210)
+    private val closedTrades = ArrayDeque<ClosedTradeStat>(210)
+    @Volatile private var closedTradesSnapshot: List<ClosedTradeStat> = emptyList()
 
     private var initialCapitalUsdt = if (initialCapitalUsdt.isFinite() && initialCapitalUsdt > 0.0) {
         initialCapitalUsdt
@@ -825,7 +829,7 @@ class MakerExecutor(
         tradeCount = tradeCount,
         circuitBreakerTriggered = circuitBreakerTriggered,
         positions = positions.values.toList(),
-        closedTrades = closedTrades.takeLast(200),
+        closedTrades = closedTradesSnapshot,
         totalOrdersPlaced = totalOrdersPlaced,
         totalFilledOrders = totalFilledOrders,
         totalAdverseCancels = totalAdverseCancels,
@@ -889,7 +893,10 @@ class MakerExecutor(
         flatPosDirty = true
 
         closedTrades.clear()
-        closedTrades.addAll(parsed.closedTrades.takeLast(200))
+        for (item in parsed.closedTrades.takeLast(200)) {
+            closedTrades.addLast(item)
+        }
+        closedTradesSnapshot = closedTrades.toList()
         refreshProfitFloor()
         lastPersistedPeakEquityUsdt = peakEquityUsdt
         enqueuePersist(nowMs)
@@ -932,15 +939,18 @@ class MakerExecutor(
     ) {
         ordersByClientId.clear()
         activeOrderIdsBySymbol.clear()
+        activeOrderSymbolMask = 0
         clientIdByExchangeId.clear()
         pendingReplaceByKey.clear()
         cancelBackoffBySymbol.clear()
-        postExitCooldownBySymbol.clear()
+        postExitClosedAtMs.fill(0L)
+        postExitPnlRatio.fill(0.0)
         positions.clear()
         flatPosDirty = true
         assetBalances.clear()
         lockedAssetBalances.clear()
         closedTrades.clear()
+        closedTradesSnapshot = emptyList()
         symbolLossPenalties.clear()
         lastSymbolPenaltyDecayMs = nowMs
 
@@ -1161,7 +1171,7 @@ class MakerExecutor(
         flatPosDirty = false
     }
 
-    fun getClosedTrades(): List<ClosedTradeStat> = closedTrades
+    fun getClosedTrades(): List<ClosedTradeStat> = closedTradesSnapshot
 
     fun getCancelStats(): CancelStat = CancelStat(
         totalOrdersPlaced = totalOrdersPlaced,
@@ -1191,16 +1201,23 @@ class MakerExecutor(
 
     private fun recordPostExitCooldown(symbol: String, closedAtMs: Long, pnlRatio: Double) {
         if (closedAtMs <= 0L) return
+        val idx = SovereignConfig.symbolIndexOf(symbol)
+        if (idx !in postExitClosedAtMs.indices) return
         val clean = if (pnlRatio.isFinite()) pnlRatio else 0.0
-        postExitCooldownBySymbol[symbol] = PostExitCooldownRecord(closedAtMs, clean)
+        postExitClosedAtMs[idx] = closedAtMs
+        postExitPnlRatio[idx] = clean
     }
 
     fun getPostExitCooldownRemainingMs(symbol: String, nowMs: Long): Long {
-        val entry = postExitCooldownBySymbol[symbol] ?: return 0L
-        val duration = MakerConstants.getPostExitCooldownDurationMs(entry.pnlRatio)
-        val rem = entry.closedAtMs + duration - nowMs
+        val idx = SovereignConfig.symbolIndexOf(symbol)
+        if (idx !in postExitClosedAtMs.indices) return 0L
+        val closedAt = postExitClosedAtMs[idx]
+        if (closedAt <= 0L) return 0L
+        val duration = MakerConstants.getPostExitCooldownDurationMs(postExitPnlRatio[idx])
+        val rem = closedAt + duration - nowMs
         if (rem <= 0L) {
-            postExitCooldownBySymbol.remove(symbol)
+            postExitClosedAtMs[idx] = 0L
+            postExitPnlRatio[idx] = 0.0
             return 0L
         }
         return rem
@@ -1331,6 +1348,23 @@ class MakerExecutor(
         return false
     }
 
+    private fun recomputeActiveOrderSymbolMask() {
+        var mask = 0
+        for ((sym, ids) in activeOrderIdsBySymbol) {
+            if (ids.isEmpty()) continue
+            val idx = SovereignConfig.symbolIndexOf(sym)
+            if (idx < 0) continue
+            for (k in 0 until ids.size) {
+                val ord = ordersByClientId[ids[k]]
+                if (ord != null && ord.state.isActive) {
+                    mask = mask or (1 shl idx)
+                    break
+                }
+            }
+        }
+        activeOrderSymbolMask = mask
+    }
+
     private fun putOrder(order: RestingOrder) {
         ordersByClientId[order.clientOrderId] = order
         if (order.exchangeOrderId != null) {
@@ -1352,6 +1386,7 @@ class MakerExecutor(
                 list.add(order.clientOrderId)
             }
         }
+        recomputeActiveOrderSymbolMask()
     }
 
     private fun pruneTerminalOrders() {
@@ -2567,8 +2602,9 @@ class MakerExecutor(
             flatPosDirty = true
         }
 
-        closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
-        if (closedTrades.size > 200) closedTrades.removeAt(0)
+        closedTrades.addLast(ClosedTradeStat(profitRatio, timestampMs))
+        if (closedTrades.size > 200) closedTrades.removeFirst()
+        closedTradesSnapshot = closedTrades.toList()
         updateProfitLockOnTradeClose(symbol, profitUsdt, profitRatio, timestampMs)
         enqueuePersist(timestampMs)
 
@@ -2621,8 +2657,9 @@ class MakerExecutor(
         assetBalances.remove(symbol)
         lockedAssetBalances.remove(symbol)
         recordPostExitCooldown(symbol, timestampMs, profitRatio)
-        closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
-        if (closedTrades.size > 200) closedTrades.removeAt(0)
+        closedTrades.addLast(ClosedTradeStat(profitRatio, timestampMs))
+        if (closedTrades.size > 200) closedTrades.removeFirst()
+        closedTradesSnapshot = closedTrades.toList()
         updateProfitLockOnTradeClose(symbol, profitUsdt, profitRatio, timestampMs)
         enqueuePersist(timestampMs)
 
@@ -2874,8 +2911,9 @@ class MakerExecutor(
         }
         if (isSellOrderComplete) {
             tradeCount++
-            closedTrades.add(ClosedTradeStat(profitRatio, timestampMs))
-            if (closedTrades.size > 200) closedTrades.removeAt(0)
+            closedTrades.addLast(ClosedTradeStat(profitRatio, timestampMs))
+            if (closedTrades.size > 200) closedTrades.removeFirst()
+            closedTradesSnapshot = closedTrades.toList()
             updateProfitLockOnTradeClose(order.symbol, profitUsdt, profitRatio, timestampMs)
         }
         enqueuePersist(timestampMs)
@@ -2919,21 +2957,31 @@ class MakerExecutor(
 
     fun exportPostExitCooldowns(nowMs: Long = System.currentTimeMillis()): Map<String, PostExitCooldownRecord> {
         val out = LinkedHashMap<String, PostExitCooldownRecord>()
-        for ((sym, rec) in postExitCooldownBySymbol) {
-            if (getPostExitCooldownRemainingMs(sym, nowMs) > 0L) {
-                out[sym] = rec
+        for (i in 0 until SovereignConfig.PAIR_COUNT) {
+            val closedAt = postExitClosedAtMs[i]
+            if (closedAt <= 0L) continue
+            val ratio = postExitPnlRatio[i]
+            val duration = MakerConstants.getPostExitCooldownDurationMs(ratio)
+            if (closedAt + duration > nowMs) {
+                out[SovereignConfig.TRADING_PAIRS[i]] = PostExitCooldownRecord(closedAt, ratio)
+            } else {
+                postExitClosedAtMs[i] = 0L
+                postExitPnlRatio[i] = 0.0
             }
         }
         return out
     }
 
     fun hydratePostExitCooldowns(records: Map<String, PostExitCooldownRecord>, nowMs: Long = System.currentTimeMillis()) {
-        postExitCooldownBySymbol.clear()
+        postExitClosedAtMs.fill(0L)
+        postExitPnlRatio.fill(0.0)
         for ((sym, rec) in records) {
-            if (SovereignConfig.symbolIndexOf(sym) < 0) continue
+            val idx = SovereignConfig.symbolIndexOf(sym)
+            if (idx !in postExitClosedAtMs.indices) continue
             val duration = MakerConstants.getPostExitCooldownDurationMs(rec.pnlRatio)
             if (rec.closedAtMs + duration > nowMs) {
-                postExitCooldownBySymbol[sym] = rec
+                postExitClosedAtMs[idx] = rec.closedAtMs
+                postExitPnlRatio[idx] = if (rec.pnlRatio.isFinite()) rec.pnlRatio else 0.0
             }
         }
     }

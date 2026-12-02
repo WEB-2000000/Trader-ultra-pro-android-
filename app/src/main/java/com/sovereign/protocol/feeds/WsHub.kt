@@ -1,11 +1,13 @@
 package com.sovereign.protocol.feeds
 
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.core.AsciiByteScanner
 import com.sovereign.protocol.engine.ApiCredentialsConfig
 import com.sovereign.protocol.execution.LiveOrderClient
 import com.sovereign.protocol.execution.OrderSide
 import com.sovereign.protocol.execution.SymbolRules
 import com.sovereign.protocol.storage.MiniJson
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -25,6 +27,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.max
@@ -230,6 +233,7 @@ class WsHub(
 ) {
     companion object {
         private const val MEXC_REST_BASE = "https://api.mexc.com"
+        private const val BINANCE_TIME_URL = "https://api.binance.com/api/v3/time"
         private const val MEXC_WS_URL = "wss://wbs-api.mexc.com/ws"
         private const val BINANCE_REST_BOOK_URL =
             "https://api.binance.com/api/v3/ticker/bookTicker?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22,%22SOLUSDT%22,%22NEARUSDT%22,%22BNBUSDT%22,%22XRPUSDT%22,%22SUIUSDT%22,%22AVAXUSDT%22,%22LINKUSDT%22,%22ADAUSDT%22%5D"
@@ -238,11 +242,27 @@ class WsHub(
         private const val TICKER_REFRESH_COOLDOWN_MS = 1_400L
         private const val DIRECT_FRAME_POOL_SIZE = 64
         private const val DIRECT_FRAME_CAP_BYTES = 8192
+        private const val PARSE_RING_SLOTS = 64
+        private const val PARSE_RING_MASK = PARSE_RING_SLOTS - 1
         private const val LISTEN_KEY_RENEW_INTERVAL_MS = 25L * 60_000L
         private const val OPEN_ORDERS_SYNC_INTERVAL_MS = 10_000L
+        const val STALE_TICK_MAX_AGE_MS = 50L
+    }
+
+    private val wsDispatcher: Dispatcher = Dispatcher(
+        Executors.newCachedThreadPool { r ->
+            Thread(r, "SovereignWsIO").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY
+            }
+        }
+    ).apply {
+        maxRequests = 32
+        maxRequestsPerHost = 12
     }
 
     private val client: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(wsDispatcher)
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
@@ -283,8 +303,13 @@ class WsHub(
     private var userStreamReconnectAttempt = 0
     private val mexcMsgCounter = AtomicLong(0L)
     private val binanceMsgCounter = AtomicLong(0L)
+    val staleFeedTicksDropped = AtomicLong(0L)
     @Volatile var serverTimeOffsetMs: Long = 0L
         private set
+    @Volatile var binanceTimeOffsetMs: Long = 0L
+        private set
+    @Volatile private var mexcTimeSynced: Boolean = false
+    @Volatile private var binanceTimeSynced: Boolean = false
 
     private val depthResyncPending = BooleanArray(SovereignConfig.PAIR_COUNT)
     private val lastDepthResyncMs = LongArray(SovereignConfig.PAIR_COUNT)
@@ -294,7 +319,7 @@ class WsHub(
     private val symbolRules = Array(SovereignConfig.PAIR_COUNT) { idx -> SymbolRules.defaultForIndex(idx) }
     @Volatile private var apiCredentials: ApiCredentialsConfig = ApiCredentialsConfig()
 
-    // Lock-free pre-allocated off-heap DirectByteBuffer pool for zero-allocation hot WS frames
+    // Lock-free pre-allocated off-heap DirectByteBuffer pool + dedicated high-priority FEED_PARSE ring
     private val directFramePool = Array(DIRECT_FRAME_POOL_SIZE) {
         ByteBuffer.allocateDirect(DIRECT_FRAME_CAP_BYTES).order(ByteOrder.nativeOrder())
     }
@@ -306,14 +331,188 @@ class WsHub(
             freeDirectSlots.offer(idx)
         }
     }
+    private val parseRingBufs = Array(PARSE_RING_SLOTS) {
+        ByteBuffer.allocateDirect(DIRECT_FRAME_CAP_BYTES).order(ByteOrder.nativeOrder())
+    }
+    private val parseRingLen = IntArray(PARSE_RING_SLOTS)
+    private val parseRingTsMs = LongArray(PARSE_RING_SLOTS)
+    private val parseRingIsBinance = BooleanArray(PARSE_RING_SLOTS)
+    private val parseRingSeq = Array(PARSE_RING_SLOTS) { idx -> AtomicLong(idx.toLong()) }
+    private val parseRingWriteSeq = AtomicLong(0L)
+    private var parseRingReadIdx: Long = 0L
+    private val parserStagingBytes = ByteArray(DIRECT_FRAME_CAP_BYTES)
+    private val parserScanner = AsciiByteScanner()
+    @Volatile private var parserAlive: Boolean = false
+    @Volatile private var parserThread: Thread? = null
     private val wsUtf8Encoder = ThreadLocal.withInitial {
         Charsets.UTF_8.newEncoder()
             .onMalformedInput(CodingErrorAction.REPLACE)
             .onUnmappableCharacter(CodingErrorAction.REPLACE)
     }
 
-    private fun dispatchTextFrameZeroCopy(text: String, receivedAtMs: Long) {
+    private fun ensureFeedParserThreadStarted() {
+        if (parserAlive && parserThread != null) return
+        synchronized(this) {
+            if (parserAlive && parserThread != null) return
+            parserAlive = true
+            val t = Thread({ runFeedParserLoop() }, "SovereignFeedParser").apply {
+                priority = Thread.MAX_PRIORITY
+                isDaemon = true
+            }
+            parserThread = t
+            t.start()
+        }
+    }
+
+    private fun tryClaimParseSlot(): Long {
+        var spins = 0
+        while (true) {
+            val pos = parseRingWriteSeq.get()
+            val slotIdx = (pos and PARSE_RING_MASK.toLong()).toInt()
+            val seq = parseRingSeq[slotIdx].get()
+            val diff = seq - pos
+            if (diff == 0L) {
+                if (parseRingWriteSeq.compareAndSet(pos, pos + 1L)) return pos
+            } else if (diff < 0L) {
+                return -1L
+            }
+            if (++spins > 16) Thread.yield()
+        }
+    }
+
+    private fun drainNextParseSlot(): Boolean {
+        val readIdx = parseRingReadIdx
+        val slotIdx = (readIdx and PARSE_RING_MASK.toLong()).toInt()
+        val expectedSeq = readIdx + 1L
+        var seq = parseRingSeq[slotIdx].get()
+        if (seq != expectedSeq) {
+            if (parseRingWriteSeq.get() <= readIdx) return false
+            var spins = 0
+            while (seq != expectedSeq) {
+                if (!parserAlive || spins >= 2000) return false
+                if (++spins > 64) Thread.yield()
+                seq = parseRingSeq[slotIdx].get()
+            }
+        }
+        val buf = parseRingBufs[slotIdx]
+        val len = parseRingLen[slotIdx]
+        val tsMs = parseRingTsMs[slotIdx]
+        val isBin = parseRingIsBinance[slotIdx]
+        try {
+            evaluateAndDispatchFrame(buf, len, tsMs, isBin)
+        } catch (_: Throwable) {
+        } finally {
+            parseRingSeq[slotIdx].set(readIdx + PARSE_RING_SLOTS.toLong())
+            parseRingReadIdx = readIdx + 1L
+        }
+        return true
+    }
+
+    private fun runFeedParserLoop() {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Throwable) {
+        }
+        while (parserAlive) {
+            var didWork = false
+            while (parserAlive && drainNextParseSlot()) {
+                didWork = true
+            }
+            if (!didWork && parserAlive) {
+                val expectedRead = parseRingReadIdx + 1L
+                val slotIdx = (parseRingReadIdx and PARSE_RING_MASK.toLong()).toInt()
+                if (parseRingSeq[slotIdx].get() != expectedRead) {
+                    LockSupport.parkNanos(2_000_000L)
+                }
+            }
+        }
+    }
+
+    internal fun isStaleTickAge(
+        eventTsMs: Long,
+        receivedAtMs: Long,
+        nowMs: Long,
+        timeOffsetMs: Long,
+        clockSynced: Boolean = true,
+    ): Boolean {
+        val queueAgeMs = nowMs - receivedAtMs
+        if (queueAgeMs > STALE_TICK_MAX_AGE_MS) return true
+        if (eventTsMs > 0L) {
+            val feedAgeMs = (receivedAtMs + timeOffsetMs) - eventTsMs
+            val maxRecognizedLagMs = if (clockSynced) 60_000L else 5_000L
+            if (feedAgeMs in (STALE_TICK_MAX_AGE_MS + 1L)..maxRecognizedLagMs) {
+                return true
+            }
+        }
+        return false
+    }
+
+    internal fun evaluateAndDispatchFrame(
+        buf: ByteBuffer,
+        length: Int,
+        receivedAtMs: Long,
+        isBinance: Boolean,
+    ): Boolean {
+        val safeLen = length.coerceIn(0, DIRECT_FRAME_CAP_BYTES)
+        if (safeLen <= 0) return false
+        val nowMs = nowMsFn()
+        if (nowMs - receivedAtMs > STALE_TICK_MAX_AGE_MS) {
+            staleFeedTicksDropped.incrementAndGet()
+            return false
+        }
+        val dup = buf.duplicate()
+        dup.position(0)
+        dup.limit(safeLen)
+        dup.get(parserStagingBytes, 0, safeLen)
+        val msgType = parserScanner.scanFrame(parserStagingBytes, safeLen, 0L)
+        val eventTs = parserScanner.eventTimestampMs
+        val isBinMsg = isBinance ||
+            msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER ||
+            msgType == AsciiByteScanner.MSG_BINANCE_AGG_TRADE
+        val offset = if (isBinMsg) binanceTimeOffsetMs else serverTimeOffsetMs
+        val synced = if (isBinMsg) binanceTimeSynced else mexcTimeSynced
+        if (isStaleTickAge(eventTs, receivedAtMs, nowMs, offset, synced)) {
+            staleFeedTicksDropped.incrementAndGet()
+            return false
+        }
+        val poolIdx = freeDirectSlots.poll()
+        if (poolIdx != null) {
+            val outBuf = directFramePool[poolIdx]
+            outBuf.clear()
+            outBuf.put(parserStagingBytes, 0, safeLen)
+            outBuf.flip()
+            sink.onRawDirectFrame(outBuf, safeLen, poolIdx, receivedAtMs, releasePoolSlot)
+        } else {
+            sink.onRawFeedBytes(parserStagingBytes, safeLen, receivedAtMs)
+        }
+        return true
+    }
+
+    private fun dispatchTextFrameZeroCopy(text: String, receivedAtMs: Long, isBinance: Boolean = false) {
         val lenEstMax = text.length * 3
+        if (running.get() && lenEstMax <= DIRECT_FRAME_CAP_BYTES) {
+            ensureFeedParserThreadStarted()
+            val ticket = tryClaimParseSlot()
+            if (ticket >= 0L) {
+                val slotIdx = (ticket and PARSE_RING_MASK.toLong()).toInt()
+                val buf = parseRingBufs[slotIdx]
+                buf.clear()
+                val enc = wsUtf8Encoder.get()!!
+                enc.reset()
+                val res = enc.encode(CharBuffer.wrap(text), buf, true)
+                if (!res.isOverflow) {
+                    enc.flush(buf)
+                    val written = buf.position()
+                    buf.flip()
+                    parseRingLen[slotIdx] = written
+                    parseRingTsMs[slotIdx] = receivedAtMs
+                    parseRingIsBinance[slotIdx] = isBinance
+                    parseRingSeq[slotIdx].set(ticket + 1L)
+                    LockSupport.unpark(parserThread)
+                    return
+                }
+            }
+        }
         val poolIdx = if (lenEstMax <= DIRECT_FRAME_CAP_BYTES) freeDirectSlots.poll() else null
         if (poolIdx != null) {
             val buf = directFramePool[poolIdx]
@@ -334,8 +533,25 @@ class WsHub(
         sink.onRawFeedBytes(bytes, bytes.size, receivedAtMs)
     }
 
-    private fun dispatchBinaryFrameZeroCopy(bytes: ByteString, receivedAtMs: Long) {
+    private fun dispatchBinaryFrameZeroCopy(bytes: ByteString, receivedAtMs: Long, isBinance: Boolean = false) {
         val sz = bytes.size
+        if (running.get() && sz <= DIRECT_FRAME_CAP_BYTES) {
+            ensureFeedParserThreadStarted()
+            val ticket = tryClaimParseSlot()
+            if (ticket >= 0L) {
+                val slotIdx = (ticket and PARSE_RING_MASK.toLong()).toInt()
+                val buf = parseRingBufs[slotIdx]
+                buf.clear()
+                buf.put(bytes.asByteBuffer())
+                buf.flip()
+                parseRingLen[slotIdx] = sz
+                parseRingTsMs[slotIdx] = receivedAtMs
+                parseRingIsBinance[slotIdx] = isBinance
+                parseRingSeq[slotIdx].set(ticket + 1L)
+                LockSupport.unpark(parserThread)
+                return
+            }
+        }
         val poolIdx = if (sz <= DIRECT_FRAME_CAP_BYTES) freeDirectSlots.poll() else null
         if (poolIdx != null) {
             val buf = directFramePool[poolIdx]
@@ -374,6 +590,7 @@ class WsHub(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        ensureFeedParserThreadStarted()
         ioScheduler.execute {
             syncServerTimeSync()
             hydrateMarketsSync()
@@ -398,6 +615,12 @@ class WsHub(
                 }
             }
         }, 20, 20, TimeUnit.SECONDS)
+
+        ioScheduler.scheduleAtFixedRate({
+            if (running.get()) {
+                syncServerTimeSync()
+            }
+        }, 60, 60, TimeUnit.SECONDS)
 
         ioScheduler.scheduleAtFixedRate({
             if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
@@ -450,6 +673,13 @@ class WsHub(
 
     fun shutdown() {
         stop()
+        parserAlive = false
+        parserThread?.let { LockSupport.unpark(it) }
+        try {
+            parserThread?.join(1_000L)
+        } catch (_: InterruptedException) {
+        }
+        parserThread = null
         ioScheduler.shutdown()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
@@ -606,25 +836,45 @@ class WsHub(
 
     private fun syncServerTimeSync() {
         try {
+            val t0 = System.currentTimeMillis()
             val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/time").get().build()
             client.newCall(req).execute().use { resp ->
+                val t1 = System.currentTimeMillis()
                 if (resp.code == 429 || resp.code == 418) {
                     handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "TIME")
-                    return
+                    return@use
                 }
-                val body = resp.body?.string() ?: return
+                val body = resp.body?.string() ?: return@use
                 if (!resp.isSuccessful) {
                     reportRestError("TIME", "HTTP_${resp.code}")
-                    return
+                    return@use
                 }
-                val obj = MiniJson.parse(body)?.asObj() ?: return
-                val srvTime = obj["serverTime"]?.asLong() ?: return
+                val obj = MiniJson.parse(body)?.asObj() ?: return@use
+                val srvTime = obj["serverTime"]?.asLong() ?: return@use
                 if (srvTime > 0L) {
-                    serverTimeOffsetMs = srvTime - System.currentTimeMillis()
+                    serverTimeOffsetMs = srvTime - ((t0 + t1) ushr 1)
+                    mexcTimeSynced = true
                 }
             }
         } catch (e: Exception) {
             reportRestError("TIME", e.message ?: "NET_ERR")
+        }
+        try {
+            val t0 = System.currentTimeMillis()
+            val req = Request.Builder().url(BINANCE_TIME_URL).get().build()
+            client.newCall(req).execute().use { resp ->
+                val t1 = System.currentTimeMillis()
+                val body = resp.body?.string() ?: return@use
+                if (resp.isSuccessful) {
+                    val obj = MiniJson.parse(body)?.asObj() ?: return@use
+                    val srvTime = obj["serverTime"]?.asLong() ?: return@use
+                    if (srvTime > 0L) {
+                        binanceTimeOffsetMs = srvTime - ((t0 + t1) ushr 1)
+                        binanceTimeSynced = true
+                    }
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -1245,13 +1495,13 @@ class WsHub(
                 // Text messages on wbs-api.mexc.com are JSON control ACKs / PONGs; only market frames contain "d":
                 if (text.contains("\"d\":")) {
                     mexcMsgCounter.incrementAndGet()
-                    dispatchTextFrameZeroCopy(text, nowMsFn())
+                    dispatchTextFrameZeroCopy(text, nowMsFn(), isBinance = false)
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 mexcMsgCounter.incrementAndGet()
-                dispatchBinaryFrameZeroCopy(bytes, nowMsFn())
+                dispatchBinaryFrameZeroCopy(bytes, nowMsFn(), isBinance = false)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -1287,12 +1537,12 @@ class WsHub(
 
             override fun onMessage(webSocket: WebSocket, text: String) {
                 binanceMsgCounter.incrementAndGet()
-                dispatchTextFrameZeroCopy(text, nowMsFn())
+                dispatchTextFrameZeroCopy(text, nowMsFn(), isBinance = true)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                 binanceMsgCounter.incrementAndGet()
-                dispatchBinaryFrameZeroCopy(bytes, nowMsFn())
+                dispatchBinaryFrameZeroCopy(bytes, nowMsFn(), isBinance = true)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {

@@ -1,6 +1,8 @@
 package com.sovereign.protocol
 
+import com.sovereign.protocol.config.EntryGateRegime
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.config.SovereignTelemetryConfig
 import com.sovereign.protocol.core.StageProfiler
 import com.sovereign.protocol.engine.FastBrainActor
 import com.sovereign.protocol.execution.LiveOrderClient
@@ -16,10 +18,18 @@ import com.sovereign.protocol.feeds.WsFeedSink
 import com.sovereign.protocol.feeds.WsHub
 import com.sovereign.protocol.quant.AdaptiveFunctions
 import com.sovereign.protocol.quant.AdaptiveParamBank
+import com.sovereign.protocol.quant.ContinuumConvictionEngine
+import com.sovereign.protocol.quant.MutableContinuumResult
 import com.sovereign.protocol.quant.SectorRotationEngine
 import com.sovereign.protocol.quant.SupervisorParams
 import com.sovereign.protocol.risk.KellyHarness
 import com.sovereign.protocol.risk.KellyMath
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -501,5 +511,290 @@ class EliteAuditRemediationTest {
         assertEquals(listOf("EX9988|SOL/USDT|BUY|FILLED|182.5|0.05"), capturedOrders)
         assertEquals(listOf("EX9988|SOL/USDT|BUY|182.5|0.05|0.0"), capturedTrades)
         hub.shutdown()
+    }
+
+    @Test
+    fun phase1_concurrencySafeCooldownAndActiveSymbolBitmask() {
+        val now = 2_000_000_000L
+        val executor = MakerExecutor(initialCapitalUsdt = 100.0)
+        val actor = FastBrainActor(rootDir = null, connectNetwork = false, nowMsFn = { now })
+        val rules = SymbolRules(
+            symbol = "SOL/USDT",
+            tickSize = 0.01,
+            stepSize = 0.01,
+            minAmount = 0.01,
+            minNotional = 5.0,
+        )
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 100.0 }
+        executor.placeMakerBuy(
+            symbol = "SOL/USDT",
+            bestBid = 100.00,
+            bestAsk = 100.05,
+            notionalUsdt = 10.0,
+            rules = rules,
+            bookQtyAtOrderPrice = 10.0,
+            nowMs = now,
+            quoteTtlMs = 5_000L,
+            reason = "TEST_ENTRY",
+            latestPrices = prices,
+        )
+        assertTrue((executor.activeOrderSymbolMask and (1 shl SovereignConfig.symbolIndexOf("SOLUSDT"))) != 0)
+        assertTrue(actor.getActiveLiveSymbols().isEmpty())
+
+        // Stress concurrent cooldown export + hydrate + active symbol queries across multiple threads
+        val failed = AtomicBoolean(false)
+        val latch = CountDownLatch(2)
+        val pool = Executors.newFixedThreadPool(2)
+        pool.execute {
+            try {
+                repeat(1_000) { i ->
+                    executor.hydratePostExitCooldowns(
+                        mapOf(
+                            "SOL/USDT" to com.sovereign.protocol.execution.PostExitCooldownRecord(now + i, -0.001),
+                            "BTC/USDT" to com.sovereign.protocol.execution.PostExitCooldownRecord(now + i, 0.002),
+                        ),
+                        nowMs = now + 10L,
+                    )
+                }
+            } catch (_: Throwable) {
+                failed.set(true)
+            } finally {
+                latch.countDown()
+            }
+        }
+        pool.execute {
+            try {
+                repeat(1_000) {
+                    val exported = executor.exportPostExitCooldowns(now + 10L)
+                    assertTrue(exported.size <= SovereignConfig.PAIR_COUNT)
+                    actor.getActiveLiveSymbols()
+                }
+            } catch (_: Throwable) {
+                failed.set(true)
+            } finally {
+                latch.countDown()
+            }
+        }
+        assertTrue(latch.await(5, TimeUnit.SECONDS))
+        pool.shutdownNow()
+        assertFalse("Concurrent cooldown/active-symbol access must never throw", failed.get())
+        actor.shutdown()
+    }
+
+    @Test
+    fun phase2_waitFreeDirectFramePoolRecyclingAndCleanShutdown() {
+        val actor = FastBrainActor(rootDir = null, connectNetwork = true, nowMsFn = { System.currentTimeMillis() })
+        val recycledCount = AtomicInteger(0)
+        val payload = """{"stream":"btcusdt@bookTicker","data":{"u":1,"s":"BTCUSDT","b":"90000.0","B":"1.0","a":"90001.0","A":"1.0","E":1700000000000}}"""
+            .toByteArray(Charsets.US_ASCII)
+        val directBuf = ByteBuffer.allocateDirect(payload.size).apply {
+            put(payload)
+            flip()
+        }
+
+        // Send a burst > 128 ring capacity and verify every single frame recycles its pool index
+        val totalFrames = 200
+        for (i in 0 until totalFrames) {
+            directBuf.rewind()
+            actor.onRawDirectFrame(
+                buf = directBuf,
+                length = payload.size,
+                poolIndex = i,
+                receivedAtMs = 1_700_000_000_000L + i,
+            ) { _ ->
+                recycledCount.incrementAndGet()
+            }
+        }
+        assertEquals(
+            "Wait-free ring enqueue/drop must ALWAYS recycle direct buffer pool slot immediately",
+            totalFrames,
+            recycledCount.get(),
+        )
+        actor.shutdown()
+    }
+
+    @Test
+    fun phase3_continuumFallingKnifeAndToxicityFloorVeto() {
+        val out = MutableContinuumResult()
+        // Reproduces Screenshot 2 AVAX/USDT adverse fill conditions: OFI=-0.07, Vel-Z=-0.80
+        ContinuumConvictionEngine.computeInto(
+            symbolIndex = SovereignConfig.symbolIndexOf("AVAXUSDT"),
+            ofiEma = -0.07,
+            ofiGate = 0.16,
+            hawkesHRatio = 0.15,
+            hawkesGate = 0.17,
+            hawkesTotalIntensity = 0.77,
+            hawkesBaselineTotal = 0.50,
+            midPrice = 6.4685,
+            microPrice = 6.4692,
+            spread = 0.0010,
+            tickSize = 0.0010,
+            leadDeltaBps = 1.10,
+            hasLeadDelta = true,
+            binanceFresh = true,
+            adverseCancelBps = 3.5,
+            spoofScore = 0.05,
+            liquidityVacuum = 0.20,
+            hBuy = 0.12,
+            hBuyCancelGate = 0.42,
+            hBuyEntryGate = 0.35,
+            squeezeIntensity = 0.10,
+            sectorScore = 0.5,
+            rankScore = 0.7,
+            kalmanVelocityZ = -0.80,
+            leaderSpillover = 0.2,
+            uncertainty = 0.10,
+            edgeScore = 0.2,
+            compositeToxicity = 0.35,
+            paperTrading = true,
+            forceTradeMode = false,
+            harvestModeActive = false,
+            fairValueEdgeBps = 1.2,
+            hasFairValueEdge = true,
+            btcKalmanVelocityZ = 0.0,
+            btcLeadDriftBps = 0.0,
+            hasBtcLeadDrift = true,
+            absorptionReboundOk = false,
+            out = out,
+        )
+        assertFalse("Falling-knife AVAX setup (OFI=-0.07, Vel-Z=-0.80) must NOT pass nonContradicting", out.nonContradicting)
+        assertFalse("Falling-knife AVAX setup must NOT be approved", out.approved)
+
+        // Elevated toxicity >= 0.62 must fail toxicityGuardOk even when below legacy 0.70 threshold
+        ContinuumConvictionEngine.computeInto(
+            symbolIndex = SovereignConfig.symbolIndexOf("BNBUSDT"),
+            ofiEma = 0.15,
+            ofiGate = 0.16,
+            hawkesHRatio = 0.20,
+            hawkesGate = 0.17,
+            hawkesTotalIntensity = 0.80,
+            hawkesBaselineTotal = 0.50,
+            midPrice = 564.565,
+            microPrice = 564.569,
+            spread = 0.02,
+            tickSize = 0.01,
+            leadDeltaBps = 1.0,
+            hasLeadDelta = true,
+            binanceFresh = true,
+            adverseCancelBps = 3.5,
+            spoofScore = 0.05,
+            liquidityVacuum = 0.20,
+            hBuy = 0.10,
+            hBuyCancelGate = 0.42,
+            hBuyEntryGate = 0.35,
+            squeezeIntensity = 0.30,
+            sectorScore = 0.8,
+            rankScore = 0.8,
+            kalmanVelocityZ = 0.40,
+            leaderSpillover = 0.3,
+            uncertainty = 0.10,
+            edgeScore = 0.2,
+            compositeToxicity = 0.65,
+            paperTrading = true,
+            forceTradeMode = false,
+            harvestModeActive = false,
+            fairValueEdgeBps = 1.5,
+            hasFairValueEdge = true,
+            btcKalmanVelocityZ = 0.1,
+            btcLeadDriftBps = 0.5,
+            hasBtcLeadDrift = true,
+            absorptionReboundOk = false,
+            out = out,
+        )
+        assertFalse("compositeToxicity=0.65 must trigger toxicityGuardOk=false", out.toxicityGuardOk)
+        assertFalse("compositeToxicity=0.65 must NOT be approved", out.approved)
+    }
+
+    @Test
+    fun pillar11_staleTickFilterAndCalibratedEntryGates() {
+        // 1. ETH (sym=1) with 0.06 bps spread must pass asset-specific Tier-1 floor
+        val dynOut = DoubleArray(SovereignConfig.PAIR_COUNT)
+        val ethOk = SovereignTelemetryConfig.evaluateSpreadEntryGateForSymbol(
+            symIdx = SovereignConfig.symbolIndexOf("ETHUSDT"),
+            bestBid = 2000.00,
+            bestAsk = 2000.012, // 0.06 bps
+            tickSize = 0.01,
+            vpin = 0.25f,
+            flowEntropy = 0.95f,
+            phiOu = 0.85f,
+            dynamicMinSpreadBpsOut = dynOut,
+        )
+        assertTrue("ETH 0.06 bps spread must pass Tier-1 spread floor", ethOk)
+        assertTrue(dynOut[SovereignConfig.symbolIndexOf("ETHUSDT")] < 0.06)
+
+        // 2. NEAR/USDT calm RANGING lead drift -3.49 bps passes widened -4.00 bps floor
+        val leadOut = DoubleArray(SovereignConfig.PAIR_COUNT)
+        val nearOk = SovereignTelemetryConfig.isRangingLeadDriftPermitted(
+            regime = EntryGateRegime.RANGING,
+            leadDriftBps = -3.49f,
+            vpin = 0.25f,
+            ofiNorm = 0.02f,
+            effectiveLeadFloorBpsOut = leadOut,
+            symIdx = SovereignConfig.symbolIndexOf("NEARUSDT"),
+        )
+        assertTrue("Calm RANGING -3.49 bps must pass widened -4.00 bps floor", nearOk)
+        assertEquals(-4.00, leadOut[SovereignConfig.symbolIndexOf("NEARUSDT")], 1e-3)
+
+        // 3. WsHub drops ticks > 50ms old and dispatches fresh ticks <= 50ms old
+        var fakeNowMs = 1_700_000_000_100L
+        val dispatched = AtomicInteger(0)
+        val hub = WsHub(
+            sink = object : WsFeedSink {
+                override fun onRawFeedBytes(bytes: ByteArray, length: Int, receivedAtMs: Long) {}
+                override fun onRestBookTickers(
+                    bidPrices: DoubleArray,
+                    bidQtys: DoubleArray,
+                    askPrices: DoubleArray,
+                    askQtys: DoubleArray,
+                    validMask: Int,
+                    isBinance: Boolean,
+                    receivedAtMs: Long,
+                ) {}
+                override fun onMexcDepthResync(
+                    symbolIndex: Int,
+                    bidPrices: DoubleArray,
+                    bidQtys: DoubleArray,
+                    askPrices: DoubleArray,
+                    askQtys: DoubleArray,
+                    depthCount: Int,
+                    receivedAtMs: Long,
+                ) {}
+                override fun onCandleSeed(symbolIndex: Int, high: Double, low: Double, close: Double, tsMs: Long) {}
+                override fun onSymbolRulesUpdated(symbolIndex: Int, rules: SymbolRules) {}
+                override fun onFeedConnectionChanged(mexcConnected: Boolean, binanceConnected: Boolean, note: String?) {}
+                override fun onLiveOrderAccepted(clientOrderId: String, exchangeOrderId: String, callback: (String) -> Unit) {}
+                override fun onLiveOrderRejected(clientOrderId: String, errorMsg: String, callback: (String) -> Unit) {}
+                override fun onRawDirectFrame(
+                    buf: ByteBuffer,
+                    length: Int,
+                    poolIndex: Int,
+                    receivedAtMs: Long,
+                    releaseFn: (Int) -> Unit,
+                ) {
+                    dispatched.incrementAndGet()
+                    releaseFn(poolIndex)
+                }
+            },
+            nowMsFn = { fakeNowMs },
+        )
+
+        val staleBytes = """{"stream":"btcusdt@bookTicker","data":{"u":1,"s":"BTCUSDT","b":"65000.0","B":"1.0","a":"65000.1","A":"1.0","E":1700000000000}}""".toByteArray()
+        val staleBuf = ByteBuffer.allocateDirect(staleBytes.size).apply { put(staleBytes); flip() }
+        // Event ts is 100ms old, receivedAtMs = fakeNowMs -> rejected by eventTs lag > 50ms
+        assertFalse(hub.evaluateAndDispatchFrame(staleBuf, staleBytes.size, fakeNowMs, isBinance = true))
+        assertEquals(0, dispatched.get())
+        assertEquals(1L, hub.staleFeedTicksDropped.get())
+
+        val freshBytes = """{"stream":"btcusdt@bookTicker","data":{"u":2,"s":"BTCUSDT","b":"65000.0","B":"1.0","a":"65000.1","A":"1.0","E":1700000000080}}""".toByteArray()
+        val freshBuf = ByteBuffer.allocateDirect(freshBytes.size).apply { put(freshBytes); flip() }
+        // Event ts is 20ms old -> dispatches cleanly
+        assertTrue(hub.evaluateAndDispatchFrame(freshBuf, freshBytes.size, fakeNowMs, isBinance = true))
+        assertEquals(1, dispatched.get())
+
+        // Queue delay > 50ms also rejected
+        fakeNowMs += 80L
+        assertFalse(hub.evaluateAndDispatchFrame(freshBuf, freshBytes.size, fakeNowMs - 80L, isBinance = true))
+        assertEquals(1, dispatched.get())
+        assertEquals(2L, hub.staleFeedTicksDropped.get())
     }
 }

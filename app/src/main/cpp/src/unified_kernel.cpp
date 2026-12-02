@@ -743,7 +743,12 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
     const float lam_inf = cfg_.mu0 / kappa_crit;
     state_.kappa_crit[sym] = kappa_crit;
 
-    const float h_hor = std::fmax(1e-3f, cfg_.tau_cxl_s + cfg_.tau_snap_s + cfg_.delta_l_s);
+    const float tau_lat_s = simd::clampf(
+        static_cast<float>(state_.hot_hist.p99_us()) * 1e-6f +
+        state_.feed_jitter_s +
+        static_cast<float>(state_.last_snap_us) * 1e-6f,
+        0.0f, 0.50f);
+    const float h_hor = std::fmax(1e-3f, std::fmax(cfg_.tau_cxl_s, tau_lat_s) + cfg_.tau_snap_s + cfg_.delta_l_s);
     const float int_self = (1.0f - simd::exp_pade_neg(kappa_net * h_hor)) / kappa_net;
 
     // Closed-form cross-excitation integral WITH mandatory L'Hôpital resonance guard
@@ -804,15 +809,23 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
         : 0.0f;
     state_.pi_real[sym] = pi_real;
 
-    // RG-3 Schmitt-Trigger Hysteresis
+    // RG-3 Schmitt-Trigger Hysteresis + Automatic AVALANCHE Recovery
     const float delta_hys = cfg_.delta_hys_k * sig_s;
+    const bool jitter_calm = std::isfinite(state_.feed_jitter_s) && state_.feed_jitter_s < 0.050f;
+    const bool entropy_stable = std::isfinite(state_.h_flow_global) && state_.h_flow_global >= 0.45f;
     int32_t reg = state_.regime[sym];
     const bool critical_spike = (s_now > cfg_.theta_crit && pi_real >= cfg_.pi_thresh && s_now > prev_s) ||
                                 (kappa_crit <= 0.050f && state_.c_graph[sym] > 0.65f);
     if (critical_spike) {
         reg = REGIME_TOXIC_AVALANCHE;
     } else if (reg == REGIME_TOXIC_AVALANCHE) {
-        if (s_now < cfg_.theta_warn - delta_hys && kappa_crit > 0.12f) {
+        if (jitter_calm && entropy_stable && state_.ofi_norm[sym] >= -0.15f && state_.kf_vel_bps[sym] >= -1.50f) {
+            if (s_now <= cfg_.theta_warn && state_.vpin[sym] < 0.56f && kappa_crit > 0.10f) {
+                reg = REGIME_BENIGN;
+            } else {
+                reg = REGIME_TRANSIENT_EXPLOIT;
+            }
+        } else if (s_now < cfg_.theta_warn - delta_hys && kappa_crit > 0.12f) {
             reg = REGIME_BENIGN;
         } else if (s_now < cfg_.theta_crit - delta_hys && kappa_crit > 0.08f) {
             reg = REGIME_TRANSIENT_EXPLOIT;
@@ -822,9 +835,19 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
             reg = REGIME_TRANSIENT_EXPLOIT;
         }
     } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
-        if (s_now < cfg_.theta_warn - delta_hys) {
+        if (s_now < cfg_.theta_warn - delta_hys && state_.vpin[sym] < 0.50f) {
             reg = REGIME_BENIGN;
         }
+    }
+    // VPIN toxicity floor: escalate to AVALANCHE only on confirmed jitter/entropy degradation or toxic directional dump;
+    // when jitter < 50ms and flow entropy has stabilized, hold at EXPLOIT so Delay & Re-quote governs without trapping the kernel.
+    if ((state_.vpin[sym] >= 0.70f && (!jitter_calm || !entropy_stable || (state_.ofi_norm[sym] < -0.15f && state_.kf_vel_bps[sym] < -0.50f))) ||
+        (state_.vpin[sym] >= 0.62f && state_.ofi_norm[sym] < -0.15f && state_.kf_vel_bps[sym] < -0.75f)) {
+        reg = REGIME_TOXIC_AVALANCHE;
+    } else if (reg == REGIME_BENIGN &&
+               (state_.vpin[sym] >= 0.56f ||
+                (state_.vpin[sym] >= 0.48f && (state_.ofi_norm[sym] < -0.10f || state_.kf_vel_bps[sym] < -0.75f)))) {
+        reg = REGIME_TRANSIENT_EXPLOIT;
     }
     state_.regime[sym] = reg;
 }
@@ -1088,7 +1111,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     const float r_off_bps = std::isfinite(raw_r_off) ? raw_r_off : 0.0f;
 
     float delta_bid_bps = cfg_.base_as_bps +
-                          cfg_.c_as * cfg_.sig_rel_bps * std::sqrt(std::fmax(0.0f, cfg_.tau_cxl_s + cfg_.tau_snap_s)) +
+                          cfg_.c_as * cfg_.sig_rel_bps * std::sqrt(std::fmax(0.0f, cfg_.tau_cxl_s + state_.feed_jitter_s + cfg_.tau_snap_s)) +
                           cfg_.beta_exploit * std::fmax(0.0f, state_.s_t[sym] - cfg_.theta_warn) * cfg_.sig_p_bps;
     if (!std::isfinite(delta_bid_bps) || delta_bid_bps < 0.0f) {
         delta_bid_bps = cfg_.base_as_bps;
@@ -1184,8 +1207,12 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
 
     // 2. Entry Side / Dwarf Stub Top-Up (RG-4 Strict Tick Projection: allowTickImprove = false, 0% LIMIT_MAKER BUY)
     const double bbo_bid = std::floor(b_bid / tick + 1e-9) * tick;
-    const bool competitive_bbo = (state_.regime[sym] == REGIME_BENIGN) ||
-        (state_.p_hat_tox[sym] < 0.65f && q_norm <= 0.25f && alpha_tox_bps > -2.5f);
+    const bool competitive_bbo =
+        (state_.regime[sym] == REGIME_BENIGN &&
+         state_.vpin[sym] < 0.45f &&
+         state_.p_hat_tox[sym] < 0.56f &&
+         state_.ofi_norm[sym] >= -0.02f &&
+         (state_.kf_vel_bps[sym] >= -0.50f || state_.lead_delta_bps[sym] >= 0.0f));
     double exec_bid = bbo_bid;
     if (!competitive_bbo) {
         const double raw_bid = anchor * (1.0 + static_cast<double>(r_off_bps - delta_bid_bps) * 1e-4);
@@ -1235,7 +1262,22 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         return cancel_or_reject(1, false); // OPERATOR_HALT
     }
     if (state_.regime[sym] == REGIME_TOXIC_AVALANCHE) {
+        if (state_.active_bid_px[sym] > 0.0) {
+            state_.toxic_delay_start_ns[sym] = now_ns;
+            state_.toxic_veto_until_ns[sym] = now_ns + TOXIC_DELAY_REQUOTE_NS;
+        }
         return cancel_or_reject(10, true); // TOXIC_VETO
+    }
+    const bool has_bn_fresh = state_.lead_valid[sym] != 0 && (now_ns - state_.last_bn_ns[sym]) <= 1'500'000'000LL;
+    if ((state_.vpin[sym] >= 0.62f && (state_.ofi_norm[sym] < -0.15f || state_.kf_vel_bps[sym] < -0.75f)) ||
+        (state_.p_hat_tox[sym] >= 0.65f && state_.ofi_norm[sym] < -0.15f) ||
+        (state_.ofi_norm[sym] < -0.25f && state_.kf_vel_bps[sym] < -1.0f &&
+         (!has_bn_fresh || state_.lead_delta_bps[sym] < -1.0f))) {
+        if (state_.active_bid_px[sym] > 0.0) {
+            state_.toxic_delay_start_ns[sym] = now_ns;
+            state_.toxic_veto_until_ns[sym] = now_ns + TOXIC_DELAY_REQUOTE_NS;
+        }
+        return cancel_or_reject(10, true); // Immediate live toxicity / falling-knife eviction + 500ms delay arm
     }
     if (state_.trending_defense[sym] != 0) {
         const int64_t bid_age_ns = (state_.active_bid_ts_ns[sym] > 0 && now_ns > state_.active_bid_ts_ns[sym])
@@ -1253,6 +1295,10 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     const bool is_dwarf_stub = (state_.inv_qty[sym] > 1e-12) &&
         (state_.inv_qty[sym] * p_fair < state_.min_notional[sym] - 1e-6);
 
+    float asset_base_as = cfg_.base_as_bps;
+    float asset_vpin_slope = cfg_.vpin_slope_bps;
+    compute_asset_spread_params_f32(sym, cfg_.base_as_bps, cfg_.vpin_slope_bps, &asset_base_as, &asset_vpin_slope);
+
     float dyn_min_spread_bps = 0.0f;
     float eval_spread_bps = 0.0f;
     const bool spread_gate_ok = evaluate_spread_entry_gate_f32(
@@ -1264,17 +1310,18 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         state_.phi_ou[sym],
         &dyn_min_spread_bps,
         &eval_spread_bps,
-        cfg_.base_as_bps,
-        cfg_.vpin_slope_bps
+        asset_base_as,
+        asset_vpin_slope
     );
     state_.dynamic_min_spread_bps[sym] = dyn_min_spread_bps;
 
     const EntryGateRegime entry_reg = classify_entry_regime(state_.regime[sym], state_.phi_ou[sym]);
     float eff_lead_floor_bps = 0.0f;
-    const bool lead_gate_ok = evaluate_lead_entry_gate_f32(
+    const bool lead_gate_ok = evaluate_ranging_lead_entry_gate_f32(
         entry_reg,
         state_.lead_delta_bps[sym],
         state_.vpin[sym],
+        state_.ofi_norm[sym],
         &eff_lead_floor_bps
     );
     state_.effective_lead_floor_bps[sym] = eff_lead_floor_bps;
@@ -1310,6 +1357,57 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         }
         if (!spread_gate_ok) {
             state_.reject_code[sym] = 7; // SPREAD_TOO_TIGHT
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
+        if (state_.force_trade_mode == 0 &&
+            (state_.vpin[sym] >= 0.60f || state_.p_hat_tox[sym] >= 0.58f)) {
+            const bool severe_dump = state_.ofi_norm[sym] < -0.25f && state_.kf_vel_bps[sym] < -1.50f;
+            const bool delay_unarmed = state_.toxic_delay_start_ns[sym] == 0LL;
+            if (severe_dump) {
+                state_.toxic_delay_start_ns[sym] = now_ns;
+                state_.toxic_veto_until_ns[sym] = now_ns + TOXIC_DELAY_REQUOTE_NS;
+                state_.reject_code[sym] = 10; // TOXIC_VETO (dump active -> extend 500ms window)
+                state_.last_action[sym] = ACTION_NONE;
+                return ACTION_NONE;
+            } else if (delay_unarmed || now_ns < state_.toxic_veto_until_ns[sym]) {
+                if (delay_unarmed) {
+                    state_.toxic_delay_start_ns[sym] = now_ns;
+                    state_.toxic_veto_until_ns[sym] = now_ns + TOXIC_DELAY_REQUOTE_NS;
+                }
+                state_.reject_code[sym] = 10; // TOXIC_VETO (500ms Delay & Re-quote waiting)
+                state_.last_action[sym] = ACTION_NONE;
+                return ACTION_NONE;
+            } else {
+                // 500ms elapsed: re-evaluate calm jitter/entropy/flow before defensive re-quote
+                const bool jitter_ok = std::isfinite(state_.feed_jitter_s) && state_.feed_jitter_s < 0.050f;
+                const bool entropy_ok = std::isfinite(state_.h_flow_global) && state_.h_flow_global >= 0.45f;
+                const bool flow_ok = state_.ofi_norm[sym] >= -0.04f && state_.kf_vel_bps[sym] >= -0.45f && state_.p_hat_tox[sym] < 0.68f;
+                if (jitter_ok && entropy_ok && flow_ok) {
+                    state_.toxic_delay_start_ns[sym] = 0LL;
+                    state_.toxic_veto_until_ns[sym] = 0LL;
+                } else {
+                    state_.toxic_veto_until_ns[sym] = now_ns + TOXIC_DELAY_REQUOTE_NS;
+                    state_.reject_code[sym] = 10;
+                    state_.last_action[sym] = ACTION_NONE;
+                    return ACTION_NONE;
+                }
+            }
+        } else {
+            state_.toxic_delay_start_ns[sym] = 0LL;
+            state_.toxic_veto_until_ns[sym] = 0LL;
+        }
+        if (state_.force_trade_mode == 0 &&
+            state_.ofi_norm[sym] < -0.04f &&
+            state_.kf_vel_bps[sym] < -0.45f) {
+            state_.reject_code[sym] = 12; // FLOW_CONTRADICTION (falling-knife veto)
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
+        if (state_.force_trade_mode == 0 &&
+            state_.s_t[sym] > 1.35f &&
+            state_.ofi_norm[sym] < -0.05f) {
+            state_.reject_code[sym] = 14; // SCORE_LOW / ELEVATED_RESIDUAL_SURPRISE
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }

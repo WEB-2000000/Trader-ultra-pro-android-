@@ -134,6 +134,31 @@ inline bool evaluate_spread_entry_gate_f32(
 }
 
 /**
+ * Asset-specific adverse-selection spread floor calibration:
+ * - Tier-1 ultra-liquid majors (0=BTC, 1=ETH): allow sub-0.10 bps (e.g. 0.06 bps on ETH) 1+ tick quotes
+ * - Tier-1.5 major (4=BNB): tightened calm floor (~0.10 bps)
+ * - Remaining universe: preserve default base_as_bps / vpin_slope_bps
+ */
+inline void compute_asset_spread_params_f32(
+    int32_t sym,
+    float default_base_as_bps,
+    float default_vpin_slope_bps,
+    float* out_base_as_bps,
+    float* out_vpin_slope_bps
+) noexcept {
+    if (sym == 0 || sym == 1) {
+        if (out_base_as_bps != nullptr) *out_base_as_bps = 0.033f;
+        if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = 0.04f;
+    } else if (sym == 4) {
+        if (out_base_as_bps != nullptr) *out_base_as_bps = 0.080f;
+        if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = 0.50f;
+    } else {
+        if (out_base_as_bps != nullptr) *out_base_as_bps = default_base_as_bps;
+        if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = default_vpin_slope_bps;
+    }
+}
+
+/**
  * Regime-Aware Toxic Momentum Floor magnitude (bps):
  *   toxic_lead_floor_bps = 1.5f + 2.0f * (1.0f - vpin)
  * Low VPIN allows wider mean-reverting basis noise (up to 3.5 bps); high VPIN tightens toward 1.5 bps.
@@ -172,6 +197,32 @@ inline bool evaluate_lead_entry_gate_f32(
         return lead_drift_bps >= eff_floor;
     }
     return lead_drift_bps > 0.0f;
+}
+
+/**
+ * Widens calm RANGING lead tolerance down to -4.00 bps when OFI is non-negative/mildly neutral
+ * so transient -3.49 bps ranging noise does not choke symbols like NEAR/USDT.
+ */
+inline bool evaluate_ranging_lead_entry_gate_f32(
+    EntryGateRegime regime,
+    float lead_drift_bps,
+    float vpin,
+    float ofi_norm,
+    float* out_effective_lead_floor_bps = nullptr
+) noexcept {
+    float eff_floor = 0.0f;
+    const bool base_ok = evaluate_lead_entry_gate_f32(regime, lead_drift_bps, vpin, &eff_floor);
+    if (regime == ENTRY_REGIME_RANGING && vpin < 0.65f && ofi_norm >= -0.05f) {
+        eff_floor = fminf(eff_floor, -4.00f);
+        if (out_effective_lead_floor_bps != nullptr) {
+            *out_effective_lead_floor_bps = eff_floor;
+        }
+        return std::isfinite(lead_drift_bps) && (lead_drift_bps >= eff_floor);
+    }
+    if (out_effective_lead_floor_bps != nullptr) {
+        *out_effective_lead_floor_bps = eff_floor;
+    }
+    return base_ok;
 }
 
 /**

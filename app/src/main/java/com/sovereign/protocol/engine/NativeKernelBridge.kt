@@ -45,6 +45,7 @@ class NativeKernelBridge(
         private const val HOT_OFFSET_DEAL_BUY = 432
         private const val HOT_OFFSET_STAGE_NS = 512
         private const val HOT_OFFSET_EXEC_METRICS = 560
+        private const val HOT_OFFSET_CTRL_IN = 768
 
         private const val SNAP_OFFSET_SCALAR_D = 0
         private const val SNAP_OFFSET_SCALAR_L = 128
@@ -163,6 +164,28 @@ class NativeKernelBridge(
     fun hotDealPx(index: Int): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DEAL_PX + (index shl 3))
     fun hotDealQty(index: Int): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_DEAL_QTY + (index shl 3))
     fun hotDealIsBuy(index: Int): Boolean = hotActionSharedBuf.getInt(HOT_OFFSET_DEAL_BUY + (index shl 2)) != 0
+
+    private var hotCtrlSeq: Int = 0
+
+    fun writeHotControlIn(
+        halted: Boolean,
+        paperTrading: Boolean,
+        forceTrade: Boolean,
+        warmupActive: Boolean,
+        ewmaJitterMs: Float,
+        hotP99Us: Float,
+    ) {
+        if (!sharedBuffersBound) return
+        val nextSeq = hotCtrlSeq + 1
+        hotCtrlSeq = if (nextSeq == 0) 1 else nextSeq
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 0, if (halted) 1 else 0)
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 4, if (paperTrading) 1 else 0)
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 8, if (forceTrade) 1 else 0)
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 12, if (warmupActive) 1 else 0)
+        hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 16, if (ewmaJitterMs.isFinite() && ewmaJitterMs > 0f) ewmaJitterMs else 0f)
+        hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 20, if (hotP99Us.isFinite() && hotP99Us > 0f) hotP99Us else 0f)
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 24, hotCtrlSeq)
+    }
 
     fun resetPaper(initialCapitalUsdt: Double = SovereignConfig.DEFAULT_PAPER_BALANCE_USDT) {
         val h = nativeHandle

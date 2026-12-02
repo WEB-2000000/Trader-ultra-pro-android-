@@ -30,6 +30,8 @@ constexpr int32_t HOT_OFFSET_DEAL_BUY = 432;     // 16 x int32_t (432..495)
 constexpr int32_t HOT_OFFSET_STAGE_NS = 512;     // 5 x int64_t  (512..551)
 constexpr int32_t HOT_OFFSET_EXEC_METRICS = 560; // 3 x double   (560..583)
 constexpr int32_t HOT_MIN_BYTES = 592;
+constexpr int32_t HOT_OFFSET_CTRL_IN = 768;      // 4 x int32 + 2 x float + 1 x uint32 (768..795)
+constexpr int32_t HOT_CTRL_MIN_BYTES = 796;
 
 constexpr int32_t SNAP_OFFSET_SCALAR_D = 0;    // 16 x double  (0..127)
 constexpr int32_t SNAP_OFFSET_SCALAR_L = 128;  // 12 x int64_t (128..223)
@@ -44,10 +46,30 @@ struct KernelHandle {
     int32_t hot_cap = 0;
     uint8_t* snap_ptr = nullptr;
     int32_t snap_cap = 0;
+    uint32_t last_ctrl_seq = 0U;
 
     explicit KernelHandle(double initial_capital_usdt) noexcept
         : kernel(initial_capital_usdt) {}
 };
+
+inline void apply_hot_ctrl_in(KernelHandle* h) noexcept {
+    if (h == nullptr || h->hot_ptr == nullptr || h->hot_cap < HOT_CTRL_MIN_BYTES) return;
+    uint32_t seq = 0U;
+    std::memcpy(&seq, h->hot_ptr + HOT_OFFSET_CTRL_IN + 24, sizeof(seq));
+    if (seq == 0U || seq == h->last_ctrl_seq) return;
+    h->last_ctrl_seq = seq;
+
+    int32_t flags[4]{};
+    float fvals[2]{};
+    std::memcpy(flags, h->hot_ptr + HOT_OFFSET_CTRL_IN, sizeof(flags));
+    std::memcpy(fvals, h->hot_ptr + HOT_OFFSET_CTRL_IN + 16, sizeof(fvals));
+
+    h->kernel.set_engine_flags(flags[0] != 0, flags[1] != 0, flags[2] != 0, flags[3] != 0);
+    float jitter_ms = fvals[0];
+    if (!std::isfinite(jitter_ms) || jitter_ms < 0.0f) jitter_ms = 0.0f;
+    if (jitter_ms > 500.0f) jitter_ms = 500.0f;
+    h->kernel.mutable_state().feed_jitter_s = jitter_ms * 1e-3f;
+}
 
 inline KernelHandle* handle_struct(jlong handle) noexcept {
     return reinterpret_cast<KernelHandle*>(static_cast<uintptr_t>(handle));
@@ -559,6 +581,8 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectFrameZe
     KernelHandle* h = handle_struct(handle);
     if (h == nullptr || directBuf == nullptr || length <= 0) return 0;
 
+    apply_hot_ctrl_in(h);
+
     const void* raw = env->GetDirectBufferAddress(directBuf);
     if (raw == nullptr) return 0;
 
@@ -636,6 +660,7 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeOnMexcBookZeroCopy(
 ) {
     KernelHandle* h = handle_struct(handle);
     if (h == nullptr) return 0;
+    apply_hot_ctrl_in(h);
     h->kernel.mutable_state().last_parse_ns = 0ULL;
     const int32_t action = h->kernel.on_tick(symIdx, bidPx, bidQty, askPx, askQty, nowNs, false);
     ParsedFrame synth{};

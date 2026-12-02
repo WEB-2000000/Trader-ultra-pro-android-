@@ -478,19 +478,21 @@ object ContinuumConvictionEngine {
         val unc = clip(if (uncertainty.isFinite()) uncertainty else 0.0, 0.0, 1.0)
         val edge = clip(if (edgeScore.isFinite()) edgeScore else 0.0, -1.0, 1.0)
         val forceMult = if (paperTrading && forceTradeMode) 0.65 else 1.0
-        val baseThreshold = clip(0.26 + 0.08 * max(0.0, unc - 0.30) - 0.04 * max(0.0, edge), 0.26, 0.36) * forceMult
+        val baseThreshold = clip(0.22 + 0.08 * max(0.0, unc - 0.30) - 0.04 * max(0.0, edge), 0.22, 0.32) * forceMult
         val threshold = if (harvestModeActive) max(baseThreshold, 0.43) else baseThreshold
 
         val squeezeActive = sqz >= 0.45 && oEma > 0.0 && spScore <= 0.35 && liqVac <= 0.45
-        val toxicVeto = spScore > 0.35 || hb >= hbCancel || liqVac > 0.65
+        val toxicVeto = spScore > 0.35 || hb >= hbCancel || liqVac > 0.60
         val compTox = clip(if (compositeToxicity.isFinite()) compositeToxicity else 0.0, 0.0, 1.0)
         val hbEntry = max(0.10, if (hBuyEntryGate.isFinite()) hBuyEntryGate else hbCancel)
-        val toxicityGuardOk = compTox < 0.70 && hb < hbEntry
+        val toxicityGuardOk = compTox < 0.62 && hb < hbEntry
         val harvestQualityOk = !harvestModeActive || spScore <= 0.15
         val floorPassed = score > 0.0 && (oEma > 0.0 || hRatio > 0.0 || squeezeActive)
-        val nonContradicting = min(oEma, hRatio) >= -0.10 && (!hasLead || leadDeltaBps >= -0.60 * advBps)
+        val nonContradicting = min(oEma, hRatio) >= -0.08 &&
+            (!hasLead || leadDeltaBps >= -0.60 * advBps) &&
+            !(oEma < -0.02 && velZ < -0.35)
         val isPaperForced = paperTrading && forceTradeMode
-        val minVelZFloor = if (absorptionReboundOk) -2.20 else -0.30
+        val minVelZFloor = if (absorptionReboundOk) -2.20 else -0.25
         val directionalAligned = if (isPaperForced) {
             uSkew > 0.0 && oEma >= 0.05 && velZ >= -0.60
         } else {

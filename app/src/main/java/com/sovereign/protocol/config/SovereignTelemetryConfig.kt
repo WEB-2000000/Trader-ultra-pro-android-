@@ -215,6 +215,18 @@ object SovereignTelemetryConfig {
         return max(tickBps, 2.0f * cAsBps * entropyRelax)
     }
 
+    fun assetBaseAsBps(symIdx: Int): Float = when (symIdx) {
+        0, 1 -> 0.033f // Tier-1 ultra-liquid majors (BTC, ETH): permit ~0.06 bps spreads while preserving 0.05 bps guard
+        4 -> 0.080f    // Tier-1.5 major (BNB): tightened calm floor
+        else -> BASE_AS_BPS
+    }
+
+    fun assetVpinSlopeBps(symIdx: Int): Float = when (symIdx) {
+        0, 1 -> 0.04f
+        4 -> 0.50f
+        else -> VPIN_SLOPE_BPS
+    }
+
     fun evaluateSpreadEntryGate(
         bestBid: Double,
         bestAsk: Double,
@@ -237,6 +249,43 @@ object SovereignTelemetryConfig {
         val midF = 0.5f * (bF + aF)
         val spreadBpsF = computeSpreadBps(bF, aF, midF)
         val dynMinBpsF = computeDynamicMinSpreadBps(tF, midF, vpin, flowEntropy, phiOu)
+        if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
+            dynamicMinSpreadBpsOut[symIdx] = dynMinBpsF.toDouble()
+        }
+        val physicalOneTick = (bestAsk - bestBid) >= (tickSize * 0.99)
+        return physicalOneTick && (spreadBpsF + 1e-4f >= dynMinBpsF)
+    }
+
+    fun evaluateSpreadEntryGateForSymbol(
+        symIdx: Int,
+        bestBid: Double,
+        bestAsk: Double,
+        tickSize: Double,
+        vpin: Float,
+        flowEntropy: Float,
+        phiOu: Float,
+        dynamicMinSpreadBpsOut: DoubleArray? = null,
+    ): Boolean {
+        if (bestBid <= 0.0 || bestAsk <= bestBid || tickSize <= 0.0) {
+            if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
+                dynamicMinSpreadBpsOut[symIdx] = 0.0
+            }
+            return false
+        }
+        val bF = bestBid.toFloat()
+        val aF = bestAsk.toFloat()
+        val tF = tickSize.toFloat()
+        val midF = 0.5f * (bF + aF)
+        val spreadBpsF = computeSpreadBps(bF, aF, midF)
+        val dynMinBpsF = computeDynamicMinSpreadBps(
+            tickSize = tF,
+            midPrice = midF,
+            vpin = vpin,
+            flowEntropy = flowEntropy,
+            phiOu = phiOu,
+            baseAsBps = assetBaseAsBps(symIdx),
+            vpinSlopeBps = assetVpinSlopeBps(symIdx),
+        )
         if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
             dynamicMinSpreadBpsOut[symIdx] = dynMinBpsF.toDouble()
         }
@@ -268,6 +317,29 @@ object SovereignTelemetryConfig {
         symIdx: Int = 0,
     ): Boolean {
         val effFloor = computeEffectiveLeadFloorBps(regime, vpin)
+        if (effectiveLeadFloorBpsOut != null && symIdx in effectiveLeadFloorBpsOut.indices) {
+            effectiveLeadFloorBpsOut[symIdx] = effFloor.toDouble()
+        }
+        if (!leadDriftBps.isFinite()) return false
+        return if (regime == EntryGateRegime.RANGING) {
+            leadDriftBps >= effFloor
+        } else {
+            leadDriftBps > 0.0f
+        }
+    }
+
+    fun isRangingLeadDriftPermitted(
+        regime: EntryGateRegime,
+        leadDriftBps: Float,
+        vpin: Float,
+        ofiNorm: Float,
+        effectiveLeadFloorBpsOut: DoubleArray? = null,
+        symIdx: Int = 0,
+    ): Boolean {
+        var effFloor = computeEffectiveLeadFloorBps(regime, vpin)
+        if (regime == EntryGateRegime.RANGING && vpin < 0.65f && ofiNorm >= -0.05f) {
+            effFloor = min(effFloor, -4.00f)
+        }
         if (effectiveLeadFloorBpsOut != null && symIdx in effectiveLeadFloorBpsOut.indices) {
             effectiveLeadFloorBpsOut[symIdx] = effFloor.toDouble()
         }

@@ -69,14 +69,19 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.LockSupport
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
@@ -103,15 +108,50 @@ class FastBrainActor(
         private const val N = SovereignConfig.PAIR_COUNT
         private const val MAX_DEPTH = 20
         private const val RLS_DIM = 6
+        private const val RING_SLOTS = 128
+        private const val RING_MASK = RING_SLOTS - 1
+        private const val FRAME_SLOT_BYTES = 8192
+        private const val TOXIC_DELAY_REQUOTE_MS = 500L
+        private const val STALE_TICK_MAX_AGE_MS = 50L
     }
 
     private val stateStore = SovereignStateStore(rootDir)
-    private val actorExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
-        Thread(r, "SovereignHotActor").apply { priority = Thread.MAX_PRIORITY; isDaemon = true }
+
+    // Bounded Wait-Free/Lock-Free MPSC Frame Ring (128 x 8KB pre-allocated direct buffers)
+    private val ringBufs: Array<ByteBuffer> = if (connectNetwork) {
+        Array(RING_SLOTS) { ByteBuffer.allocateDirect(FRAME_SLOT_BYTES).order(ByteOrder.nativeOrder()) }
+    } else {
+        emptyArray()
     }
+    private val ringLen = IntArray(RING_SLOTS)
+    private val ringTsMs = LongArray(RING_SLOTS)
+    private val ringSeq = Array(RING_SLOTS) { idx -> AtomicLong(idx.toLong()) }
+    private val ringWriteSeq = AtomicLong(0L)
+    private var ringReadIdx: Long = 0L
+    private val hotFrameDropped = AtomicLong(0L)
+    val staleFeedTicksDropped = AtomicLong(0L)
+    private val controlQueue = ConcurrentLinkedQueue<Runnable>()
+    @Volatile private var hotActorAlive: Boolean = false
+    @Volatile private var hotThread: Thread? = null
+
     private val uiProjectionExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "SovereignUiProj").apply { priority = Thread.NORM_PRIORITY - 1; isDaemon = true }
     }
+    private val uiProjectionLock = Any()
+    private val immediateUiInFlight = AtomicBoolean(false)
+    private val immPositionsBuf = arrayOfNulls<ExitPositionState>(N)
+    private var immPositionsCount: Int = 0
+    private val immOrdersBuf = arrayOfNulls<RestingOrder>(N * 2)
+    private var immOrdersCount: Int = 0
+    private val immMidBuf = DoubleArray(N)
+    private val immShadowBid = DoubleArray(N)
+    private val immShadowAsk = DoubleArray(N)
+    private val immShadowQty = DoubleArray(N)
+    private val immShadowInv = DoubleArray(N)
+    private var immNowMs: Long = 0L
+    private var immActiveSlotsCount: Int = 0
+    private var immUseNative: Boolean = false
+    private var immConnected: Boolean = false
 
     // Core Quant & Microstructure Banks (Flat primitive arrays)
     private val scanner = AsciiByteScanner()
@@ -173,7 +213,7 @@ class FastBrainActor(
     private val prevOfiEma = DoubleArray(N)
 
     private val lastContinuumScore = DoubleArray(N)
-    private val lastContinuumThreshold = DoubleArray(N) { 0.26 }
+    private val lastContinuumThreshold = DoubleArray(N) { 0.22 }
     private val lastContinuumApproved = BooleanArray(N)
     private val lastContinuumEvaluated = BooleanArray(N)
     private val lastVelocityScore = DoubleArray(N)
@@ -191,6 +231,8 @@ class FastBrainActor(
     private val lastVpinProxy = FloatArray(N)
     private val lastPhiOu = FloatArray(N) { 0.72f }
     private val lastEntryRegimeCode = IntArray(N)
+    private val toxicDelayStartMs = LongArray(N)
+    private val toxicVetoUntilMs = LongArray(N)
     private var lastCappedKellyFraction: Double = 0.25
 
     private val staleReason = Array<String?>(N) { "WARMUP" }
@@ -286,6 +328,7 @@ class FastBrainActor(
     private var lastSyncedPaper: Boolean? = null
     private var lastSyncedForce: Boolean? = null
     private var lastSyncedWarmup: Boolean? = null
+    private var lastCtrlPushMs: Long = 0L
     private val shadowLastAction = IntArray(N)
     private val shadowLastBidPx = DoubleArray(N)
     private val shadowLastQty = DoubleArray(N)
@@ -376,9 +419,9 @@ class FastBrainActor(
     }
 
     fun setShadowModeEnabled(enabled: Boolean) {
-        actorExecutor.execute {
+        postControl(Runnable {
             setShadowModeEnabledSync(enabled)
-        }
+        })
     }
 
     internal fun setShadowModeEnabledSync(enabled: Boolean) {
@@ -510,6 +553,134 @@ class FastBrainActor(
             syncNativeFlags(nowMsFn())
         }
         publishSnapshot(nowMsFn(), asyncUiProjection = false)
+        if (connectNetwork) {
+            ensureHotThreadStarted()
+        }
+    }
+
+    private fun ensureHotThreadStarted() {
+        if (hotActorAlive && hotThread != null) return
+        synchronized(this) {
+            if (hotActorAlive && hotThread != null) return
+            hotActorAlive = true
+            val t = Thread({ runHotActorLoop() }, "SovereignHotActor").apply {
+                priority = Thread.MAX_PRIORITY
+                isDaemon = true
+            }
+            hotThread = t
+            t.start()
+        }
+    }
+
+    private fun postControl(task: Runnable) {
+        if (!connectNetwork) {
+            task.run()
+            return
+        }
+        ensureHotThreadStarted()
+        controlQueue.offer(task)
+        LockSupport.unpark(hotThread)
+    }
+
+    private fun tryClaimRingSlot(): Long {
+        var spins = 0
+        while (true) {
+            val pos = ringWriteSeq.get()
+            val slotIdx = (pos and RING_MASK.toLong()).toInt()
+            val seq = ringSeq[slotIdx].get()
+            val diff = seq - pos
+            if (diff == 0L) {
+                if (ringWriteSeq.compareAndSet(pos, pos + 1L)) {
+                    return pos
+                }
+            } else if (diff < 0L) {
+                return -1L
+            }
+            if (++spins > 16) Thread.yield()
+        }
+    }
+
+    private fun drainNextRingSlot(): Boolean {
+        val readIdx = ringReadIdx
+        val slotIdx = (readIdx and RING_MASK.toLong()).toInt()
+        val expectedSeq = readIdx + 1L
+        var seq = ringSeq[slotIdx].get()
+        if (seq != expectedSeq) {
+            // If another thread claimed a ticket but hasn't finished memcpy yet, briefly wait for commit
+            if (ringWriteSeq.get() <= readIdx) return false
+            var spins = 0
+            while (seq != expectedSeq) {
+                if (!hotActorAlive || spins >= 2000) return false
+                if (++spins > 64) Thread.yield()
+                seq = ringSeq[slotIdx].get()
+            }
+        }
+        val buf = ringBufs[slotIdx]
+        val len = ringLen[slotIdx]
+        val tsMs = ringTsMs[slotIdx]
+        try {
+            if (connectNetwork && nowMsFn() - tsMs > STALE_TICK_MAX_AGE_MS) {
+                staleFeedTicksDropped.incrementAndGet()
+            } else {
+                processDirectFrameSync(buf, len, tsMs)
+            }
+        } catch (e: Exception) {
+            addEvent("Actor loop error: ${e.message ?: e.javaClass.simpleName}")
+        } finally {
+            ringSeq[slotIdx].set(readIdx + RING_SLOTS.toLong())
+            ringReadIdx = readIdx + 1L
+        }
+        return true
+    }
+
+    private fun runHotActorLoop() {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+        } catch (_: Throwable) {
+        }
+        var nextPeriodicAtMs = nowMsFn() + 250L
+        while (hotActorAlive) {
+            var didWork = false
+            while (hotActorAlive && drainNextRingSlot()) {
+                didWork = true
+            }
+            while (hotActorAlive) {
+                val task = controlQueue.poll() ?: break
+                didWork = true
+                try {
+                    task.run()
+                } catch (e: Exception) {
+                    addEvent("Actor loop error: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+            if (running) {
+                val now = nowMsFn()
+                if (now >= nextPeriodicAtMs) {
+                    nextPeriodicAtMs = now + 250L
+                    didWork = true
+                    try {
+                        maybeRunPeriodicBackgroundChecks(now)
+                        if ((snapshotDirty && now - lastSnapshotPublishMs >= SovereignConfig.SNAPSHOT_PUBLISH_INTERVAL_MS) ||
+                            now - lastSnapshotPublishMs >= SovereignConfig.SNAPSHOT_IDLE_REFRESH_MS
+                        ) {
+                            publishSnapshot(now, asyncUiProjection = true)
+                        }
+                    } catch (e: Exception) {
+                        addEvent("Actor loop error: ${e.message ?: e.javaClass.simpleName}")
+                    }
+                }
+            } else {
+                nextPeriodicAtMs = nowMsFn() + 250L
+            }
+            if (!didWork && hotActorAlive) {
+                val remMs = if (running) (nextPeriodicAtMs - nowMsFn()).coerceIn(1L, 250L) else 250L
+                val expectedRead = ringReadIdx + 1L
+                val slotIdx = (ringReadIdx and RING_MASK.toLong()).toInt()
+                if (ringSeq[slotIdx].get() != expectedRead && controlQueue.isEmpty()) {
+                    LockSupport.parkNanos(remMs * 1_000_000L)
+                }
+            }
+        }
     }
 
     private fun hydratePersistedStateSync() {
@@ -598,22 +769,11 @@ class FastBrainActor(
         if (running) return
         running = true
         startedAtMs = nowMsFn()
+        if (connectNetwork) {
+            ensureHotThreadStarted()
+            LockSupport.unpark(hotThread)
+        }
         wsHub?.start()
-        // Coalesced 250ms UI projection & periodic SlowSupervisor / Markout loop
-        actorExecutor.scheduleAtFixedRate({
-            if (!running) return@scheduleAtFixedRate
-            val now = nowMsFn()
-            try {
-                maybeRunPeriodicBackgroundChecks(now)
-                if (snapshotDirty && now - lastSnapshotPublishMs >= SovereignConfig.SNAPSHOT_PUBLISH_INTERVAL_MS ||
-                    now - lastSnapshotPublishMs >= SovereignConfig.SNAPSHOT_IDLE_REFRESH_MS
-                ) {
-                    publishSnapshot(now, asyncUiProjection = true)
-                }
-            } catch (e: Exception) {
-                addEvent("Actor loop error: ${e.message ?: e.javaClass.simpleName}")
-            }
-        }, 250L, 250L, TimeUnit.MILLISECONDS)
         addEvent("Sovereign Hot Actor started (${if (apiCredentials.paperTrading) "PAPER" else "LIVE"} 1x Spot)")
         snapshotDirty = true
     }
@@ -621,34 +781,64 @@ class FastBrainActor(
     fun stop() {
         running = false
         wsHub?.stop()
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             makerExecutor.flushDirtyPersistIfNeeded(force = true)
             saveBrainBundleSync(now, immediate = true)
             stateStore.flushAll()
             publishSnapshot(now, asyncUiProjection = false)
-        }
+        })
     }
 
     fun shutdown() {
         running = false
         wsHub?.shutdown()
+        if (connectNetwork && hotActorAlive && Thread.currentThread() !== hotThread) {
+            val latch = CountDownLatch(1)
+            postControl(Runnable {
+                try {
+                    makerExecutor.flushDirtyPersistIfNeeded(force = true)
+                    saveBrainBundleSync(nowMsFn(), immediate = true)
+                    stateStore.flushAll()
+                } catch (e: Exception) {
+                    System.err.println("FastBrainActor shutdown error: ${e.message}")
+                } finally {
+                    latch.countDown()
+                }
+            })
+            try {
+                latch.await(1_500L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+            }
+        } else {
+            try {
+                makerExecutor.flushDirtyPersistIfNeeded(force = true)
+                saveBrainBundleSync(nowMsFn(), immediate = true)
+                stateStore.flushAll()
+            } catch (e: Exception) {
+                System.err.println("FastBrainActor shutdown error: ${e.message}")
+            }
+        }
+        hotActorAlive = false
+        hotThread?.let { LockSupport.unpark(it) }
         try {
-            makerExecutor.flushDirtyPersistIfNeeded(force = true)
-            saveBrainBundleSync(nowMsFn(), immediate = true)
+            hotThread?.join(1_000L)
+        } catch (_: InterruptedException) {
+        }
+        hotThread = null
+        try {
             stateStore.close()
         } catch (e: Exception) {
-            System.err.println("FastBrainActor shutdown error: ${e.message}")
+            System.err.println("FastBrainActor close error: ${e.message}")
         }
         shadowBridge.close()
         uiProjectionExecutor.shutdown()
-        actorExecutor.shutdown()
     }
 
     // ==================== Operator Actions (Thread-Safe Actor Dispatch) ====================
 
     fun setHalted(halt: Boolean) {
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             halted = halt
             if (halt) {
@@ -660,13 +850,13 @@ class FastBrainActor(
             syncNativeFlags(now)
             snapshotDirty = true
             publishSnapshot(now)
-        }
+        })
     }
 
     fun setForceTradeMode(enabled: Boolean) {
-        actorExecutor.execute {
+        postControl(Runnable {
             setForceTradeModeSync(enabled)
-        }
+        })
     }
 
     internal fun setForceTradeModeSync(enabled: Boolean) {
@@ -684,7 +874,7 @@ class FastBrainActor(
     }
 
     fun recalibrateBrain() {
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             slowSupervisor.reset()
             brainPersisted = false
@@ -692,20 +882,20 @@ class FastBrainActor(
             addEvent("Bayesian HMM + 6D RLS Brain recalibrated to baseline prior")
             snapshotDirty = true
             publishSnapshot(now)
-        }
+        })
     }
 
     fun clearAllQuarantines() {
-        actorExecutor.execute {
+        postControl(Runnable {
             sectorEngine.clearAllQuarantines()
             addEvent("All pair toxicity quarantines cleared")
             snapshotDirty = true
             publishSnapshot(nowMsFn())
-        }
+        })
     }
 
     fun resetCapital(capitalUsdt: Double = SovereignConfig.DEFAULT_PAPER_BALANCE_USDT) {
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             makerExecutor.resetToDefaultCapital(capitalUsdt, now)
             readinessMonitor.reset()
@@ -724,6 +914,8 @@ class FastBrainActor(
             maxWaveCapturePct = 0.0
             ewmaRealizedEdgeBps = 0.0
             hasEntryContext.fill(false)
+            toxicDelayStartMs.fill(0L)
+            toxicVetoUntilMs.fill(0L)
             shadowBridge.resetPaper(capitalUsdt)
             syncNativeFlags(now)
             shadowLastAction.fill(0)
@@ -735,22 +927,22 @@ class FastBrainActor(
             addEvent(String.format(Locale.US, "Account reset to $%.2f Spot USDT", capitalUsdt))
             snapshotDirty = true
             publishSnapshot(now)
-        }
+        })
     }
 
     fun resetCircuitBreaker() {
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             makerExecutor.resetCircuitBreaker(latestMidPrices, now)
             shadowBridge.resetCircuitBreaker()
             addEvent("3.00% Circuit Breaker reset by operator")
             snapshotDirty = true
             publishSnapshot(now)
-        }
+        })
     }
 
     fun emergencyFlatten() {
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             makerExecutor.cancelAllRestingOrders("EMERGENCY_FLATTEN", now)
             val positions = makerExecutor.getPositions()
@@ -781,11 +973,11 @@ class FastBrainActor(
             addEvent("Emergency Flatten executed across ${positions.size} open spot position(s)")
             snapshotDirty = true
             publishSnapshot(now)
-        }
+        })
     }
 
     fun applyApiCredentials(config: ApiCredentialsConfig) {
-        actorExecutor.execute {
+        postControl(Runnable {
             val now = nowMsFn()
             val cleaned = config.copy(
                 apiKey = config.apiKey.trim(),
@@ -808,19 +1000,32 @@ class FastBrainActor(
             )
             snapshotDirty = true
             publishSnapshot(now)
-        }
+        })
     }
 
     // ==================== WsFeedSink Implementation ====================
 
     override fun onRawFeedBytes(bytes: ByteArray, length: Int, receivedAtMs: Long) {
-        if (connectNetwork) {
-            actorExecutor.execute {
-                processHotFrameSync(bytes, length, receivedAtMs)
-            }
-        } else {
+        if (!connectNetwork) {
             processHotFrameSync(bytes, length, receivedAtMs)
+            return
         }
+        val safeLen = length.coerceIn(0, min(bytes.size, FRAME_SLOT_BYTES))
+        if (safeLen <= 0) return
+        val ticket = tryClaimRingSlot()
+        if (ticket < 0L) {
+            hotFrameDropped.incrementAndGet()
+            return
+        }
+        val slotIdx = (ticket and RING_MASK.toLong()).toInt()
+        val dst = ringBufs[slotIdx]
+        dst.clear()
+        dst.put(bytes, 0, safeLen)
+        dst.flip()
+        ringLen[slotIdx] = safeLen
+        ringTsMs[slotIdx] = receivedAtMs
+        ringSeq[slotIdx].set(ticket + 1L)
+        LockSupport.unpark(hotThread)
     }
 
     override fun onRawDirectFrame(
@@ -830,17 +1035,37 @@ class FastBrainActor(
         receivedAtMs: Long,
         releaseFn: (Int) -> Unit,
     ) {
-        val exec = {
+        if (!connectNetwork) {
             try {
                 processDirectFrameSync(buf, length, receivedAtMs)
             } finally {
                 releaseFn(poolIndex)
             }
+            return
         }
-        if (connectNetwork) {
-            actorExecutor.execute(exec)
-        } else {
-            exec()
+        val safeLen = length.coerceIn(0, FRAME_SLOT_BYTES)
+        try {
+            if (safeLen > 0) {
+                val ticket = tryClaimRingSlot()
+                if (ticket >= 0L) {
+                    val slotIdx = (ticket and RING_MASK.toLong()).toInt()
+                    val dst = ringBufs[slotIdx]
+                    dst.clear()
+                    val src = buf.duplicate()
+                    src.position(0)
+                    src.limit(safeLen)
+                    dst.put(src)
+                    dst.flip()
+                    ringLen[slotIdx] = safeLen
+                    ringTsMs[slotIdx] = receivedAtMs
+                    ringSeq[slotIdx].set(ticket + 1L)
+                    LockSupport.unpark(hotThread)
+                } else {
+                    hotFrameDropped.incrementAndGet()
+                }
+            }
+        } finally {
+            releaseFn(poolIndex)
         }
     }
 
@@ -853,7 +1078,7 @@ class FastBrainActor(
         isBinance: Boolean,
         receivedAtMs: Long,
     ) {
-        val exec = {
+        val exec = Runnable {
             val tStartNs = System.nanoTime()
             val vertical = useNativeVerticalPrimary
             if (vertical) syncNativeFlags(receivedAtMs)
@@ -924,11 +1149,7 @@ class FastBrainActor(
             }
             snapshotDirty = true
         }
-        if (connectNetwork) {
-            actorExecutor.execute(exec)
-        } else {
-            exec()
-        }
+        postControl(exec)
     }
 
     override fun onMexcDepthResync(
@@ -940,19 +1161,19 @@ class FastBrainActor(
         depthCount: Int,
         receivedAtMs: Long,
     ) {
-        actorExecutor.execute {
+        postControl(Runnable {
             applyDepthResyncSync(symbolIndex, bidPrices, bidQtys, askPrices, askQtys, depthCount, receivedAtMs)
-        }
+        })
     }
 
     override fun onCandleSeed(symbolIndex: Int, high: Double, low: Double, close: Double, tsMs: Long) {
-        actorExecutor.execute {
+        postControl(Runnable {
             barBank.seedCandle(symbolIndex, high, low, close, tsMs)
-        }
+        })
     }
 
     override fun onSymbolRulesUpdated(symbolIndex: Int, rules: SymbolRules) {
-        actorExecutor.execute {
+        postControl(Runnable {
             if (symbolIndex in 0 until N) {
                 symbolRules[symbolIndex] = rules
                 if (shadowBridge.isAvailable) {
@@ -960,31 +1181,31 @@ class FastBrainActor(
                 }
                 snapshotDirty = true
             }
-        }
+        })
     }
 
     override fun onFeedConnectionChanged(mexcConnected: Boolean, binanceConnected: Boolean, note: String?) {
-        actorExecutor.execute {
+        postControl(Runnable {
             this.mexcConnected = mexcConnected
             this.binanceConnected = binanceConnected
             if (!note.isNullOrBlank()) addEvent(note)
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLiveOrderAccepted(clientOrderId: String, exchangeOrderId: String, callback: (String) -> Unit) {
-        actorExecutor.execute {
+        postControl(Runnable {
             callback(exchangeOrderId)
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLiveOrderRejected(clientOrderId: String, errorMsg: String, callback: (String) -> Unit) {
-        actorExecutor.execute {
+        postControl(Runnable {
             callback(errorMsg)
             addEvent("Live Order Rejected ($clientOrderId): $errorMsg")
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLiveCancelResult(
@@ -994,7 +1215,7 @@ class FastBrainActor(
         onSuccess: () -> Unit,
         onError: () -> Unit,
     ) {
-        actorExecutor.execute {
+        postControl(Runnable {
             if (success) {
                 onSuccess()
             } else {
@@ -1004,7 +1225,7 @@ class FastBrainActor(
                 onError()
             }
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLiveOrderStatus(
@@ -1014,17 +1235,17 @@ class FastBrainActor(
         price: Double,
         onResult: (String, Double, Double) -> Unit,
     ) {
-        actorExecutor.execute {
+        postControl(Runnable {
             onResult(status, filled, price)
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLiveOrderStatusError(onError: () -> Unit) {
-        actorExecutor.execute {
+        postControl(Runnable {
             onError()
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLivePrivateOrder(
@@ -1036,7 +1257,7 @@ class FastBrainActor(
         filled: Double,
         timestampMs: Long,
     ) {
-        actorExecutor.execute {
+        postControl(Runnable {
             val idx = SovereignConfig.symbolIndexOf(symbol)
             val mid = if (idx >= 0 && latestMidPrices[idx] > 0.0) latestMidPrices[idx] else price
             val atr1m = if (idx >= 0) barBank.getAtr1m(idx) else null
@@ -1058,7 +1279,7 @@ class FastBrainActor(
                 else handleExecutedTradeEvent(ev, idx, timestampMs)
             }
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onLivePrivateTrade(
@@ -1070,7 +1291,7 @@ class FastBrainActor(
         feeCost: Double,
         timestampMs: Long,
     ) {
-        actorExecutor.execute {
+        postControl(Runnable {
             val idx = SovereignConfig.symbolIndexOf(symbol)
             val mid = if (idx >= 0 && latestMidPrices[idx] > 0.0) latestMidPrices[idx] else price
             val atr1m = if (idx >= 0) barBank.getAtr1m(idx) else null
@@ -1092,11 +1313,11 @@ class FastBrainActor(
                 else handleExecutedTradeEvent(ev, idx, timestampMs)
             }
             snapshotDirty = true
-        }
+        })
     }
 
     override fun onRestRateLimitState(cooldownUntilMs: Long, rateLimitHits: Long, note: String?) {
-        actorExecutor.execute {
+        postControl(Runnable {
             if (cooldownUntilMs > restCooldownUntilMs) {
                 restCooldownUntilMs = cooldownUntilMs
             }
@@ -1104,11 +1325,20 @@ class FastBrainActor(
                 addEvent(note)
             }
             snapshotDirty = true
-        }
+        })
     }
 
-    override fun getActiveLiveSymbols(): List<String> =
-        makerExecutor.getAllRestingOrders().map { it.symbol }.distinct()
+    override fun getActiveLiveSymbols(): List<String> {
+        val mask = makerExecutor.activeOrderSymbolMask
+        if (mask == 0) return emptyList()
+        val out = ArrayList<String>(Integer.bitCount(mask))
+        for (i in 0 until N) {
+            if ((mask and (1 shl i)) != 0) {
+                out.add(SovereignConfig.TRADING_PAIRS[i])
+            }
+        }
+        return out
+    }
 
     // ==================== Zero-Allocation Hot Frame Entry Point ====================
 
@@ -1136,8 +1366,18 @@ class FastBrainActor(
         val eventTs = scanner.eventTimestampMs
         if (eventTs > 0L) {
             val isMexcFrame = msgType == AsciiByteScanner.MSG_MEXC_BOOK_TICKER || msgType == AsciiByteScanner.MSG_MEXC_DEAL
-            val serverOffset = if (isMexcFrame) (wsHub?.serverTimeOffsetMs ?: 0L) else 0L
+            val isBinanceFrame = msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER || msgType == AsciiByteScanner.MSG_BINANCE_AGG_TRADE
+            val serverOffset = when {
+                isMexcFrame -> wsHub?.serverTimeOffsetMs ?: 0L
+                isBinanceFrame -> wsHub?.binanceTimeOffsetMs ?: 0L
+                else -> 0L
+            }
             val rawLag = ((receivedAtMs + serverOffset) - eventTs).toDouble()
+            if (connectNetwork && rawLag > STALE_TICK_MAX_AGE_MS.toDouble() && rawLag <= 5_000.0) {
+                staleFeedTicksDropped.incrementAndGet()
+                stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+                return
+            }
             if (rawLag in -2_000.0..3_000.0) {
                 if (!hasClockLagSample) {
                     ewmaClockLagMs = rawLag
@@ -1184,16 +1424,28 @@ class FastBrainActor(
         if (!shadowBridge.isAvailable) return
         val warmupNow = getGenesisWarmupRemainingSec(nowMs) > 0
         val paperNow = apiCredentials.paperTrading
-        if (lastSyncedHalted != halted ||
+        val flagsChanged = lastSyncedHalted != halted ||
             lastSyncedPaper != paperNow ||
             lastSyncedForce != forceTradeMode ||
             lastSyncedWarmup != warmupNow
-        ) {
+        if (flagsChanged) {
             shadowBridge.setEngineFlags(halted, paperNow, forceTradeMode, warmupNow)
             lastSyncedHalted = halted
             lastSyncedPaper = paperNow
             lastSyncedForce = forceTradeMode
             lastSyncedWarmup = warmupNow
+        }
+        if (shadowBridge.isZeroCopyBound && (flagsChanged || nowMs - lastCtrlPushMs >= 250L)) {
+            val hotP99 = stageProfiler.getPercentileUs(StageProfiler.STAGE_TICK_TOTAL, 0.99).toFloat()
+            shadowBridge.writeHotControlIn(
+                halted = halted,
+                paperTrading = paperNow,
+                forceTrade = forceTradeMode,
+                warmupActive = warmupNow,
+                ewmaJitterMs = ewmaFeedJitterMs.toFloat(),
+                hotP99Us = hotP99,
+            )
+            lastCtrlPushMs = nowMs
         }
     }
 
@@ -1243,8 +1495,18 @@ class FastBrainActor(
         val eventTs = nativeFrameLong[5]
         if (eventTs > 0L) {
             val isMexcFrame = msgType == AsciiByteScanner.MSG_MEXC_BOOK_TICKER || msgType == AsciiByteScanner.MSG_MEXC_DEAL
-            val serverOffset = if (isMexcFrame) (wsHub?.serverTimeOffsetMs ?: 0L) else 0L
+            val isBinanceFrame = msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER || msgType == AsciiByteScanner.MSG_BINANCE_AGG_TRADE
+            val serverOffset = when {
+                isMexcFrame -> wsHub?.serverTimeOffsetMs ?: 0L
+                isBinanceFrame -> wsHub?.binanceTimeOffsetMs ?: 0L
+                else -> 0L
+            }
             val rawLag = ((receivedAtMs + serverOffset) - eventTs).toDouble()
+            if (connectNetwork && rawLag > STALE_TICK_MAX_AGE_MS.toDouble() && rawLag <= 5_000.0) {
+                staleFeedTicksDropped.incrementAndGet()
+                stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tKernelNs - tStartNs)
+                return
+            }
             if (rawLag in -2_000.0..3_000.0) {
                 if (!hasClockLagSample) {
                     ewmaClockLagMs = rawLag
@@ -1393,7 +1655,12 @@ class FastBrainActor(
         val eventTs = shadowBridge.hotEventTsMs()
         if (eventTs > 0L) {
             val isMexcFrame = msgType == AsciiByteScanner.MSG_MEXC_BOOK_TICKER || msgType == AsciiByteScanner.MSG_MEXC_DEAL
-            val serverOffset = if (isMexcFrame) (wsHub?.serverTimeOffsetMs ?: 0L) else 0L
+            val isBinanceFrame = msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER || msgType == AsciiByteScanner.MSG_BINANCE_AGG_TRADE
+            val serverOffset = when {
+                isMexcFrame -> wsHub?.serverTimeOffsetMs ?: 0L
+                isBinanceFrame -> wsHub?.binanceTimeOffsetMs ?: 0L
+                else -> 0L
+            }
             val rawLag = ((receivedAtMs + serverOffset) - eventTs).toDouble()
             if (rawLag in -2_000.0..3_000.0) {
                 if (!hasClockLagSample) {
@@ -2144,12 +2411,17 @@ class FastBrainActor(
             phiOu = phiOuF,
         )
         lastEntryRegimeCode[idx] = entryRegimeNow.code
-        lastEffectiveLeadFloorBps[idx] = SovereignTelemetryConfig.computeEffectiveLeadFloorBps(
-            entryRegimeNow,
-            vpinProxyF,
-        ).toDouble()
+        SovereignTelemetryConfig.isRangingLeadDriftPermitted(
+            regime = entryRegimeNow,
+            leadDriftBps = leadDeltaBps.toFloat(),
+            vpin = vpinProxyF,
+            ofiNorm = curOfiEma.toFloat(),
+            effectiveLeadFloorBpsOut = lastEffectiveLeadFloorBps,
+            symIdx = idx,
+        )
 
-        val spreadTradeableNow = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+        val spreadTradeableNow = SovereignTelemetryConfig.evaluateSpreadEntryGateForSymbol(
+            symIdx = idx,
             bestBid = bPrice,
             bestAsk = aPrice,
             tickSize = rules.tickSize,
@@ -2157,7 +2429,6 @@ class FastBrainActor(
             flowEntropy = supEntropy,
             phiOu = phiOuF,
             dynamicMinSpreadBpsOut = lastDynamicMinSpreadBps,
-            symIdx = idx,
         )
         val cooldownFreeNow = !makerExecutor.isInPostExitCooldown(sym, nowMs) &&
             !makerExecutor.isInCancelBackoff(sym, nowMs) &&
@@ -2197,7 +2468,10 @@ class FastBrainActor(
             ofiBank.spoofScore[idx] <= 0.35 &&
             adaptiveBank.hBuy[idx] < adaptiveBank.hBuyEntryGate[idx]
         val binVelZNow = if (hasLead) kalmanBank.getVelocityZScore(N + idx) else 0.0
-        val leadAlignedNow = !hasLead || forceTradeMode || leadDeltaBps >= 0.20 || (leadDeltaBps >= -0.35 && binVelZNow >= 0.15)
+        val leadAlignedNow = !hasLead || forceTradeMode ||
+            (entryRegimeNow == EntryGateRegime.RANGING && leadDeltaBps >= lastEffectiveLeadFloorBps[idx]) ||
+            leadDeltaBps >= 0.20 ||
+            (leadDeltaBps >= -0.35 && binVelZNow >= 0.15)
         val flowAlignedNow = curOfiEma >= adaptiveBank.ofiGate[idx] * 0.4 &&
             curOfiEma >= 0.05 &&
             hRatio >= -0.10 &&
@@ -2885,7 +3159,8 @@ class FastBrainActor(
         } else 0.0
         val vpinF = lastVpinProxy[idx]
         val phiOuF = lastPhiOu[idx]
-        val spreadGateOk = SovereignTelemetryConfig.evaluateSpreadEntryGate(
+        val spreadGateOk = SovereignTelemetryConfig.evaluateSpreadEntryGateForSymbol(
+            symIdx = idx,
             bestBid = bPrice,
             bestAsk = aPrice,
             tickSize = rules.tickSize,
@@ -2893,7 +3168,6 @@ class FastBrainActor(
             flowEntropy = lastOrderflowEntropy[idx].toFloat(),
             phiOu = phiOuF,
             dynamicMinSpreadBpsOut = lastDynamicMinSpreadBps,
-            symIdx = idx,
         )
         if (!spreadGateOk) {
             lastRejectCode[idx] = REJECT_SPREAD_TIGHT
@@ -2902,7 +3176,7 @@ class FastBrainActor(
             return
         }
 
-        // Guard #2: Regime-aware toxic momentum floor for Binance lead drift
+        // Guard #2: Regime-aware toxic momentum floor for Binance lead drift (widened to -4.00 bps in calm RANGING)
         val entryRegime = SovereignTelemetryConfig.classifyKotlinEntryRegime(
             supervisorRegime = supParams.regime,
             macroRegime = barBank.regime[idx],
@@ -2910,10 +3184,11 @@ class FastBrainActor(
             phiOu = phiOuF,
         )
         lastEntryRegimeCode[idx] = entryRegime.code
-        val leadGateOk = SovereignTelemetryConfig.isLeadDriftPermitted(
+        val leadGateOk = SovereignTelemetryConfig.isRangingLeadDriftPermitted(
             regime = entryRegime,
             leadDriftBps = leadDeltaBps.toFloat(),
             vpin = vpinF,
+            ofiNorm = ofiBank.ofiEma[idx].toFloat(),
             effectiveLeadFloorBpsOut = lastEffectiveLeadFloorBps,
             symIdx = idx,
         )
@@ -2930,7 +3205,50 @@ class FastBrainActor(
             return
         }
 
-        if (!sig.approved) {
+        val onlyToxicReject = !sig.approved &&
+            (sig.toxicVeto || !sig.toxicityGuardOk) &&
+            sig.btcShieldOk &&
+            sig.nonContradicting &&
+            sig.directionalAligned &&
+            (sig.fairValueEdgeOk || (apiCredentials.paperTrading && forceTradeMode)) &&
+            sig.score >= sig.threshold
+        if (sig.toxicVeto || !sig.toxicityGuardOk) {
+            val severeDump = ofiBank.spoofBlocked[idx] ||
+                ofiBank.spoofScore[idx] > 0.35 ||
+                (ofiBank.ofiEma[idx] < -0.25 && tickVelZ < -1.50)
+            if (severeDump) {
+                toxicDelayStartMs[idx] = nowMs
+                toxicVetoUntilMs[idx] = nowMs + TOXIC_DELAY_REQUOTE_MS
+                lastRejectCode[idx] = REJECT_TOXIC_VETO
+                return
+            } else if (onlyToxicReject) {
+                val delayUnarmed = toxicDelayStartMs[idx] == 0L
+                if (delayUnarmed || nowMs < toxicVetoUntilMs[idx]) {
+                    if (delayUnarmed) {
+                        toxicDelayStartMs[idx] = nowMs
+                        toxicVetoUntilMs[idx] = nowMs + TOXIC_DELAY_REQUOTE_MS
+                    }
+                    lastRejectCode[idx] = REJECT_TOXIC_VETO
+                    return
+                }
+                val jitterCalm = !ewmaFeedJitterMs.isFinite() || ewmaFeedJitterMs < 50.0
+                val entropyStable = lastOrderflowEntropy[idx] >= 0.45
+                val flowSafe = ofiBank.ofiEma[idx] >= -0.04 && tickVelZ >= -0.45
+                if (jitterCalm && entropyStable && flowSafe) {
+                    toxicDelayStartMs[idx] = 0L
+                    toxicVetoUntilMs[idx] = 0L
+                } else {
+                    toxicVetoUntilMs[idx] = nowMs + TOXIC_DELAY_REQUOTE_MS
+                    lastRejectCode[idx] = REJECT_TOXIC_VETO
+                    return
+                }
+            }
+        } else {
+            toxicDelayStartMs[idx] = 0L
+            toxicVetoUntilMs[idx] = 0L
+        }
+
+        if (!sig.approved && !onlyToxicReject) {
             when {
                 sig.toxicVeto || !sig.toxicityGuardOk -> lastRejectCode[idx] = REJECT_TOXIC_VETO
                 !sig.btcShieldOk -> lastRejectCode[idx] = REJECT_BTC_SHIELD
@@ -3568,7 +3886,7 @@ class FastBrainActor(
     // ==================== Coalesced 250ms Snapshot Publisher (1,000 us Isolated Budget) ====================
 
     fun publishSnapshotNow() {
-        actorExecutor.execute { publishSnapshot(nowMsFn(), asyncUiProjection = false) }
+        postControl(Runnable { publishSnapshot(nowMsFn(), asyncUiProjection = false) })
     }
 
     internal fun publishSnapshotSync(nowMs: Long = nowMsFn()) {
@@ -3629,6 +3947,7 @@ class FastBrainActor(
             val genesisRemSec = getGenesisWarmupRemainingSec(nowMs)
             val verticalPrimary = useNativeVerticalPrimary
             var wroteSharedThisTick = false
+            val ranNativeRecently = verticalPrimary && (nowMs - lastNativeSnapshotMs) < 50L
             if (verticalPrimary && nowMs - lastNativeSnapshotMs >= 250L) {
                 if (shadowBridge.isZeroCopyBound) {
                     shadowBridge.runSnapshotSliceZeroCopy(nowMs * 1_000_000L)
@@ -3644,7 +3963,7 @@ class FastBrainActor(
                 fullSymDoubleOut = fullSymDoubleOut,
                 fullSymIntOut = fullSymIntOut,
                 fullSymLongOut = fullSymLongOut,
-                writeIfNeeded = !wroteSharedThisTick,
+                writeIfNeeded = !wroteSharedThisTick && !ranNativeRecently,
             )
 
             // Tight zero-alloc scalar sync on actor thread
@@ -3676,6 +3995,10 @@ class FastBrainActor(
                         REJECT_SPREAD_TIGHT -> {
                             lastRejectVal1[i] = sprBps
                             lastRejectVal2[i] = dynMinSpread
+                        }
+                        REJECT_SCORE_LOW -> {
+                            lastRejectVal1[i] = fullSymDoubleOut[dBase + 4]
+                            lastRejectVal2[i] = 0.50
                         }
                         REJECT_LEAD_NOT_POSITIVE -> {
                             lastRejectVal1[i] = fullSymDoubleOut[dBase + 17]
@@ -3741,72 +4064,74 @@ class FastBrainActor(
             val meanTickUsNow = stageProfiler.getMeanUs(StageProfiler.STAGE_TICK_TOTAL)
             val p99TickUsNow = stageProfiler.getPercentileUs(StageProfiler.STAGE_TICK_TOTAL, 0.99)
 
-            System.arraycopy(fullScalarOut, 0, uiStageScalarOut, 0, 16)
-            System.arraycopy(fullLongOut, 0, uiStageLongOut, 0, 12)
-            System.arraycopy(fullSymDoubleOut, 0, uiStageSymDoubleOut, 0, N * 30)
-            System.arraycopy(fullSymIntOut, 0, uiStageSymIntOut, 0, N * 10)
-            System.arraycopy(fullSymLongOut, 0, uiStageSymLongOut, 0, N * 4)
-            System.arraycopy(bestBidPrice, 0, uiStageBestBid, 0, N)
-            System.arraycopy(bestAskPrice, 0, uiStageBestAsk, 0, N)
-            System.arraycopy(latestMidPrices, 0, uiStageLatestMid, 0, N)
-            System.arraycopy(mexcBookValid, 0, uiStageMexcValid, 0, N)
-            System.arraycopy(mexcBookTsMs, 0, uiStageMexcTs, 0, N)
-            System.arraycopy(fairExitPrice, 0, uiStageFairExit, 0, N)
-            System.arraycopy(shadowLastBidPx, 0, uiStageShadowBid, 0, N)
-            System.arraycopy(shadowLastAskPx, 0, uiStageShadowAsk, 0, N)
-            System.arraycopy(shadowLastQty, 0, uiStageShadowQty, 0, N)
-            System.arraycopy(shadowLastInvQty, 0, uiStageShadowInv, 0, N)
-            System.arraycopy(lastDynamicMinSpreadBps, 0, uiStageDynMinSpread, 0, N)
-            System.arraycopy(lastEffectiveLeadFloorBps, 0, uiStageEffLeadFloor, 0, N)
-            System.arraycopy(lastClampedKellyNotional, 0, uiStageClampedKelly, 0, N)
-            System.arraycopy(lastVpinProxy, 0, uiStageVpinProxy, 0, N)
-            System.arraycopy(lastPhiOu, 0, uiStagePhiOu, 0, N)
-            System.arraycopy(lastEntryRegimeCode, 0, uiStageEntryRegime, 0, N)
-            System.arraycopy(lastOrderflowEntropy, 0, uiStageFlowEntropy, 0, N)
-            System.arraycopy(lastRejectCode, 0, uiStageRejectCode, 0, N)
-            System.arraycopy(lastRejectVal1, 0, uiStageRejectVal1, 0, N)
-            System.arraycopy(lastRejectVal2, 0, uiStageRejectVal2, 0, N)
-            System.arraycopy(lastRejectReason, 0, uiStageRejectReason, 0, N)
-            System.arraycopy(staleReason, 0, uiStageStaleReason, 0, N)
-            System.arraycopy(binanceMicroPrice, 0, uiStageBinMicro, 0, N)
-            for (i in 0 until N) {
-                uiStageBinFresh[i] = isBinanceFresh(i, nowMs)
-                if (!hasFullNative) {
-                    uiStageStoikovMicro[i] = stoikovBank.microPrice[i]
-                    uiStageStoikovSpread[i] = stoikovBank.spread[i]
-                    uiStageOfiEma[i] = ofiBank.ofiEma[i]
-                    uiStageSpoofScore[i] = ofiBank.spoofScore[i]
-                    uiStageSpoofBlocked[i] = ofiBank.spoofBlocked[i]
-                    uiStageHawkesBuy[i] = hawkesBank.getLambdaBuy(i, nowMs)
-                    uiStageHawkesSell[i] = hawkesBank.getLambdaSell(i, nowMs)
-                    uiStageHawkesH[i] = hawkesBank.getHRatio(i, nowMs)
-                    uiStageHawkesTot[i] = hawkesBank.getTotalIntensity(i, nowMs)
-                    uiStageKalmanFair[i] = kalmanBank.getFairPrice(i)
-                    uiStageKalmanVel[i] = kalmanBank.velocity[i]
-                    uiStageKalmanVelZ[i] = kalmanBank.getVelocityZScore(i)
-                    uiStageBasisDelta[i] = basisBank.getBasisDelta(i)
-                    uiStageAtr1m[i] = barBank.getAtr1m(i)
-                    uiStageRhoSigma[i] = adaptiveBank.rhoSigma[i]
-                    uiStageRegimeScore[i] = adaptiveBank.regimeScore[i]
-                    uiStageOfiGate[i] = adaptiveBank.ofiGate[i]
-                    uiStageHawkesGate[i] = adaptiveBank.hawkesGate[i]
-                    uiStageAdvCancelBps[i] = adaptiveBank.adverseCancelBps[i]
-                    uiStageQuoteTtlMs[i] = adaptiveBank.quoteTtlMs[i]
-                    uiStageHBuy[i] = adaptiveBank.hBuy[i]
-                    uiStageHBuyCancel[i] = adaptiveBank.hBuyCancelGate[i]
-                    uiStageMacroRegime[i] = barBank.regime[i]
-                    uiStageTrendElast[i] = barBank.trendElasticity[i]
-                    uiStageBbWidth[i] = barBank.bbWidth[i].takeIf { it > 0.0 }
-                    uiStageSqueezeInt[i] = lastSqueezeIntensity[i]
-                    uiStageSqueezeAct[i] = lastSqueezeActive[i]
-                    uiStageSectorScore[i] = sectorEngine.sectorScore[i]
-                    uiStageNetFlow[i] = sectorEngine.netFlow[i]
-                    uiStageSectorRank[i] = sectorEngine.sectorRank[i]
-                    uiStageQuarantined[i] = sectorEngine.isQuarantined(i, nowMs)
-                    uiStageQuarRem[i] = sectorEngine.getQuarantineRemainingSec(i, nowMs)
-                    uiStageDecayedAdvPct[i] = sectorEngine.computeAdverseProb(i) * 100.0
-                    uiStageContScore[i] = lastContinuumScore[i]
-                    uiStageContThresh[i] = lastContinuumThreshold[i]
+            synchronized(uiProjectionLock) {
+                System.arraycopy(fullScalarOut, 0, uiStageScalarOut, 0, 16)
+                System.arraycopy(fullLongOut, 0, uiStageLongOut, 0, 12)
+                System.arraycopy(fullSymDoubleOut, 0, uiStageSymDoubleOut, 0, N * 30)
+                System.arraycopy(fullSymIntOut, 0, uiStageSymIntOut, 0, N * 10)
+                System.arraycopy(fullSymLongOut, 0, uiStageSymLongOut, 0, N * 4)
+                System.arraycopy(bestBidPrice, 0, uiStageBestBid, 0, N)
+                System.arraycopy(bestAskPrice, 0, uiStageBestAsk, 0, N)
+                System.arraycopy(latestMidPrices, 0, uiStageLatestMid, 0, N)
+                System.arraycopy(mexcBookValid, 0, uiStageMexcValid, 0, N)
+                System.arraycopy(mexcBookTsMs, 0, uiStageMexcTs, 0, N)
+                System.arraycopy(fairExitPrice, 0, uiStageFairExit, 0, N)
+                System.arraycopy(shadowLastBidPx, 0, uiStageShadowBid, 0, N)
+                System.arraycopy(shadowLastAskPx, 0, uiStageShadowAsk, 0, N)
+                System.arraycopy(shadowLastQty, 0, uiStageShadowQty, 0, N)
+                System.arraycopy(shadowLastInvQty, 0, uiStageShadowInv, 0, N)
+                System.arraycopy(lastDynamicMinSpreadBps, 0, uiStageDynMinSpread, 0, N)
+                System.arraycopy(lastEffectiveLeadFloorBps, 0, uiStageEffLeadFloor, 0, N)
+                System.arraycopy(lastClampedKellyNotional, 0, uiStageClampedKelly, 0, N)
+                System.arraycopy(lastVpinProxy, 0, uiStageVpinProxy, 0, N)
+                System.arraycopy(lastPhiOu, 0, uiStagePhiOu, 0, N)
+                System.arraycopy(lastEntryRegimeCode, 0, uiStageEntryRegime, 0, N)
+                System.arraycopy(lastOrderflowEntropy, 0, uiStageFlowEntropy, 0, N)
+                System.arraycopy(lastRejectCode, 0, uiStageRejectCode, 0, N)
+                System.arraycopy(lastRejectVal1, 0, uiStageRejectVal1, 0, N)
+                System.arraycopy(lastRejectVal2, 0, uiStageRejectVal2, 0, N)
+                System.arraycopy(lastRejectReason, 0, uiStageRejectReason, 0, N)
+                System.arraycopy(staleReason, 0, uiStageStaleReason, 0, N)
+                System.arraycopy(binanceMicroPrice, 0, uiStageBinMicro, 0, N)
+                for (i in 0 until N) {
+                    uiStageBinFresh[i] = isBinanceFresh(i, nowMs)
+                    if (!hasFullNative) {
+                        uiStageStoikovMicro[i] = stoikovBank.microPrice[i]
+                        uiStageStoikovSpread[i] = stoikovBank.spread[i]
+                        uiStageOfiEma[i] = ofiBank.ofiEma[i]
+                        uiStageSpoofScore[i] = ofiBank.spoofScore[i]
+                        uiStageSpoofBlocked[i] = ofiBank.spoofBlocked[i]
+                        uiStageHawkesBuy[i] = hawkesBank.getLambdaBuy(i, nowMs)
+                        uiStageHawkesSell[i] = hawkesBank.getLambdaSell(i, nowMs)
+                        uiStageHawkesH[i] = hawkesBank.getHRatio(i, nowMs)
+                        uiStageHawkesTot[i] = hawkesBank.getTotalIntensity(i, nowMs)
+                        uiStageKalmanFair[i] = kalmanBank.getFairPrice(i)
+                        uiStageKalmanVel[i] = kalmanBank.velocity[i]
+                        uiStageKalmanVelZ[i] = kalmanBank.getVelocityZScore(i)
+                        uiStageBasisDelta[i] = basisBank.getBasisDelta(i)
+                        uiStageAtr1m[i] = barBank.getAtr1m(i)
+                        uiStageRhoSigma[i] = adaptiveBank.rhoSigma[i]
+                        uiStageRegimeScore[i] = adaptiveBank.regimeScore[i]
+                        uiStageOfiGate[i] = adaptiveBank.ofiGate[i]
+                        uiStageHawkesGate[i] = adaptiveBank.hawkesGate[i]
+                        uiStageAdvCancelBps[i] = adaptiveBank.adverseCancelBps[i]
+                        uiStageQuoteTtlMs[i] = adaptiveBank.quoteTtlMs[i]
+                        uiStageHBuy[i] = adaptiveBank.hBuy[i]
+                        uiStageHBuyCancel[i] = adaptiveBank.hBuyCancelGate[i]
+                        uiStageMacroRegime[i] = barBank.regime[i]
+                        uiStageTrendElast[i] = barBank.trendElasticity[i]
+                        uiStageBbWidth[i] = barBank.bbWidth[i].takeIf { it > 0.0 }
+                        uiStageSqueezeInt[i] = lastSqueezeIntensity[i]
+                        uiStageSqueezeAct[i] = lastSqueezeActive[i]
+                        uiStageSectorScore[i] = sectorEngine.sectorScore[i]
+                        uiStageNetFlow[i] = sectorEngine.netFlow[i]
+                        uiStageSectorRank[i] = sectorEngine.sectorRank[i]
+                        uiStageQuarantined[i] = sectorEngine.isQuarantined(i, nowMs)
+                        uiStageQuarRem[i] = sectorEngine.getQuarantineRemainingSec(i, nowMs)
+                        uiStageDecayedAdvPct[i] = sectorEngine.computeAdverseProb(i) * 100.0
+                        uiStageContScore[i] = lastContinuumScore[i]
+                        uiStageContThresh[i] = lastContinuumThreshold[i]
+                    }
                 }
             }
             val binBtcBinLog = if (!hasFullNative) kalmanBank.lastObsLogPrice[N + SovereignConfig.BTC_INDEX] else 0.0
@@ -3861,64 +4186,66 @@ class FastBrainActor(
                         balanceConservationErrorUsdt = conservationErrNow,
                         accountingInvariantOk = accountingOkNow,
                     )
-                    emitUiSnapshotFromStagedBuffers(
-                        nowMs = nowMs,
-                        metrics = metrics,
-                        diag = diag,
-                        supParams = supParams,
-                        pl = pl,
-                        dual = dualCopy,
-                        nextStepTarget = nextStepTarget,
-                        nextLockVal = nextLockVal,
-                        genesisRemSec = genesisRemSec,
-                        hasFullNative = hasFullNative,
-                        nonFullShadowSnap = nonFullShadowSnap,
-                        verticalPrimary = verticalPrimary,
-                        shadowEnabledNow = shadowEnabledNow,
-                        shadowAvailableNow = shadowAvailableNow,
-                        activeOrdersCopy = activeOrdersCopy,
-                        positionsCopy = positionsCopy,
-                        cs = cs,
-                        eventsCopy = eventsCopy,
-                        execsCopy = execsCopy,
-                        initCap = initCap,
-                        cbTriggered = cbTriggered,
-                        globalStopShield = globalStopShield,
-                        activeSlotSymbols = activeSlotSymbols,
-                        maxSlotsNow = maxSlotsNow,
-                        haltedNow = haltedNow,
-                        forceTradeNow = forceTradeNow,
-                        paperTradingNow = paperTradingNow,
-                        hasCredsNow = hasCredsNow,
-                        harvestNow = harvestNow,
-                        sessionPeakNow = sessionPeakNow,
-                        sessionDayNow = sessionDayNow,
-                        sessionTradesNow = sessionTradesNow,
-                        marketBreadthNow = marketBreadthNow,
-                        riskOffNow = riskOffNow,
-                        nextSupInSec = nextSupInSec,
-                        brainPersistedNow = brainPersistedNow,
-                        mexcConnNow = mexcConnNow,
-                        binConnNow = binConnNow,
-                        hotTicksNow = hotTicksNow,
-                        mexcMsgsNow = mexcMsgsNow,
-                        binMsgsNow = binMsgsNow,
-                        crossedNow = crossedNow,
-                        jitterNow = jitterNow,
-                        srvOffsetNow = srvOffsetNow,
-                        rateDepthNow = rateDepthNow,
-                        waveWinsNow = waveWinsNow,
-                        waveLossesNow = waveLossesNow,
-                        maxWaveCapNow = maxWaveCapNow,
-                        lastRotTagNow = lastRotTagNow,
-                        cappedKellyFracNow = cappedKellyFracNow,
-                        meanTickUsNow = meanTickUsNow,
-                        p99TickUsNow = p99TickUsNow,
-                        snapshotUsNow = snapshotUsNow,
-                        stageStatsCopy = stageStatsCopy,
-                        binBtcBinLog = binBtcBinLog,
-                        binBtcMexcLog = binBtcMexcLog,
-                    )
+                    synchronized(uiProjectionLock) {
+                        emitUiSnapshotFromStagedBuffers(
+                            nowMs = nowMs,
+                            metrics = metrics,
+                            diag = diag,
+                            supParams = supParams,
+                            pl = pl,
+                            dual = dualCopy,
+                            nextStepTarget = nextStepTarget,
+                            nextLockVal = nextLockVal,
+                            genesisRemSec = genesisRemSec,
+                            hasFullNative = hasFullNative,
+                            nonFullShadowSnap = nonFullShadowSnap,
+                            verticalPrimary = verticalPrimary,
+                            shadowEnabledNow = shadowEnabledNow,
+                            shadowAvailableNow = shadowAvailableNow,
+                            activeOrdersCopy = activeOrdersCopy,
+                            positionsCopy = positionsCopy,
+                            cs = cs,
+                            eventsCopy = eventsCopy,
+                            execsCopy = execsCopy,
+                            initCap = initCap,
+                            cbTriggered = cbTriggered,
+                            globalStopShield = globalStopShield,
+                            activeSlotSymbols = activeSlotSymbols,
+                            maxSlotsNow = maxSlotsNow,
+                            haltedNow = haltedNow,
+                            forceTradeNow = forceTradeNow,
+                            paperTradingNow = paperTradingNow,
+                            hasCredsNow = hasCredsNow,
+                            harvestNow = harvestNow,
+                            sessionPeakNow = sessionPeakNow,
+                            sessionDayNow = sessionDayNow,
+                            sessionTradesNow = sessionTradesNow,
+                            marketBreadthNow = marketBreadthNow,
+                            riskOffNow = riskOffNow,
+                            nextSupInSec = nextSupInSec,
+                            brainPersistedNow = brainPersistedNow,
+                            mexcConnNow = mexcConnNow,
+                            binConnNow = binConnNow,
+                            hotTicksNow = hotTicksNow,
+                            mexcMsgsNow = mexcMsgsNow,
+                            binMsgsNow = binMsgsNow,
+                            crossedNow = crossedNow,
+                            jitterNow = jitterNow,
+                            srvOffsetNow = srvOffsetNow,
+                            rateDepthNow = rateDepthNow,
+                            waveWinsNow = waveWinsNow,
+                            waveLossesNow = waveLossesNow,
+                            maxWaveCapNow = maxWaveCapNow,
+                            lastRotTagNow = lastRotTagNow,
+                            cappedKellyFracNow = cappedKellyFracNow,
+                            meanTickUsNow = meanTickUsNow,
+                            p99TickUsNow = p99TickUsNow,
+                            snapshotUsNow = snapshotUsNow,
+                            stageStatsCopy = stageStatsCopy,
+                            binBtcBinLog = binBtcBinLog,
+                            binBtcMexcLog = binBtcMexcLog,
+                        )
+                    }
                 } finally {
                     if (asyncUiProjection) {
                         uiProjInFlight.set(false)
@@ -4737,16 +5064,175 @@ class FastBrainActor(
         return quotes
     }
 
+    private val immediateUiRunnable = Runnable {
+        try {
+            val posList: List<PositionUiSnapshot>
+            val quotesList: List<RestingQuoteUiSnapshot>
+            val activeSlots: Int
+            val isConnected: Boolean
+            synchronized(uiProjectionLock) {
+                val nowMs = immNowMs
+                isConnected = immConnected
+                activeSlots = immActiveSlotsCount
+                if (immPositionsCount == 0) {
+                    posList = emptyList()
+                } else {
+                    val outP = ArrayList<PositionUiSnapshot>(immPositionsCount)
+                    for (k in 0 until immPositionsCount) {
+                        val p = immPositionsBuf[k] ?: continue
+                        val i = SovereignConfig.symbolIndexOf(p.symbol)
+                        val mark = if (i >= 0 && immMidBuf[i] > 0.0) immMidBuf[i] else p.avgEntryPrice
+                        val valUsdt = p.quantity * mark
+                        val upnl = valUsdt - p.totalCostUsdt
+                        val upnlPct = if (p.totalCostUsdt > 0.0) (upnl / p.totalCostUsdt) * 100.0 else 0.0
+                        outP.add(
+                            PositionUiSnapshot(
+                                symbol = p.symbol,
+                                baseAsset = p.baseAsset,
+                                quantity = p.quantity,
+                                avgEntryPrice = p.avgEntryPrice,
+                                currentPrice = mark,
+                                marketValueUsdt = valUsdt,
+                                unrealizedPnlUsdt = upnl,
+                                unrealizedPnlPct = upnlPct,
+                                exitStageLabel = p.exitStageLabel ?: "Time-Decay",
+                                breakevenLocked = p.breakevenLocked,
+                                waveHighProfitFloorPct = p.waveHighProfitFloorRatio?.times(100.0),
+                                holdDurationSec = max(0L, (nowMs - p.openedAtMs) / 1_000L),
+                            )
+                        )
+                    }
+                    posList = outP
+                }
+                val outQ = ArrayList<RestingQuoteUiSnapshot>(immOrdersCount + 2)
+                var seenBuyMask = 0
+                var seenSellMask = 0
+                for (k in 0 until immOrdersCount) {
+                    val ord = immOrdersBuf[k] ?: continue
+                    val idx = SovereignConfig.symbolIndexOf(ord.symbol)
+                    val baseAsset = if (idx >= 0) SovereignConfig.ASSET_DISPLAY_NAMES[idx] else ord.symbol.removeSuffix("/USDT")
+                    if (idx >= 0) {
+                        if (ord.side == OrderSide.BUY) seenBuyMask = seenBuyMask or (1 shl idx)
+                        else seenSellMask = seenSellMask or (1 shl idx)
+                    }
+                    outQ.add(
+                        RestingQuoteUiSnapshot(
+                            symbol = ord.symbol,
+                            baseAsset = baseAsset,
+                            side = ord.side.name,
+                            price = ord.orderPrice,
+                            amount = ord.amount,
+                            notionalUsdt = ord.orderPrice * ord.amount,
+                            qAhead = ord.qAhead,
+                            fillProbability = ord.fillProbability,
+                            state = ord.state.name,
+                            reason = ord.reason,
+                            source = "MAKER_EXECUTOR",
+                        )
+                    )
+                }
+                if (immUseNative) {
+                    for (i in 0 until N) {
+                        val sym = SovereignConfig.TRADING_PAIRS[i]
+                        val bidPx = immShadowBid[i]
+                        if (bidPx > 0.0 && (seenBuyMask and (1 shl i)) == 0) {
+                            val amt = immShadowQty[i]
+                            outQ.add(
+                                RestingQuoteUiSnapshot(
+                                    symbol = sym,
+                                    baseAsset = SovereignConfig.ASSET_DISPLAY_NAMES[i],
+                                    side = OrderSide.BUY.name,
+                                    price = bidPx,
+                                    amount = amt,
+                                    notionalUsdt = bidPx * amt,
+                                    state = NativeKernelBridge.orderStateName(NativeKernelBridge.ORDER_OPEN),
+                                    reason = "C++_MATRIX_BID",
+                                    source = "C++_MATRIX",
+                                )
+                            )
+                        }
+                        val askPx = immShadowAsk[i]
+                        val invQty = immShadowInv[i]
+                        if (askPx > 0.0 && (seenSellMask and (1 shl i)) == 0 && invQty > 0.0) {
+                            outQ.add(
+                                RestingQuoteUiSnapshot(
+                                    symbol = sym,
+                                    baseAsset = SovereignConfig.ASSET_DISPLAY_NAMES[i],
+                                    side = OrderSide.SELL.name,
+                                    price = askPx,
+                                    amount = invQty,
+                                    notionalUsdt = askPx * invQty,
+                                    state = NativeKernelBridge.orderStateName(NativeKernelBridge.ORDER_OPEN),
+                                    reason = "C++_MATRIX_ASK",
+                                    source = "C++_MATRIX",
+                                )
+                            )
+                        }
+                    }
+                }
+                quotesList = outQ
+            }
+            val current = _dataStateFlow.value
+            _dataStateFlow.value = current.copy(
+                connected = isConnected,
+                activeSlotCount = max(activeSlots, quotesList.count { it.side == "BUY" }),
+                positions = posList,
+                restingQuotes = quotesList,
+            )
+        } finally {
+            immediateUiInFlight.set(false)
+        }
+    }
+
     private fun emitImmediateQuotesAndPositions(nowMs: Long) {
-        val posUiList = buildPositionUiList(nowMs)
-        val quotesList = buildRestingQuoteUiList(hasFullNative = false)
-        val current = _dataStateFlow.value
-        _dataStateFlow.value = current.copy(
-            connected = mexcConnected || hotTickCount > 0L,
-            activeSlotCount = max(makerExecutor.getActiveSlotSymbolsCount(), quotesList.count { it.side == "BUY" }),
-            positions = posUiList,
-            restingQuotes = quotesList,
-        )
+        if (!connectNetwork) {
+            val posUiList = buildPositionUiList(nowMs)
+            val quotesList = buildRestingQuoteUiList(hasFullNative = false)
+            val current = _dataStateFlow.value
+            _dataStateFlow.value = current.copy(
+                connected = mexcConnected || hotTickCount > 0L,
+                activeSlotCount = max(makerExecutor.getActiveSlotSymbolsCount(), quotesList.count { it.side == "BUY" }),
+                positions = posUiList,
+                restingQuotes = quotesList,
+            )
+            return
+        }
+        snapshotDirty = true
+        if (!immediateUiInFlight.compareAndSet(false, true)) return
+        var dispatched = false
+        try {
+            synchronized(uiProjectionLock) {
+                immNowMs = nowMs
+                immConnected = mexcConnected || hotTickCount > 0L
+                immActiveSlotsCount = makerExecutor.getActiveSlotSymbolsCount()
+                immUseNative = useNativeVerticalPrimary
+                var pCnt = 0
+                for (p in makerExecutor.getPositionsCollection()) {
+                    if (pCnt < immPositionsBuf.size) immPositionsBuf[pCnt++] = p
+                }
+                immPositionsCount = pCnt
+                var oCnt = 0
+                for (i in 0 until N) {
+                    val sym = SovereignConfig.TRADING_PAIRS[i]
+                    makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.BUY)?.let {
+                        if (oCnt < immOrdersBuf.size) immOrdersBuf[oCnt++] = it
+                    }
+                    makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.SELL)?.let {
+                        if (oCnt < immOrdersBuf.size) immOrdersBuf[oCnt++] = it
+                    }
+                }
+                immOrdersCount = oCnt
+                System.arraycopy(latestMidPrices, 0, immMidBuf, 0, N)
+                System.arraycopy(shadowLastBidPx, 0, immShadowBid, 0, N)
+                System.arraycopy(shadowLastAskPx, 0, immShadowAsk, 0, N)
+                System.arraycopy(shadowLastQty, 0, immShadowQty, 0, N)
+                System.arraycopy(shadowLastInvQty, 0, immShadowInv, 0, N)
+            }
+            uiProjectionExecutor.execute(immediateUiRunnable)
+            dispatched = true
+        } finally {
+            if (!dispatched) immediateUiInFlight.set(false)
+        }
     }
 
     private fun formatRejectReasonFromStaged(idx: Int): String? {

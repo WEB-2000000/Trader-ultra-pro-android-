@@ -28,7 +28,8 @@ inline constexpr double CIRCUIT_BREAKER_DD_RATIO = 0.03;
 
 inline constexpr int64_t EPOCH_NS = 250'000'000LL;            // 250 ms ZOH snapshot slice
 inline constexpr int64_t PULSE_HORIZON_NS = 3'500'000'000LL;   // 3.5s delayed markout horizon
-inline constexpr int64_t REPRICE_HYST_NS = 1'500'000'000LL;    // 1.5s downward reprice hysteresis
+inline constexpr int64_t REPRICE_HYST_NS = 250'000'000LL;      // 250 ms downward reprice hysteresis
+inline constexpr int64_t TOXIC_DELAY_REQUOTE_NS = 500'000'000LL; // 500 ms delay & re-quote vs hard VPIN veto
 inline constexpr int64_t MIN_TOXIC_CANCEL_HOLD_NS = 1'200'000'000LL; // 1.2s min bid hold vs transient trend veto
 inline constexpr int64_t MIN_HOLD_EXIT_NS = 3'500'000'000LL;   // 3.5s anti-whipsaw min hold
 inline constexpr double EXIT_FEE_GUARD_RATIO = 2.5e-4;         // +2.5 bps maker floor guard
@@ -233,6 +234,8 @@ struct alignas(64) KernelState {
     alignas(64) double micro_bn_px[N_PAD]{};
     alignas(64) int64_t last_exit_ns[N_PAD]{};
     alignas(64) int64_t sym_loss_cooldown_until_ns[N_PAD]{};
+    alignas(64) int64_t toxic_veto_until_ns[N_PAD]{};
+    alignas(64) int64_t toxic_delay_start_ns[N_PAD]{};
     alignas(64) int32_t sym_loss_streak[N_PAD]{};
     alignas(64) int32_t reject_code[N_PAD]{};
 
@@ -359,6 +362,7 @@ struct alignas(64) KernelState {
     // --- Telemetry & Accounting Summaries ---
     float h_flow_global = 0.5f;
     float last_snap_us = 0.0f;
+    float feed_jitter_s = 0.0f;
     uint64_t total_ticks = 0ULL;
     uint64_t total_orders_placed = 0ULL;
     uint64_t total_orders_filled = 0ULL;

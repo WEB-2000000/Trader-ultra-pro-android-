@@ -400,6 +400,54 @@ static void test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers() {
     std::printf("[PASS] Single-Pass Parser, BBO Benign Quoting, 1.2s Toxic Hold & Post-Evict Nonce Adoption\n");
 }
 
+static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
+    UnifiedKernel k(10.0);
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+    }
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.set_engine_flags(false, false, false, false);
+
+    // 1. Force AVALANCHE with 197ms jitter, then restore jitter < 50ms & calm entropy -> must auto-recover
+    k.mutable_state().regime[0] = REGIME_TOXIC_AVALANCHE;
+    k.mutable_state().feed_jitter_s = 0.020f;
+    k.mutable_state().h_flow_global = 0.85f;
+    k.mutable_state().vpin[0] = 0.30f;
+    k.mutable_state().ofi_norm[0] = 0.05f;
+    k.mutable_state().kf_vel_bps[0] = 0.10f;
+    k.on_binance_book(0, 65000.00, 10.0, 65000.50, 10.0, t);
+    k.on_tick(0, 64999.90, 10.0, 65000.10, 10.0, t + 1'000'000LL, false);
+    assert(k.state().regime[0] != REGIME_TOXIC_AVALANCHE);
+
+    // 2. High VPIN (0.87) with calm jitter & calm entropy -> stays out of AVALANCHE and arms 500ms Delay & Re-quote
+    k.mutable_state().vpin[0] = 0.87f;
+    k.mutable_state().feed_jitter_s = 0.015f;
+    k.mutable_state().h_flow_global = 0.85f;
+    k.mutable_state().ofi_norm[0] = 0.04f;
+    k.mutable_state().kf_vel_bps[0] = 0.05f;
+    k.mutable_state().p_hat_tox[0] = 0.50f;
+    k.mutable_state().toxic_delay_start_ns[0] = 0LL;
+    k.mutable_state().toxic_veto_until_ns[0] = 0LL;
+
+    const int64_t t_arm = t + 20'000'000LL;
+    const int32_t act_wait = k.on_tick(0, 64999.90, 10.0, 65000.10, 10.0, t_arm, false);
+    assert(k.state().regime[0] != REGIME_TOXIC_AVALANCHE);
+    assert(act_wait == ACTION_NONE);
+    assert(k.state().reject_code[0] == 10);
+    assert(k.state().toxic_veto_until_ns[0] == t_arm + TOXIC_DELAY_REQUOTE_NS);
+
+    // After > 500ms with calm jitter/entropy/flow, Delay & Re-quote clears and approves defensive maker quote
+    k.mutable_state().vpin[0] = 0.61f; // Elevated above 0.60 gate but calm flow -> eligible on 500ms re-eval
+    k.mutable_state().p_hat_tox[0] = 0.45f;
+    k.mutable_state().ofi_norm[0] = 0.05f;
+    k.mutable_state().kf_vel_bps[0] = 0.10f;
+    k.on_binance_book(0, 65000.00, 10.0, 65000.50, 10.0, t_arm + 550'000'000LL);
+    const int32_t act_requote = k.on_tick(0, 64999.90, 10.0, 65000.10, 10.0, t_arm + 555'000'000LL, false);
+    assert(act_requote == ACTION_PLACE_MAKER_BUY);
+    assert(k.state().toxic_delay_start_ns[0] == 0LL);
+    std::printf("[PASS] Auto AVALANCHE Recovery & 500ms TOXIC_VETO Delay & Re-quote FSM\n");
+}
+
 int main() {
     test_rg1_own_order_strip_and_crossed_book();
     test_bierman_udut_positivity_under_extreme_r_eff();
@@ -411,6 +459,7 @@ int main() {
     test_parser_nan_inf_and_decimal_overflow_shield();
     test_ghost_order_nonce_fsm_and_partial_fill_conservation();
     test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers();
+    test_avalanche_auto_recovery_and_toxic_delay_requote();
     std::printf("ALL SOVEREIGN C++20 KERNEL AUDIT TESTS PASSED.\n");
     return 0;
 }
