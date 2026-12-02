@@ -1,6 +1,7 @@
 package com.sovereign.protocol.execution
 
 import com.sovereign.protocol.config.SovereignConfig
+import com.sovereign.protocol.config.SovereignTelemetryConfig
 import com.sovereign.protocol.core.ExecutionLogRingBuffer
 import com.sovereign.protocol.core.MathUtils.EPS
 import com.sovereign.protocol.core.MathUtils.TickRoundMode
@@ -741,6 +742,8 @@ class MakerExecutor(
     private val postExitPnlRatio = DoubleArray(SovereignConfig.PAIR_COUNT)
     private val symbolLossPenalties = HashMap<String, SymbolLossPenalty>(16)
     private val rulesBySymbol = HashMap<String, SymbolRules>(16)
+    private val lastBestBidBySymbol = HashMap<String, Double>(16)
+    private val lastBestAskBySymbol = HashMap<String, Double>(16)
     private val positions = HashMap<String, ExitPositionState>(8)
     private val flatPositions = ArrayList<ExitPositionState>(8)
     private val flatPosSymIdx = IntArray(16)
@@ -1653,8 +1656,14 @@ class MakerExecutor(
         signalScore: Double = 0.0,
         initialCancelAheadRatePerSec: Double = 0.0,
         overrideNonce: Long? = null,
+        liveBestBid: Double = bestBid,
+        liveBestAsk: Double = bestAsk,
     ): RestingOrder? {
         rulesBySymbol[symbol] = rules
+        val effBestBid = if (liveBestBid.isFinite() && liveBestBid > 0.0) liveBestBid else bestBid
+        val effBestAsk = if (liveBestAsk.isFinite() && liveBestAsk > 0.0) liveBestAsk else bestAsk
+        if (effBestBid.isFinite() && effBestBid > 0.0) lastBestBidBySymbol[symbol] = effBestBid
+        if (effBestAsk.isFinite() && effBestAsk > 0.0) lastBestAskBySymbol[symbol] = effBestAsk
         if (hBuy.isFinite() && hBuy >= hBuyCancelGate) return null
         if (reconciling || circuitBreakerTriggered || isInCancelBackoff(symbol, nowMs)) {
             return null
@@ -1714,13 +1723,18 @@ class MakerExecutor(
 
         if (existingPos == null && getActiveSlotSymbolsCount() >= maxConcurrentPositions) return null
 
-        if (!bestBid.isFinite() || !bestAsk.isFinite() || bestBid <= 0.0 || bestAsk <= bestBid) return null
+        val isTier1 = (symbol == SovereignConfig.TRADING_PAIRS[SovereignConfig.BTC_INDEX] ||
+            symbol == SovereignConfig.TRADING_PAIRS[SovereignConfig.ETH_INDEX])
+        val isLockedTier1 = isTier1 && bestAsk >= bestBid && abs(bestAsk - bestBid) <= 1e-12
+        if (!bestBid.isFinite() || !bestAsk.isFinite() || bestBid <= 0.0 ||
+            (!isLockedTier1 && bestAsk <= bestBid) || bestAsk < bestBid
+        ) return null
         if (!notionalUsdt.isFinite() || notionalUsdt <= 0.0 || !rules.tickSize.isFinite() || rules.tickSize <= 0.0 || !rules.stepSize.isFinite() || rules.stepSize <= 0.0) {
             return null
         }
-        // Invariant 3: Strict bestBid discipline (allowTickImprove = false)
+        // Invariant 3: Strict bestBid discipline (allowTickImprove = false; permits Tier-1 locked 0.00 bps)
         val orderPrice = MakerPricing.computeMakerBuyPrice(bestBid, bestAsk, rules.tickSize)
-        if (!orderPrice.isFinite() || orderPrice <= 0.0 || orderPrice >= bestAsk) return null
+        if (!orderPrice.isFinite() || orderPrice <= 0.0 || (!isLockedTier1 && orderPrice >= bestAsk) || orderPrice > bestAsk) return null
 
         var amount = roundToStep(notionalUsdt / orderPrice, rules.stepSize)
         var actualNotional = amount * orderPrice
@@ -1769,6 +1783,8 @@ class MakerExecutor(
             quoteTtlMs = quoteTtlMs,
             reason = reason,
             sigmaFastRatio = sigmaFastRatio,
+            currentBestPrice = effBestBid,
+            tickSize = rules.tickSize,
         )
 
         val order = RestingOrder(
@@ -1779,7 +1795,7 @@ class MakerExecutor(
             squeezePreArmed = squeezePreArmed,
             quoteTtlMs = quoteTtlMs,
             entryMode = EntryRegimeMode.CONTINUUM,
-            slPct = if (slPct.isFinite() && slPct > 0.0) slPct else 0.0024,
+            slPct = if (slPct.isFinite() && slPct > 0.0) min(slPct, SovereignTelemetryConfig.MAX_STOP_LOSS_RATIO) else 0.0024,
             entryAtrBps = if (entryAtrBps.isFinite() && entryAtrBps > 0.0) entryAtrBps else 2.0,
             signalScore = if (signalScore.isFinite()) signalScore else 0.0,
             midPriceAtPlacement = 0.5 * (bestBid + bestAsk),
@@ -1853,6 +1869,8 @@ class MakerExecutor(
         overrideNonce: Long? = null,
     ): RestingOrder? {
         rulesBySymbol[symbol] = rules
+        if (bestBid.isFinite() && bestBid > 0.0) lastBestBidBySymbol[symbol] = bestBid
+        if (bestAsk.isFinite() && bestAsk > 0.0) lastBestAskBySymbol[symbol] = bestAsk
         if (!bestBid.isFinite() || !bestAsk.isFinite() || bestBid <= 0.0 || bestAsk <= bestBid) return null
         val pos = positions[symbol] ?: return null
         if (!pos.quantity.isFinite() || pos.quantity <= 0.0) return null
@@ -2019,6 +2037,8 @@ class MakerExecutor(
             quoteTtlMs = quoteTtlMs,
             reason = reason,
             isExitOrder = true,
+            currentBestPrice = bestAsk,
+            tickSize = rules.tickSize,
         )
         val order = RestingOrder(
             tracked = tracked,
@@ -2427,11 +2447,15 @@ class MakerExecutor(
         if (rulesBySymbol[symbol] !== rules) {
             rulesBySymbol[symbol] = rules
         }
+        val bestBid = bidPrices[0]
+        val bestAsk = askPrices[0]
+        if (bestBid.isFinite() && bestBid > 0.0) lastBestBidBySymbol[symbol] = bestBid
+        if (bestAsk.isFinite() && bestAsk > 0.0) lastBestAskBySymbol[symbol] = bestAsk
         val ids = activeOrderIdsBySymbol[symbol] ?: return
         if (ids.isEmpty() || depthCount <= 0) return
         val tol = max(1e-9, rules.tickSize * 0.25)
-        val bestBid = bidPrices[0]
-        val bestAsk = askPrices[0]
+        val bidLimit = min(depthCount, min(bidPrices.size, bidQtys.size))
+        val askLimit = min(depthCount, min(askPrices.size, askQtys.size))
 
         var i = 0
         while (i < ids.size) {
@@ -2445,34 +2469,62 @@ class MakerExecutor(
                 i++
                 continue
             }
-            val qtyAtPrice = if (order.side == OrderSide.BUY) {
-                findBookQtyAtPrice(bidPrices, bidQtys, depthCount, order.orderPrice, rules.tickSize)
+            var levelFound = false
+            var qtyAtPrice = 0.0
+            var betterQtyAhead = 0.0
+            if (order.side == OrderSide.BUY) {
+                for (k in 0 until bidLimit) {
+                    val px = bidPrices[k]
+                    val q = max(0.0, bidQtys[k])
+                    if (abs(px - order.orderPrice) <= tol) {
+                        levelFound = true
+                        qtyAtPrice = q
+                    } else if (px > order.orderPrice + tol) {
+                        betterQtyAhead += q
+                    }
+                }
             } else {
-                findBookQtyAtPrice(askPrices, askQtys, depthCount, order.orderPrice, rules.tickSize)
+                for (k in 0 until askLimit) {
+                    val px = askPrices[k]
+                    val q = max(0.0, askQtys[k])
+                    if (abs(px - order.orderPrice) <= tol) {
+                        levelFound = true
+                        qtyAtPrice = q
+                    } else if (px < order.orderPrice - tol) {
+                        betterQtyAhead += q
+                    }
+                }
             }
             val isAtBbo = if (order.side == OrderSide.BUY) {
                 abs(order.orderPrice - bestBid) <= tol || order.orderPrice > bestBid
             } else {
                 abs(order.orderPrice - bestAsk) <= tol || order.orderPrice < bestAsk
             }
-            if (order.side == OrderSide.SELL &&
-                !isAtBbo &&
-                qtyAtPrice == 0.0 &&
-                order.tracked.prevBookQtyAtPrice == 0.0 &&
-                order.tracked.qAhead == 0.0 &&
-                order.tracked.pendingTradeVol <= 0.0
-            ) {
-                i++
-                continue
+            val ticksBehindTouch = if (!isAtBbo && rules.tickSize > 0.0) {
+                val dist = if (order.side == OrderSide.BUY) bestBid - order.orderPrice else order.orderPrice - bestAsk
+                if (dist > tol) max(1.0, dist / rules.tickSize) else 0.0
+            } else {
+                0.0
             }
             if (abs(qtyAtPrice - order.tracked.prevBookQtyAtPrice) <= 1e-12 &&
+                betterQtyAhead <= 1e-12 &&
+                isAtBbo &&
                 order.tracked.pendingTradeVol <= 0.0 &&
                 timestampMs - order.tracked.lastBookTsMs < 50L
             ) {
                 i++
                 continue
             }
-            val tracked = queueTracker.onBookUpdate(order.tracked, qtyAtPrice, timestampMs, quoteTtlMs, isAtBbo)
+            val tracked = queueTracker.onBookUpdate(
+                order = order.tracked,
+                bookQtyAtOrderPrice = qtyAtPrice,
+                timestampMs = timestampMs,
+                quoteTtlMs = quoteTtlMs,
+                isAtBbo = isAtBbo,
+                hasExactLevelInBook = levelFound,
+                visibleQtyAheadOfOrder = betterQtyAhead,
+                ticksBehindTouch = ticksBehindTouch,
+            )
             putOrder(order.copy(tracked = tracked))
             i++
         }
@@ -2494,6 +2546,11 @@ class MakerExecutor(
         val order = getRestingOrder(symbol) ?: return null
         if (order.state == OrderLifecycleState.PENDING_CANCEL) return null
 
+        val liveTouch = if (order.side == OrderSide.BUY) {
+            lastBestBidBySymbol[symbol] ?: order.orderPrice
+        } else {
+            lastBestAskBySymbol[symbol] ?: order.orderPrice
+        }
         val result = queueTracker.onTradeAtSymbol(
             order = order.tracked,
             tradePrice = tradePrice,
@@ -2503,6 +2560,7 @@ class MakerExecutor(
             tickSize = rules.tickSize,
             quoteTtlMs = quoteTtlMs,
             stepSize = rules.stepSize,
+            currentBestPrice = liveTouch,
         )
         val remainingAfter = max(0.0, result.order.amount - result.order.filled)
         val isDustRemainder = result.fillQty > EPS &&

@@ -75,6 +75,8 @@ public:
     void on_trade(int32_t sym, double price, double qty, bool is_buy_aggressor, bool is_binance, int64_t now_ns) noexcept;
 
     // Paper/Live reconciliation & 4-bucket accounting
+    void sync_account_balances(double free_usdt, double locked_usdt) noexcept;
+    void on_external_order_cancel(int32_t sym) noexcept;
     bool simulate_fill(int32_t sym, bool is_buy, double fill_px, double fill_qty, int64_t now_ns) noexcept;
     bool reconcile_order_state(
         int32_t sym,

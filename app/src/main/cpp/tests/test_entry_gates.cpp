@@ -101,8 +101,8 @@ static void test_dynamic_spread_gate_high_entropy_ranging() {
     assert(std::fabs(dyn_min_bps - 2.7125f) < 1e-3f);
     assert(!pass_toxic_vpin);
 
-    // Case 4: ETH 1-tick ($2000.00 / $2000.01 = 0.05 bps) still cleanly blocked even at max entropy relaxation
-    const bool pass_eth_sub_bps = evaluate_spread_entry_gate_f32(
+    // Case 4: Generic unmapped 0.05 bps stays blocked, while Tier-1 ETH (sym=1) lowers floor to 0.01 bps & allows 0.00 bps locked book if OFI/Lead clean
+    const bool pass_generic_sub_bps = evaluate_spread_entry_gate_f32(
         2000.00f,
         2000.01f,
         0.01f,
@@ -113,7 +113,55 @@ static void test_dynamic_spread_gate_high_entropy_ranging() {
         &spread_bps
     );
     assert(dyn_min_bps >= 1.16f);
-    assert(!pass_eth_sub_bps);
+    assert(!pass_generic_sub_bps);
+
+    const bool pass_eth_05bps = evaluate_spread_entry_gate_for_symbol(
+        1,
+        2000.00f,
+        2000.01f,
+        0.01f,
+        0.0f,
+        1.00f,
+        0.72f,
+        true,
+        &dyn_min_bps,
+        &spread_bps
+    );
+    assert(std::fabs(dyn_min_bps - GATE_TIER1_SPREAD_FLOOR_BPS) < 1e-5f);
+    assert(pass_eth_05bps);
+
+    // Locked Tier-1 (0.00 bps) passes when OFI & Lead are clean, blocks when dirty; Tier-2 locked always blocks
+    assert(evaluate_spread_entry_gate_for_symbol(0, 65000.00f, 65000.00f, 0.01f, 0.20f, 0.90f, 0.80f, true, &dyn_min_bps, &spread_bps));
+    assert(!evaluate_spread_entry_gate_for_symbol(0, 65000.00f, 65000.00f, 0.01f, 0.20f, 0.90f, 0.80f, false, &dyn_min_bps, &spread_bps));
+    assert(!evaluate_spread_entry_gate_for_symbol(2, 160.00f, 160.00f, 0.01f, 0.20f, 0.90f, 0.80f, true, &dyn_min_bps, &spread_bps));
+
+    // XRP equality fix: exact boundary spread == floor and floor - 0.00005 bps PASS; floor - 0.0005 bps BLOCKS
+    const float eq_dyn = compute_dynamic_min_spread_bps_f32(0.0001f, 0.5500f, 0.20f, 1.00f, 0.85f, GATE_BASE_AS_BPS, GATE_VPIN_SLOPE_BPS, 3);
+    assert(eq_dyn <= 3.00f + 1e-5f);
+    const float exact_ask = 0.5500f * (1.0f + eq_dyn * 1e-4f);
+    assert(evaluate_spread_entry_gate_for_symbol(3, 0.5500f, exact_ask, 0.0001f, 0.20f, 1.00f, 0.85f, true));
+
+    // Tier-2 AVAX (sym=5) high-tick/high-VPIN floor is strictly clamped <= 3.00 bps (never explodes to 15.43 bps)
+    const float avax_high_vpin_floor = compute_dynamic_min_spread_bps_f32(0.01f, 20.00f, 0.95f, 0.10f, 0.995f, GATE_BASE_AS_BPS, GATE_VPIN_SLOPE_BPS, 5);
+    assert(avax_high_vpin_floor <= 3.00f + 1e-5f);
+
+    // BTC 1-tick ($66,000.00 / $66,000.01 -> ~0.001515 bps): double subtraction prevents float32 cancellation and passes
+    const bool pass_btc_1tick = evaluate_spread_entry_gate_for_symbol(
+        0, 66000.00, 66000.01, 0.01, 0.20f, 0.90f, 0.80f, true, &dyn_min_bps, &spread_bps
+    );
+    assert(pass_btc_1tick);
+    assert(spread_bps >= GATE_TIER1_SPREAD_FLOOR_BPS);
+    assert(std::fabs(dyn_min_bps - GATE_TIER1_SPREAD_FLOOR_BPS) < 1e-5f);
+
+    // AVAX ($6.4880 / $6.4890 -> ~1.54 bps) & exact boundary equality pass
+    const bool pass_avax_154 = evaluate_spread_entry_gate_for_symbol(
+        5, 6.4880, 6.4890, 0.001, 0.25f, 1.00f, 0.85f, true, &dyn_min_bps, &spread_bps
+    );
+    assert(pass_avax_154);
+    assert(dyn_min_bps <= GATE_TIER2_SPREAD_FLOOR_MAX_BPS + 1e-5f);
+    assert(std::fabs(spread_bps - 1.54119f) < 0.01f);
+    const double avax_eq_ask = 6.4880 * (1.0 + static_cast<double>(dyn_min_bps) * 1e-4);
+    assert(evaluate_spread_entry_gate_for_symbol(5, 6.4880, avax_eq_ask, 0.001, 0.25f, 1.00f, 0.85f, true));
 
     // Case 5: ADA 1-tick ($0.1453 / $0.1454 = 6.88 bps) exceeds tick_bps floor and passes
     const bool pass_ada_1tick = evaluate_spread_entry_gate_f32(
@@ -163,33 +211,35 @@ static void test_regime_aware_lead_drift_gate() {
 }
 
 static void test_kelly_cap_and_min_notional_invariant() {
-    // 1. Strict Kelly cap f_kelly <= 0.50 * p_bayes
+    // 1. Quarter-Kelly shrinkage (0.25 * raw_kelly) and strict cap <= 0.50 * p_bayes
     for (int pi = 0; pi <= 20; ++pi) {
         const float p_bayes = static_cast<float>(pi) * 0.05f;
         for (int ri = 0; ri <= 20; ++ri) {
             const float raw_kelly = static_cast<float>(ri) * 0.08f;
             const float capped = compute_capped_kelly_fraction_f32(raw_kelly, p_bayes);
+            assert(capped <= 0.25f * raw_kelly + 1e-6f);
             assert(capped <= 0.50f * p_bayes + 1e-6f);
             assert(capped >= 0.0f);
         }
     }
 
     // 2. maxSlots = 1 strictly below $11.40, 2 at >= $11.40
-    assert(compute_max_slots_for_equity(5.05) == 1);
+    assert(compute_max_slots_for_equity(5.01) == 1);
     assert(compute_max_slots_for_equity(10.00) == 1);
     assert(compute_max_slots_for_equity(11.3999) == 1);
     assert(compute_max_slots_for_equity(11.40) == 2);
 
-    // 3. Equity < 5.05 returns 0.0 (never places sub-$5.00 order)
-    assert(compute_clamped_kelly_notional(5.04, 0.25f, 0.60f, 0.95f, 5.04, 5.00, 0.01, 100.0) == 0.0);
-    assert(compute_clamped_kelly_notional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 100.0) == 0.0);
+    // 3. ADA Guard: $0.05 cushion reduction lets $5.01 pass while $4.99 returns 0.0; hardcoded slot target is $5.05
+    assert(compute_clamped_kelly_notional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 0.40) == 0.0);
+    const double ada_501 = compute_clamped_kelly_notional(5.01, 0.25f, 0.60f, 0.95f, 5.01, 5.00, 0.01, 0.501);
+    assert(ada_501 >= 5.00 - 1e-9 && ada_501 <= 5.01 + 1e-9);
 
-    // 4. Micro account ($10 equity) with fractional Kelly throttled down to 0.25 -> $2.50 maps up to >= $5.00
-    const double sol_micro = compute_clamped_kelly_notional(10.00, 0.25f, 0.50f, 0.95f, 10.00, 5.00, 0.01, 182.45);
-    assert(sol_micro >= 5.00);
+    // 4. Hardcoded $5.05 slot notional at larger equity
+    const double sol_micro = compute_clamped_kelly_notional(20.00, 0.25f, 0.50f, 0.95f, 20.00, 5.00, 0.0001, 100.0);
+    assert(std::fabs(sol_micro - 5.05) < 1e-6);
 
     // 5. Exhaustive sweep asserting notional NEVER falls in (0.0, 5.00)
-    const double eq_cases[] = {0.0, 2.5, 4.99, 5.04, 5.05, 5.10, 7.50, 10.0, 11.39, 11.40, 15.0, 25.0, 60.0, 120.0};
+    const double eq_cases[] = {0.0, 2.5, 4.99, 5.00, 5.01, 5.05, 5.10, 7.50, 10.0, 11.39, 11.40, 15.0, 25.0, 60.0, 120.0};
     const double px_cases[] = {0.1453, 0.9430, 1.50, 79.00, 182.45, 2000.0};
     const double step_cases[] = {0.1, 0.01, 0.01, 0.01, 0.01, 0.0001};
     for (double eq : eq_cases) {
@@ -205,7 +255,8 @@ static void test_kelly_cap_and_min_notional_invariant() {
                         free_usdt, 5.00, step_cases[s], px_cases[s]
                     );
                     assert(n == 0.0 || n >= 5.00 - 1e-9);
-                    if (eq < 5.05) {
+                    assert(n == 0.0 || n <= 5.05 + step_cases[s] * px_cases[s] + 1e-6);
+                    if (eq < 5.00 - 1e-9) {
                         assert(n == 0.0);
                     }
                 }
@@ -213,7 +264,7 @@ static void test_kelly_cap_and_min_notional_invariant() {
         }
     }
 
-    std::printf("[PASS] Kelly Cap (<=0.50*p_bayes), maxSlots=1 <$11.40 & Zero (0.0, 5.00) Invariant\n");
+    std::printf("[PASS] Quarter-Kelly Cap, $5.01 ADA Guard, $5.05 Slot & Zero (0.0, 5.00) Invariant\n");
 }
 
 static void test_zero_heap_allocations_hot_path() {
@@ -269,22 +320,24 @@ static void test_asset_spread_and_calm_ranging_calibration() {
     float dyn_min_bps = 0.0f;
     float spread_bps = 0.0f;
 
-    // Tier-1 ETH (sym=1) with 0.06 bps spread must pass calibrated ETH floor
+    // Tier-1 ETH (sym=1) with 0.06 bps spread must pass calibrated 0.01 bps ETH floor
     compute_asset_spread_params_f32(1, GATE_BASE_AS_BPS, GATE_VPIN_SLOPE_BPS, &base_as, &vpin_slope);
-    const bool eth_ok = evaluate_spread_entry_gate_f32(
+    const bool eth_ok = evaluate_spread_entry_gate_for_symbol(
+        1,
         2000.00f,
         2000.012f, // 0.06 bps
         0.01f,
         0.25f,
         0.95f,
         0.85f,
+        true,
         &dyn_min_bps,
         &spread_bps,
         base_as,
         vpin_slope
     );
     assert(eth_ok);
-    assert(dyn_min_bps < 0.06f);
+    assert(dyn_min_bps <= 0.0101f);
 
     // Calm RANGING (-3.49 bps, NEAR/USDT) widens effective floor to -4.00 bps and passes
     float eff_floor = 0.0f;

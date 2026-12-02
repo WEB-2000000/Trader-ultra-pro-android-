@@ -29,7 +29,8 @@ constexpr int32_t HOT_OFFSET_DEAL_QTY = 304;     // 16 x double  (304..431)
 constexpr int32_t HOT_OFFSET_DEAL_BUY = 432;     // 16 x int32_t (432..495)
 constexpr int32_t HOT_OFFSET_STAGE_NS = 512;     // 5 x int64_t  (512..551)
 constexpr int32_t HOT_OFFSET_EXEC_METRICS = 560; // 3 x double   (560..583)
-constexpr int32_t HOT_MIN_BYTES = 592;
+constexpr int32_t HOT_OFFSET_EXTRA_STAGE_NS = 584; // 4 x int64_t (584..615)
+constexpr int32_t HOT_MIN_BYTES = 616;
 constexpr int32_t HOT_OFFSET_CTRL_IN = 768;      // 4 x int32 + 2 x float + 1 x uint32 (768..795)
 constexpr int32_t HOT_CTRL_MIN_BYTES = 796;
 
@@ -38,7 +39,8 @@ constexpr int32_t SNAP_OFFSET_SCALAR_L = 128;  // 12 x int64_t (128..223)
 constexpr int32_t SNAP_OFFSET_SYM_D = 224;     // N_ACTIVE * 30 x double (224..2623)
 constexpr int32_t SNAP_OFFSET_SYM_I = 2624;    // N_ACTIVE * 10 x int32_t (2624..3023)
 constexpr int32_t SNAP_OFFSET_SYM_L = 3024;    // N_ACTIVE * 4 x int64_t (3024..3343)
-constexpr int32_t SNAP_MIN_BYTES = 3456;
+constexpr int32_t SNAP_OFFSET_EVAL_LEAD = 3344; // N_ACTIVE * 2 x double (3344..3503)
+constexpr int32_t SNAP_MIN_BYTES = 3504;
 
 struct KernelHandle {
     UnifiedKernel kernel;
@@ -61,14 +63,20 @@ inline void apply_hot_ctrl_in(KernelHandle* h) noexcept {
 
     int32_t flags[4]{};
     float fvals[2]{};
+    float rls_edge = 0.0f;
+    int32_t brain_trending = 0;
     std::memcpy(flags, h->hot_ptr + HOT_OFFSET_CTRL_IN, sizeof(flags));
     std::memcpy(fvals, h->hot_ptr + HOT_OFFSET_CTRL_IN + 16, sizeof(fvals));
+    std::memcpy(&rls_edge, h->hot_ptr + HOT_OFFSET_CTRL_IN + 28, sizeof(rls_edge));
+    std::memcpy(&brain_trending, h->hot_ptr + HOT_OFFSET_CTRL_IN + 32, sizeof(brain_trending));
 
     h->kernel.set_engine_flags(flags[0] != 0, flags[1] != 0, flags[2] != 0, flags[3] != 0);
     float jitter_ms = fvals[0];
     if (!std::isfinite(jitter_ms) || jitter_ms < 0.0f) jitter_ms = 0.0f;
     if (jitter_ms > 500.0f) jitter_ms = 500.0f;
     h->kernel.mutable_state().feed_jitter_s = jitter_ms * 1e-3f;
+    h->kernel.mutable_state().rls_edge = std::isfinite(rls_edge) ? rls_edge : 0.0f;
+    h->kernel.mutable_state().brain_trending = (brain_trending != 0) ? 1 : 0;
 }
 
 inline KernelHandle* handle_struct(jlong handle) noexcept {
@@ -157,6 +165,14 @@ inline void write_hot_shared(
         valid_sym ? static_cast<double>(st.p_hat_tox[sym]) : 0.0,
     };
     std::memcpy(h->hot_ptr + HOT_OFFSET_EXEC_METRICS, exec_m, sizeof(exec_m));
+
+    const int64_t extra_ns[4] = {
+        static_cast<int64_t>(st.last_continuum_ns),
+        static_cast<int64_t>(st.last_kelly_ns),
+        static_cast<int64_t>(st.last_exit_stage_ns),
+        static_cast<int64_t>(st.last_hot_total_ns),
+    };
+    std::memcpy(h->hot_ptr + HOT_OFFSET_EXTRA_STAGE_NS, extra_ns, sizeof(extra_ns));
 }
 
 inline void write_snapshot_shared(KernelHandle* h) noexcept {
@@ -259,6 +275,13 @@ inline void write_snapshot_shared(KernelHandle* h) noexcept {
         };
         std::memcpy(dst_l + static_cast<size_t>(i) * sizeof(row_l), row_l, sizeof(row_l));
     }
+
+    double eval_d[N_ACTIVE * 2]{};
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        eval_d[i] = static_cast<double>(st.last_eval_lead_delta_bps[i]);
+        eval_d[N_ACTIVE + i] = static_cast<double>(st.last_eval_lead_floor_bps[i]);
+    }
+    std::memcpy(h->snap_ptr + SNAP_OFFSET_EVAL_LEAD, eval_d, sizeof(eval_d));
 }
 
 } // namespace
@@ -415,10 +438,7 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectBuffer(
     KernelState& mst = kernel->mutable_state();
     mst.last_parse_ns = (tp1 >= tp0) ? (tp1 - tp0) : 0ULL;
     if (!parsed) {
-        mst.last_micro_ns = 0ULL;
-        mst.last_graph_ns = 0ULL;
-        mst.last_risk_ns = 0ULL;
-        mst.last_exec_ns = 0ULL;
+        mst.last_hot_total_ns = mst.last_parse_ns;
         return 0;
     }
 
@@ -472,10 +492,7 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectFrame(
     KernelState& mst = kernel->mutable_state();
     mst.last_parse_ns = (tp1 >= tp0) ? (tp1 - tp0) : 0ULL;
     if (!parsed) {
-        mst.last_micro_ns = 0ULL;
-        mst.last_graph_ns = 0ULL;
-        mst.last_risk_ns = 0ULL;
-        mst.last_exec_ns = 0ULL;
+        mst.last_hot_total_ns = mst.last_parse_ns;
         if (longOut != nullptr && env->GetArrayLength(longOut) >= 8) {
             jlong zero[8]{};
             zero[1] = -1;
@@ -593,10 +610,7 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectFrameZe
     KernelState& mst = h->kernel.mutable_state();
     mst.last_parse_ns = (tp1 >= tp0) ? (tp1 - tp0) : 0ULL;
     if (!parsed) {
-        mst.last_micro_ns = 0ULL;
-        mst.last_graph_ns = 0ULL;
-        mst.last_risk_ns = 0ULL;
-        mst.last_exec_ns = 0ULL;
+        mst.last_hot_total_ns = mst.last_parse_ns;
         write_hot_shared(h, 0, -1, sovereign::ACTION_NONE, frame);
         return 0;
     }
@@ -1057,6 +1071,33 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeGetFullTelemetryInto
             ibuf[base + 7] = st.reject_code[i];
         }
         env->SetIntArrayRegion(symIntOut, 0, N_ACTIVE * 8, ibuf);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeSyncAccountBalances(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jdouble freeUsdt,
+    jdouble lockedUsdt
+) {
+    UnifiedKernel* kernel = from_handle(handle);
+    if (kernel != nullptr) {
+        kernel->sync_account_balances(freeUsdt, lockedUsdt);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeOnExternalOrderCancel(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jint symIdx
+) {
+    UnifiedKernel* kernel = from_handle(handle);
+    if (kernel != nullptr) {
+        kernel->on_external_order_cancel(symIdx);
     }
 }
 

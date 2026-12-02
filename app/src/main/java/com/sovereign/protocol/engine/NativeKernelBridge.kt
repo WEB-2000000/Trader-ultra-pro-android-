@@ -45,6 +45,7 @@ class NativeKernelBridge(
         private const val HOT_OFFSET_DEAL_BUY = 432
         private const val HOT_OFFSET_STAGE_NS = 512
         private const val HOT_OFFSET_EXEC_METRICS = 560
+        private const val HOT_OFFSET_EXTRA_STAGE_NS = 584
         private const val HOT_OFFSET_CTRL_IN = 768
 
         private const val SNAP_OFFSET_SCALAR_D = 0
@@ -52,6 +53,7 @@ class NativeKernelBridge(
         private const val SNAP_OFFSET_SYM_D = 224
         private const val SNAP_OFFSET_SYM_I = 2624
         private const val SNAP_OFFSET_SYM_L = 3024
+        private const val SNAP_OFFSET_EVAL_LEAD = 3344
 
         private const val N = SovereignConfig.PAIR_COUNT
 
@@ -156,6 +158,10 @@ class NativeKernelBridge(
     fun hotStageGraphNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 16)
     fun hotStageRiskNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 24)
     fun hotStageExecNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_STAGE_NS + 32)
+    fun hotStageContinuumNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_EXTRA_STAGE_NS + 0)
+    fun hotStageKellyNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_EXTRA_STAGE_NS + 8)
+    fun hotStageExitNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_EXTRA_STAGE_NS + 16)
+    fun hotHotTotalNs(): Long = hotActionSharedBuf.getLong(HOT_OFFSET_EXTRA_STAGE_NS + 24)
 
     fun hotLeadDeltaBps(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_EXEC_METRICS + 0)
     fun hotOfiNorm(): Double = hotActionSharedBuf.getDouble(HOT_OFFSET_EXEC_METRICS + 8)
@@ -174,6 +180,8 @@ class NativeKernelBridge(
         warmupActive: Boolean,
         ewmaJitterMs: Float,
         hotP99Us: Float,
+        rlsEdge: Float = 0f,
+        brainTrending: Boolean = false,
     ) {
         if (!sharedBuffersBound) return
         val nextSeq = hotCtrlSeq + 1
@@ -184,6 +192,8 @@ class NativeKernelBridge(
         hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 12, if (warmupActive) 1 else 0)
         hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 16, if (ewmaJitterMs.isFinite() && ewmaJitterMs > 0f) ewmaJitterMs else 0f)
         hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 20, if (hotP99Us.isFinite() && hotP99Us > 0f) hotP99Us else 0f)
+        hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 28, if (rlsEdge.isFinite()) rlsEdge else 0f)
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 32, if (brainTrending) 1 else 0)
         hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 24, hotCtrlSeq)
     }
 
@@ -214,6 +224,26 @@ class NativeKernelBridge(
         if (h != 0L && symIdx in 0 until N) {
             nativeSetOwnOrder(h, symIdx, bidPx, bidQty, askPx, askQty)
         }
+    }
+
+    fun syncAccountBalances(freeUsdt: Double, lockedUsdt: Double) {
+        val h = nativeHandle
+        if (h != 0L) nativeSyncAccountBalances(h, freeUsdt, lockedUsdt)
+    }
+
+    fun onExternalOrderCancel(symIdx: Int) {
+        val h = nativeHandle
+        if (h != 0L && symIdx in 0 until N) nativeOnExternalOrderCancel(h, symIdx)
+    }
+
+    fun readEvalLeadDelta(symIdx: Int): Double {
+        if (!sharedBuffersBound || symIdx !in 0 until N) return 0.0
+        return snapshotSharedBuf.getDouble(SNAP_OFFSET_EVAL_LEAD + (symIdx shl 3))
+    }
+
+    fun readEvalLeadFloor(symIdx: Int): Double {
+        if (!sharedBuffersBound || symIdx !in 0 until N) return 0.0
+        return snapshotSharedBuf.getDouble(SNAP_OFFSET_EVAL_LEAD + ((N + symIdx) shl 3))
     }
 
     fun reconcileOrderState(
@@ -703,4 +733,6 @@ class NativeKernelBridge(
     private external fun nativeTriggerCircuitBreaker(handle: Long, nowNs: Long)
     private external fun nativeGetTelemetryInto(handle: Long, scalarOut: DoubleArray, longOut: LongArray, symDoubleOut: DoubleArray, symIntOut: IntArray)
     private external fun nativeGetFullTelemetryInto(handle: Long, scalarOut: DoubleArray, longOut: LongArray, symDoubleOut: DoubleArray, symIntOut: IntArray)
+    private external fun nativeSyncAccountBalances(handle: Long, freeUsdt: Double, lockedUsdt: Double)
+    private external fun nativeOnExternalOrderCancel(handle: Long, symIdx: Int)
 }

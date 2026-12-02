@@ -611,8 +611,9 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             )
         }
 
+        val effectiveSlPct = min(slPct, SovereignTelemetryConfig.MAX_STOP_LOSS_RATIO)
         val minNotional = max(SovereignTelemetryConfig.MIN_ORDER_NOTIONAL_USDT, KellyMath.resolveEffectiveMinNotional(equityUsdt, minNotionalUsdt))
-        if (equityUsdt < SovereignTelemetryConfig.MIN_ELIGIBLE_EQUITY_USDT) {
+        if (equityUsdt < SovereignTelemetryConfig.MIN_ELIGIBLE_EQUITY_USDT - 1e-9) {
             return KellySizingResult(
                 approved = false,
                 notionalUsdt = 0.0,
@@ -683,7 +684,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             else -> wAlloc
         }
 
-        if (dual != null && dual.lockCushionUsdt < 1.5 * minNotional * slPct) {
+        if (dual != null && dual.lockCushionUsdt < 1.5 * minNotional * effectiveSlPct) {
             return KellySizingResult(
                 approved = false,
                 notionalUsdt = 0.0,
@@ -703,7 +704,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                 riskThrottleFactor = dual.riskThrottleFactor,
                 activeCushionUsdt = dual.activeCushionUsdt,
                 rejectReason = SizingRejectReason.PROFIT_FLOOR_REACHED,
-                detail = String.format(java.util.Locale.US, "Lock cushion $%.4f < 1.5x min-lot SL risk $%.4f.", dual.lockCushionUsdt, 1.5 * minNotional * slPct),
+                detail = String.format(java.util.Locale.US, "Lock cushion $%.4f < 1.5x min-lot SL risk $%.4f.", dual.lockCushionUsdt, 1.5 * minNotional * effectiveSlPct),
             )
         }
 
@@ -732,7 +733,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         }
 
         if (isMicroAccount) {
-            if (freeUsdt < minNotional) {
+            if (freeUsdt < minNotional - 1e-9) {
                 return KellySizingResult(
                     approved = false,
                     notionalUsdt = 0.0,
@@ -755,7 +756,7 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                     detail = String.format(java.util.Locale.US, "Free USDT $%.2f < MEXC minNotional $%.2f.", freeUsdt, minNotional),
                 )
             }
-            if (equityUsdt * slPct > KellyConstants.MAX_RISK_BUDGET_RATIO * equityUsdt + 1e-12) {
+            if (equityUsdt * effectiveSlPct > KellyConstants.MAX_RISK_BUDGET_RATIO * equityUsdt + 1e-12) {
                 return KellySizingResult(
                     approved = false,
                     notionalUsdt = 0.0,
@@ -775,12 +776,19 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
                     riskThrottleFactor = dual?.riskThrottleFactor,
                     activeCushionUsdt = dual?.activeCushionUsdt,
                     rejectReason = SizingRejectReason.MICRO_ACCOUNT_SL_EXCEEDS_RISK_CAP,
-                    detail = String.format(java.util.Locale.US, "Micro-account SL %.2f%% exceeds 2.50%% max equity risk.", slPct * 100.0),
+                    detail = String.format(java.util.Locale.US, "Micro-account SL %.2f%% exceeds 2.50%% max equity risk.", effectiveSlPct * 100.0),
                 )
             }
         }
 
-        val maxExposureUsdt = equityUsdt * effExposureCap
+        val rawMaxExposureUsdt = equityUsdt * effExposureCap
+        val maxExposureUsdt = if (isMicroAccount && openCryptoExposureUsdt <= 1e-9 &&
+            equityUsdt >= minNotional - 1e-9 && rawMaxExposureUsdt < minNotional
+        ) {
+            min(equityUsdt, minNotional + 0.05)
+        } else {
+            rawMaxExposureUsdt
+        }
         val remainingExposureCap = min(freeUsdt, max(0.0, maxExposureUsdt - openCryptoExposureUsdt))
         if (remainingExposureCap < minNotional - 1e-9 && freeUsdt >= minNotional - 1e-9) {
             return KellySizingResult(
@@ -807,17 +815,24 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
         }
 
         val cBind = dual?.activeCushionUsdt ?: (equityUsdt * maxDrawdownRatio)
-        val cushionCapNotional = max(0.0, cBind / gBuf - openSlRisk) / slPct
+        val cushionCapNotional = max(0.0, cBind / gBuf - openSlRisk) / effectiveSlPct
+        val hardcodedSlotTarget = max(minNotional, SovereignTelemetryConfig.HARDCODED_SLOT_NOTIONAL_USDT)
         val notionalUsdt: Double
         val fRisk: Double
 
         if (isMicroAccount && maxConcurrentPositions == 1) {
-            val notionalCap = equityUsdt * maxNotionalFraction
+            val notionalCap = if (openCryptoExposureUsdt <= 1e-9 && equityUsdt >= minNotional - 1e-9 &&
+                equityUsdt * maxNotionalFraction < minNotional
+            ) {
+                min(equityUsdt, minNotional + 0.05)
+            } else {
+                equityUsdt * maxNotionalFraction
+            }
             val wMicro = clip(0.95 + 0.03 * clip((sVal - 0.26) / 0.30, 0.0, 1.0) * (1.0 - toxEff), 0.95, 0.98)
-            val kellyScaledTarget = if (cappedKelly > 0.0) max(minNotional, equityUsdt * min(maxNotionalFraction, cappedKelly)) else max(minNotional, notionalCap)
-            val microCeiling = min(wMicro * freeUsdt, min(notionalCap, min(freeUsdt, min(remainingExposureCap, cushionCapNotional))))
-            notionalUsdt = min(microCeiling, max(minNotional, kellyScaledTarget))
-            fRisk = (notionalUsdt * slPct) / equityUsdt
+            val freeCapForMicro = if (wMicro * freeUsdt >= minNotional - 1e-9) wMicro * freeUsdt else freeUsdt
+            val microCeiling = min(freeCapForMicro, min(notionalCap, min(freeUsdt, min(remainingExposureCap, cushionCapNotional))))
+            notionalUsdt = min(microCeiling, hardcodedSlotTarget)
+            fRisk = (notionalUsdt * effectiveSlPct) / equityUsdt
             if (notionalUsdt < minNotional - 1e-9) {
                 val profitFloorBound = cushionCapNotional < minNotional && freeUsdt >= minNotional
                 return KellySizingResult(
@@ -852,8 +867,8 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             val slotWeight = 0.90 + 0.10 * clip((sVal - 0.26) / 0.30, 0.0, 1.0) * (1.0 - toxEff)
             val preferredFloor = min(perSlotCapUsdt, max(minNotional, if (equityUsdt >= 50.0) 20.0 * (equityUsdt / 100.0) else 5.50))
             val desiredNotional = min(perSlotCapUsdt, max(preferredFloor, perSlotCapUsdt * slotWeight))
-            notionalUsdt = min(desiredNotional, min(perSlotCapUsdt, min(freeUsdt, min(remainingExposureCap, cushionCapNotional))))
-            fRisk = (notionalUsdt * slPct) / equityUsdt
+            notionalUsdt = min(hardcodedSlotTarget, min(desiredNotional, min(perSlotCapUsdt, min(freeUsdt, min(remainingExposureCap, cushionCapNotional)))))
+            fRisk = (notionalUsdt * effectiveSlPct) / equityUsdt
             val cashSufficient = freeUsdt >= preferredFloor - 1e-9 && remainingExposureCap >= preferredFloor - 1e-9
             val effectiveMinFloor = if (cashSufficient) minNotional else preferredFloor
             if (notionalUsdt < effectiveMinFloor - 1e-9) {
@@ -886,13 +901,13 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             }
         } else {
             val preferredFloor = if (equityUsdt >= 50.0) max(minNotional, 35.0 * (equityUsdt / 100.0)) else minNotional
-            val desiredNotional = max(preferredFloor, wAlloc * freeUsdt)
+            val desiredNotional = min(hardcodedSlotTarget, max(preferredFloor, wAlloc * freeUsdt))
             notionalUsdt = if (equityUsdt >= 50.0) {
                 min(desiredNotional, min(effExposureCap * equityUsdt, min(freeUsdt, min(remainingExposureCap, cushionCapNotional))))
             } else {
                 min(desiredNotional, min(freeUsdt, min(remainingExposureCap, cushionCapNotional)))
             }
-            fRisk = (notionalUsdt * slPct) / equityUsdt
+            fRisk = (notionalUsdt * effectiveSlPct) / equityUsdt
             val cashSufficient = freeUsdt >= preferredFloor - 1e-9 && remainingExposureCap >= preferredFloor - 1e-9
             val effectiveMinFloor = if (cashSufficient) minNotional else preferredFloor
             if (notionalUsdt < effectiveMinFloor - 1e-9) {
@@ -925,11 +940,13 @@ class KellyHarness(val maxDrawdownRatio: Double = KellyConstants.MAX_DRAWDOWN_RA
             }
         }
 
-        val roundedNotional = max(minNotional, round(notionalUsdt * 1e6) / 1e6)
+        val cappedTargetNotional = min(notionalUsdt, hardcodedSlotTarget)
+        val roundedNotional = max(minNotional, round(cappedTargetNotional * 1e6) / 1e6)
+        val effectiveRiskRatio = (roundedNotional * effectiveSlPct) / equityUsdt
         return KellySizingResult(
             approved = true,
             notionalUsdt = roundedNotional,
-            riskBudgetRatio = fRisk,
+            riskBudgetRatio = effectiveRiskRatio,
             rawKellyStar = stats.rawKellyStar,
             smoothedWinProb = stats.smoothedWinProb,
             payoffRatio = stats.payoffRatio,

@@ -24,6 +24,7 @@ object SpoofProofConstants {
     const val EMERGENCY_TAKER_FEE_RATE: Double = 0.0005
     const val MIN_HOLD_BEFORE_EXIT_MS: Long = 3_500L
     const val EXIT_FEE_GUARD_RATIO: Double = 0.00025
+    const val MAX_STOP_LOSS_RATIO: Double = 0.0045
 }
 
 enum class EntryRegimeMode { CONTINUUM }
@@ -267,7 +268,10 @@ object SpoofProofExit {
         val tickSafe = if (tickSize.isFinite() && tickSize > 0.0) tickSize else 0.0
         val tickRatio = if (position.avgEntryPrice > 0.0) tickSafe / position.avgEntryPrice else 0.0
 
-        val rInit = clip(max(0.0020, max(3.5 * tickRatio + 2.0 * spreadR, 0.85 * atrRatioEntry)), 0.0020, 0.0028)
+        val rInit = min(
+            SpoofProofConstants.MAX_STOP_LOSS_RATIO,
+            clip(max(0.0020, max(3.5 * tickRatio + 2.0 * spreadR, 0.85 * atrRatioEntry)), 0.0020, 0.0028),
+        )
         val bTr = clip(
             when {
                 bTrend.isFinite() -> bTrend
@@ -349,6 +353,29 @@ object SpoofProofExit {
             out.exitUrgency = ExitUrgency.CATASTROPHE
             out.exitStageLabel = exitStageLabel
             out.reason = "CIRCUIT_BREAKER_COLLAR_EXIT"
+            return
+        }
+
+        // 1b. Hard Max Stop-Loss (TPO Exit <= 45 bps cap per trade)
+        val hardMaxSlFloor = position.avgEntryPrice * (1.0 - SpoofProofConstants.MAX_STOP_LOSS_RATIO)
+        if (fairPrice <= hardMaxSlFloor + 1e-12) {
+            val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
+            out.action = ExitAction.STAGE_1_MAKER_ESCAPE
+            out.updatedPosition = position.copy(
+                highestPrice = highestPrice,
+                breakevenLocked = breakevenLocked,
+                entryAtrBps = entryAtrBpsVal,
+                maxAdverseExcursionBps = maxAdverseExcursionBps,
+                waveHighProfitFloorRatio = waveHighProfitFloorRatio,
+                exitStageLabel = "SL <= 45bps",
+                slBreachStartedAtMs = position.slBreachStartedAtMs ?: nowMs,
+                exitStageStartedAtMs = stageStartedAt,
+            )
+            out.stopPrice = max(guardedEffectiveStop, hardMaxSlFloor)
+            out.catastropheTriggered = false
+            out.exitUrgency = ExitUrgency.NORMAL_STOP
+            out.exitStageLabel = "SL <= 45bps"
+            out.reason = "MAX_45BPS_SL_TPO_EXIT"
             return
         }
 
@@ -687,7 +714,10 @@ object SpoofProofExit {
         val tickSafe = if (tickSize.isFinite() && tickSize > 0.0) tickSize else 0.0
         val tickRatio = if (position.avgEntryPrice > 0.0) tickSafe / position.avgEntryPrice else 0.0
 
-        val rInit = clip(max(0.0020, max(3.5 * tickRatio + 2.0 * spreadR, 0.85 * atrRatioEntry)), 0.0020, 0.0028)
+        val rInit = min(
+            SpoofProofConstants.MAX_STOP_LOSS_RATIO,
+            clip(max(0.0020, max(3.5 * tickRatio + 2.0 * spreadR, 0.85 * atrRatioEntry)), 0.0020, 0.0028),
+        )
         val bTr = clip(
             when {
                 bTrend != null && bTrend.isFinite() -> bTrend
@@ -770,6 +800,30 @@ object SpoofProofExit {
                 exitUrgency = ExitUrgency.CATASTROPHE,
                 exitStageLabel = exitStageLabel,
                 reason = "CIRCUIT_BREAKER_COLLAR_EXIT",
+            )
+        }
+
+        // 1b. Hard Max Stop-Loss (TPO Exit <= 45 bps cap per trade)
+        val hardMaxSlFloor = position.avgEntryPrice * (1.0 - SpoofProofConstants.MAX_STOP_LOSS_RATIO)
+        if (fairPrice <= hardMaxSlFloor + 1e-12) {
+            val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
+            return SpoofProofStopEvaluation(
+                action = ExitAction.STAGE_1_MAKER_ESCAPE,
+                updatedPosition = position.copy(
+                    highestPrice = highestPrice,
+                    breakevenLocked = breakevenLocked,
+                    entryAtrBps = entryAtrBps,
+                    maxAdverseExcursionBps = maxAdverseExcursionBps,
+                    waveHighProfitFloorRatio = waveHighProfitFloorRatio,
+                    exitStageLabel = "SL <= 45bps",
+                    slBreachStartedAtMs = position.slBreachStartedAtMs ?: nowMs,
+                    exitStageStartedAtMs = stageStartedAt,
+                ),
+                stopPrice = max(guardedEffectiveStop, hardMaxSlFloor),
+                catastropheTriggered = false,
+                exitUrgency = ExitUrgency.NORMAL_STOP,
+                exitStageLabel = "SL <= 45bps",
+                reason = "MAX_45BPS_SL_TPO_EXIT",
             )
         }
 

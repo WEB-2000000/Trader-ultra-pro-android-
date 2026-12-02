@@ -419,7 +419,12 @@ static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
     k.on_tick(0, 64999.90, 10.0, 65000.10, 10.0, t + 1'000'000LL, false);
     assert(k.state().regime[0] != REGIME_TOXIC_AVALANCHE);
 
-    // 2. High VPIN (0.87) with calm jitter & calm entropy -> stays out of AVALANCHE and arms 500ms Delay & Re-quote
+    // 2. High VPIN (0.87) with calm jitter & calm entropy -> arms exponential VPIN Padé (2,2) backoff
+    const int64_t backoff_060 = compute_vpin_backoff_ns(0.60f);
+    const int64_t backoff_085 = compute_vpin_backoff_ns(0.85f);
+    assert(backoff_060 >= 175'000'000LL && backoff_060 <= 192'000'000LL); // ~183ms
+    assert(backoff_085 >= 690'000'000LL && backoff_085 <= 750'000'000LL); // ~722ms
+
     k.mutable_state().vpin[0] = 0.87f;
     k.mutable_state().feed_jitter_s = 0.015f;
     k.mutable_state().h_flow_global = 0.85f;
@@ -434,18 +439,123 @@ static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
     assert(k.state().regime[0] != REGIME_TOXIC_AVALANCHE);
     assert(act_wait == ACTION_NONE);
     assert(k.state().reject_code[0] == 10);
-    assert(k.state().toxic_veto_until_ns[0] == t_arm + TOXIC_DELAY_REQUOTE_NS);
+    assert(k.state().toxic_veto_until_ns[0] == t_arm + compute_vpin_backoff_ns(0.87f));
 
-    // After > 500ms with calm jitter/entropy/flow, Delay & Re-quote clears and approves defensive maker quote
-    k.mutable_state().vpin[0] = 0.61f; // Elevated above 0.60 gate but calm flow -> eligible on 500ms re-eval
+    // After exponential backoff elapses with calm jitter/entropy/flow, approves defensive maker quote
+    k.mutable_state().vpin[0] = 0.61f;
     k.mutable_state().p_hat_tox[0] = 0.45f;
     k.mutable_state().ofi_norm[0] = 0.05f;
     k.mutable_state().kf_vel_bps[0] = 0.10f;
-    k.on_binance_book(0, 65000.00, 10.0, 65000.50, 10.0, t_arm + 550'000'000LL);
-    const int32_t act_requote = k.on_tick(0, 64999.90, 10.0, 65000.10, 10.0, t_arm + 555'000'000LL, false);
+    k.on_binance_book(0, 65000.00, 10.0, 65000.50, 10.0, t_arm + 850'000'000LL);
+    const int32_t act_requote = k.on_tick(0, 64999.90, 10.0, 65000.10, 10.0, t_arm + 855'000'000LL, false);
     assert(act_requote == ACTION_PLACE_MAKER_BUY);
     assert(k.state().toxic_delay_start_ns[0] == 0LL);
-    std::printf("[PASS] Auto AVALANCHE Recovery & 500ms TOXIC_VETO Delay & Re-quote FSM\n");
+    std::printf("[PASS] Auto AVALANCHE Recovery & Exponential VPIN Padé Backoff FSM (~183ms@0.60, ~722ms@0.85)\n");
+}
+
+static void test_eth_flow_contradiction_bypass_and_tpo_45bps_sl() {
+    UnifiedKernel k(10.0);
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.001, 5.0);
+    }
+    int64_t t = 1'700'000'000'000'000'000LL;
+    k.set_engine_flags(false, false, false, false);
+    k.mutable_state().feed_jitter_s = 0.010f;
+    k.mutable_state().h_flow_global = 0.85f;
+    k.mutable_state().vpin[1] = 0.25f;
+    k.mutable_state().p_hat_tox[1] = 0.25f;
+    k.mutable_state().phi_ou[1] = 0.995f;
+    k.mutable_state().ofi_norm[1] = -0.10f;
+    k.mutable_state().kf_vel_bps[1] = -0.60f;
+    k.mutable_state().rls_edge = 0.15f;
+    k.mutable_state().brain_trending = 1;
+
+    k.on_binance_book(1, 2000.10, 20.0, 2000.20, 20.0, t);
+    k.on_tick(1, 2000.00, 20.0, 2000.01, 20.0, t + 1'000'000LL, false);
+    assert(k.state().reject_code[1] != 12); // ETH bypasses FLOW_CONTRADICTION when RLS Edge > 0 & TRENDING
+
+    // Enforce <= 45 bps TPO stop-loss breach exit
+    UnifiedKernel k_sl(10.0);
+    k_sl.set_symbol_rules(2, 0.01, 0.01, 5.0);
+    assert(k_sl.simulate_fill(2, true, 100.00, 0.05, t));
+    k_sl.mutable_state().p_hat_tox[2] = 0.20f;
+    // Drop > 45 bps (100.00 -> 99.50) even within min hold triggers immediate maker escape (not HELD)
+    const int32_t sl_act = k_sl.on_tick(2, 99.49, 20.0, 99.51, 20.0, t + 1'000'000'000LL, false);
+    assert(sl_act == ACTION_PLACE_MAKER_SELL || sl_act == ACTION_MODIFY_MAKER_SELL || sl_act == ACTION_COLLAR_IOC_EXIT);
+    std::printf("[PASS] ETH FLOW_CONTRADICTION Bypass & <= 45 bps TPO Stop-Loss Guard\n");
+}
+
+static void test_production_rca_fixes() {
+    int64_t t = 1'700'000'000'000'000'000LL;
+
+    // 1. ETH downward requote patience & never chase upward
+    UnifiedKernel k(10.0);
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.001, 5.0);
+    }
+    k.set_engine_flags(false, true, false, false);
+    k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
+    const int32_t place_eth = k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 1'000'000LL, false);
+    assert(place_eth == ACTION_PLACE_MAKER_BUY);
+    assert(std::fabs(k.state().active_bid_px[1] - 2000.00) < 1e-9);
+    assert(k.state().locked_usdt >= 5.0 && k.state().free_usdt < 5.01);
+    assert(k.state().conservation_delta() < 0.001);
+
+    // 1-tick dip & < 3.0s dip must hold resting bid cleanly (ACTION_NONE)
+    assert(k.on_tick(1, 1999.99, 20.0, 2000.01, 20.0, t + 500'000'000LL, false) == ACTION_NONE);
+    assert(k.on_tick(1, 1999.95, 20.0, 1999.97, 20.0, t + 1'000'000'000LL, false) == ACTION_NONE);
+    // Upward move after 3.0s must never chase upward
+    k.on_binance_book(1, 2000.06, 20.0, 2000.08, 20.0, t + 3'999'000'000LL);
+    assert(k.on_tick(1, 2000.05, 20.0, 2000.07, 20.0, t + 4'000'000'000LL, false) == ACTION_NONE);
+    assert(std::fabs(k.state().active_bid_px[1] - 2000.00) < 1e-9);
+
+    // Distinct REJECT_MAX_SLOTS_REACHED (22) when slot cap (1 below $11.40) is occupied by ETH
+    k.on_binance_book(3, 0.5502, 100.0, 0.5506, 100.0, t + 4'010'000'000LL);
+    k.on_tick(3, 0.5500, 100.0, 0.5504, 100.0, t + 4'011'000'000LL, false);
+    assert(k.state().reject_code[3] == REJECT_MAX_SLOTS_REACHED);
+
+    // External cancel frees ETH escrow cleanly; insufficient cash reports REJECT_ESCROW_INSUFFICIENT (19)
+    k.on_external_order_cancel(1);
+    assert(std::fabs(k.state().locked_usdt) < 1e-9);
+    assert(std::fabs(k.state().free_usdt - 10.0) < 1e-6);
+    assert(k.state().conservation_delta() < 0.001);
+
+    k.sync_account_balances(4.50, 0.0);
+    k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 4'020'000'000LL, false);
+    assert(k.state().reject_code[1] == REJECT_ESCROW_INSUFFICIENT);
+
+    // Re-sync $10 free and verify adverse drop >= 3.5 bps + >= 3.0s allows downward reprice
+    k.sync_account_balances(10.0, 0.0);
+    k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t + 4'100'000'000LL);
+    assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 4'101'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+    k.on_binance_book(1, 1999.21, 20.0, 1999.23, 20.0, t + 7'500'000'000LL);
+    const int32_t mod_eth = k.on_tick(1, 1999.20, 20.0, 1999.22, 20.0, t + 7'501'000'000LL, false);
+    assert(mod_eth == ACTION_MODIFY_MAKER_BUY);
+    assert(k.state().active_bid_px[1] < 2000.00);
+    assert(k.state().conservation_delta() < 0.001);
+
+    // 2. Continuous $50 x 20 VPIN unfreezes on the very first trade (not stuck at 0.00)
+    UnifiedKernel k_vpin(10.0);
+    k_vpin.set_symbol_rules(0, 0.01, 0.0001, 5.0);
+    k_vpin.on_trade(0, 66000.00, 0.001, true, false, t);
+    assert(k_vpin.state().vpin[0] > 0.0f && k_vpin.state().vpin[0] < 0.85f);
+
+    // 3. on_binance_book clears stale REJECT_LEAD_NOT_POSITIVE & updates latched lead telemetry
+    UnifiedKernel k_lead(10.0);
+    k_lead.set_symbol_rules(6, 0.0001, 0.1, 5.0);
+    k_lead.set_engine_flags(false, true, false, false);
+    k_lead.mutable_state().phi_ou[6] = 0.995f; // strict > 0 lead floor in TRENDING
+    k_lead.on_binance_book(6, 3.3200, 100.0, 3.3210, 100.0, t);
+    k_lead.on_tick(6, 3.3258, 100.0, 3.3273, 100.0, t + 1'000'000LL, false);
+    assert(k_lead.state().reject_code[6] == REJECT_LEAD_NOT_POSITIVE);
+    k_lead.on_binance_book(6, 3.3290, 100.0, 3.3305, 100.0, t + 20'000'000LL);
+    assert(k_lead.state().reject_code[6] != REJECT_LEAD_NOT_POSITIVE);
+    assert(k_lead.state().last_eval_lead_delta_bps[6] > 0.0f);
+
+    // 4. Stage timers populated for hot-path profiler
+    assert(k.state().last_hot_total_ns > 0ULL);
+    assert(k.state().last_kelly_ns > 0ULL || k.state().last_exec_ns > 0ULL);
+    std::printf("[PASS] Production RCA Fixes (ETH Reprice Patience, Live VPIN, Escrow & Reject Codes, Lead Clear)\n");
 }
 
 int main() {
@@ -460,6 +570,8 @@ int main() {
     test_ghost_order_nonce_fsm_and_partial_fill_conservation();
     test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers();
     test_avalanche_auto_recovery_and_toxic_delay_requote();
+    test_eth_flow_contradiction_bypass_and_tpo_45bps_sl();
+    test_production_rca_fixes();
     std::printf("ALL SOVEREIGN C++20 KERNEL AUDIT TESTS PASSED.\n");
     return 0;
 }

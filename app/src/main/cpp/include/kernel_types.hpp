@@ -1,5 +1,7 @@
 #pragma once
 
+#include "neon_math.hpp"
+
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -9,7 +11,9 @@ namespace sovereign {
 // Constitutional & Architecture Constants (Invariants 1..5)
 inline constexpr int32_t N_ACTIVE = 10;
 inline constexpr int32_t N_PAD = 16; // Power-of-two NEON lane padded universe
-inline constexpr int32_t VPIN_BUCKETS = 50;
+inline constexpr int32_t VPIN_BUCKETS = 20;
+inline constexpr float VPIN_SUB_BUCKET_USDT = 50.0f;
+inline constexpr float VPIN_PRIOR_VOL_USDT = 300.0f;
 inline constexpr int32_t RSVD_R = 4;
 inline constexpr int32_t RSVD_P = 4;
 inline constexpr int32_t RSVD_K = 8; // r + p
@@ -28,11 +32,26 @@ inline constexpr double CIRCUIT_BREAKER_DD_RATIO = 0.03;
 
 inline constexpr int64_t EPOCH_NS = 250'000'000LL;            // 250 ms ZOH snapshot slice
 inline constexpr int64_t PULSE_HORIZON_NS = 3'500'000'000LL;   // 3.5s delayed markout horizon
-inline constexpr int64_t REPRICE_HYST_NS = 250'000'000LL;      // 250 ms downward reprice hysteresis
-inline constexpr int64_t TOXIC_DELAY_REQUOTE_NS = 500'000'000LL; // 500 ms delay & re-quote vs hard VPIN veto
+inline constexpr int64_t REPRICE_HYST_NS = 3'000'000'000LL;    // 3.0 s downward reprice hysteresis
+inline constexpr int64_t TOXIC_DELAY_REQUOTE_NS = 80'000'000LL;  // 80 ms base for VPIN exponential backoff
+inline constexpr int64_t VPIN_BACKOFF_BASE_NS = 80'000'000LL;      // 80 ms base delay
+inline constexpr float VPIN_BACKOFF_SLOPE = 5.5f;
+inline constexpr float VPIN_BACKOFF_HINGE = 0.45f;
 inline constexpr int64_t MIN_TOXIC_CANCEL_HOLD_NS = 1'200'000'000LL; // 1.2s min bid hold vs transient trend veto
 inline constexpr int64_t MIN_HOLD_EXIT_NS = 3'500'000'000LL;   // 3.5s anti-whipsaw min hold
 inline constexpr double EXIT_FEE_GUARD_RATIO = 2.5e-4;         // +2.5 bps maker floor guard
+inline constexpr double MAX_STOP_LOSS_RATIO = 0.0045;          // <= 45 bps max stop-loss (TPO Exit)
+
+/**
+ * Exponential VPIN backoff using zero-libm Padé (2,2) exp_pade() for sub-8us hot-path latency:
+ *   tau_backoff = 80ms * exp(5.5 * max(0, VPIN - 0.45))
+ */
+inline int64_t compute_vpin_backoff_ns(float vpin) noexcept {
+    const float v = simd::clampf(vpin, 0.0f, 1.0f);
+    const float excess = (v > VPIN_BACKOFF_HINGE) ? (v - VPIN_BACKOFF_HINGE) : 0.0f;
+    const float mult = simd::exp_pade(VPIN_BACKOFF_SLOPE * excess);
+    return static_cast<int64_t>(static_cast<float>(VPIN_BACKOFF_BASE_NS) * mult);
+}
 
 enum RegimeState : int32_t {
     REGIME_BENIGN = 0,
@@ -58,6 +77,23 @@ enum OrderStateEnum : int32_t {
     ORDER_PENDING_CANCEL = 4,
     ORDER_FILLED = 5,
     ORDER_EVICTED = 6
+};
+
+enum RejectCode : int32_t {
+    REJECT_NONE = 0,
+    REJECT_OPERATOR_HALT = 1,
+    REJECT_CIRCUIT_BREAKER = 2,
+    REJECT_GENESIS_WARMUP = 3,
+    REJECT_COOLDOWN = 6,
+    REJECT_SPREAD_TOO_TIGHT = 7,
+    REJECT_TOXIC_VETO = 10,
+    REJECT_BTC_SHIELD = 11,
+    REJECT_FLOW_CONTRADICTION = 12,
+    REJECT_SCORE_LOW = 14,
+    REJECT_ESCROW_INSUFFICIENT = 19,
+    REJECT_LEAD_NOT_POSITIVE = 21,
+    REJECT_MAX_SLOTS_REACHED = 22,
+    REJECT_MIN_NOTIONAL = 23
 };
 
 // O(1) 64-Bucket Nanosecond Latency Histogram (125 ns linear buckets: [0..7875ns], bucket 63 = >=7875ns)
@@ -208,6 +244,7 @@ struct alignas(64) KernelState {
     alignas(64) double exec_qty[N_PAD]{};
 
     alignas(64) double active_bid_px[N_PAD]{};
+    alignas(64) double active_bid_reserved_usdt[N_PAD]{};
     alignas(64) int64_t active_bid_ts_ns[N_PAD]{};
     alignas(64) double active_ask_px[N_PAD]{};
     alignas(64) int64_t inv_opened_ns[N_PAD]{};
@@ -250,6 +287,8 @@ struct alignas(64) KernelState {
     int32_t paper_trading = 1;
     int32_t force_trade_mode = 0;
     int32_t warmup_active = 0;
+    float rls_edge = 0.0f;
+    int32_t brain_trending = 0;
     uint64_t crossed_shield_count = 0ULL;
 
     // --- Stage 0: RG-1 Own-Order Stripping, Stability & Anti-Spoof Pre-Filter (Float32) ---
@@ -311,7 +350,9 @@ struct alignas(64) KernelState {
     alignas(64) int64_t last_hawkes_ns[N_PAD]{};
 
     alignas(64) float vpin_imb_ring[N_PAD][VPIN_BUCKETS]{};
+    alignas(64) float vpin_vol_ring[N_PAD][VPIN_BUCKETS]{};
     alignas(64) float vpin_running_sum[N_PAD]{};
+    alignas(64) float vpin_running_vol_sum[N_PAD]{};
     alignas(64) float vpin_bucket_buy[N_PAD]{};
     alignas(64) float vpin_bucket_sell[N_PAD]{};
     alignas(64) float vpin_bucket_target[N_PAD]{};
@@ -357,6 +398,8 @@ struct alignas(64) KernelState {
     alignas(64) int32_t last_action[N_PAD]{};
     alignas(64) float dynamic_min_spread_bps[N_PAD]{};
     alignas(64) float effective_lead_floor_bps[N_PAD]{};
+    alignas(64) float last_eval_lead_delta_bps[N_PAD]{};
+    alignas(64) float last_eval_lead_floor_bps[N_PAD]{};
     alignas(64) double clamped_kelly_notional[N_PAD]{};
 
     // --- Telemetry & Accounting Summaries ---
@@ -373,8 +416,12 @@ struct alignas(64) KernelState {
     uint64_t last_parse_ns = 0ULL;
     uint64_t last_micro_ns = 0ULL;
     uint64_t last_graph_ns = 0ULL;
+    uint64_t last_continuum_ns = 0ULL;
     uint64_t last_risk_ns = 0ULL;
+    uint64_t last_kelly_ns = 0ULL;
+    uint64_t last_exit_stage_ns = 0ULL;
     uint64_t last_exec_ns = 0ULL;
+    uint64_t last_hot_total_ns = 0ULL;
 
     // --- Profilers & Ring Buffer ---
     Histogram64 hot_hist{};

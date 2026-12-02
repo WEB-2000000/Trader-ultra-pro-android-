@@ -104,8 +104,14 @@ object QueueEstimatorMath {
         tauRemSec: Double,
         isAtBbo: Boolean,
         leadMomentumRate: Double = 0.0,
+        ticksBehindTouch: Double = 0.0,
     ): Double {
-        if (!isAtBbo) return 0.0
+        if (!isAtBbo) {
+            if (!ticksBehindTouch.isFinite() || ticksBehindTouch <= 0.0) return 0.0
+            val qAOff = max(0.0, qAhead)
+            val qTradeSafe = max(1e-9, ewmaTradeSize)
+            return (exp(-0.85 * ticksBehindTouch) * exp(-qAOff / qTradeSafe)).coerceIn(0.0, 0.35)
+        }
         val qA = max(0.0, qAhead)
         if (qA <= EPS) return 1.0
         val tauRem = max(0.05, tauRemSec)
@@ -352,8 +358,29 @@ class QueueTracker {
         isDeepLadderRung: Boolean = false,
         sigmaFastRatio: Double = 0.0004,
         initialCancelAheadRatePerSec: Double = 0.0,
+        currentBestPrice: Double = orderPrice,
+        tickSize: Double = 0.0,
+        visibleQtyAheadOfOrder: Double = 0.0,
     ): QueueTrackedOrder {
-        val qAhead = max(0.0, bookQtyAtPrice)
+        val tol = if (tickSize > 0.0) max(1e-9, tickSize * 0.25) else 1e-9
+        val hasValidTouch = currentBestPrice.isFinite() && currentBestPrice > 0.0 &&
+            orderPrice.isFinite() && orderPrice > 0.0
+        val isAtBbo = if (!hasValidTouch) {
+            true
+        } else if (side == OrderSide.BUY) {
+            orderPrice >= currentBestPrice - tol
+        } else {
+            orderPrice <= currentBestPrice + tol
+        }
+        val ticksBehindTouch = if (!isAtBbo && tickSize > 0.0) {
+            max(1.0, abs(currentBestPrice - orderPrice) / tickSize)
+        } else {
+            0.0
+        }
+        val rawLevelQty = max(0.0, bookQtyAtPrice)
+        val safeBetterAhead = max(0.0, visibleQtyAheadOfOrder)
+        val effQAhead = rawLevelQty + safeBetterAhead
+        val qAhead = if (!isAtBbo && effQAhead <= EPS) max(0.0, amount * 2.0) else effQAhead
         val rate = max(1e-4, initialVolRatePerSec ?: max(qAhead, amount))
         val cancelRate = if (initialCancelAheadRatePerSec.isFinite()) max(0.0, initialCancelAheadRatePerSec) else 0.0
         val tradeSize = max(1e-8, initialTradeSize ?: max(amount * 0.25, 1e-4))
@@ -364,7 +391,8 @@ class QueueTracker {
             ewmaCancelAheadRate = cancelRate,
             ewmaTradeSize = tradeSize,
             tauRemSec = ttlSec,
-            isAtBbo = true,
+            isAtBbo = isAtBbo,
+            ticksBehindTouch = ticksBehindTouch,
         )
         return QueueTrackedOrder(
             orderId = orderId,
@@ -377,8 +405,8 @@ class QueueTracker {
             qAhead = qAhead,
             qBehind = 0.0,
             pendingTradeVol = 0.0,
-            prevBookQtyAtPrice = qAhead,
-            initialBookQtyAtPrice = qAhead,
+            prevBookQtyAtPrice = rawLevelQty,
+            initialBookQtyAtPrice = rawLevelQty,
             ewmaAggressorRate = rate,
             ewmaTradeSize = tradeSize,
             ewmaCancelAheadRate = cancelRate,
@@ -402,6 +430,7 @@ class QueueTracker {
         tickSize: Double,
         quoteTtlMs: Long = 3_500L,
         stepSize: Double = 0.0,
+        currentBestPrice: Double = order.orderPrice,
     ): QueueTradeUpdate {
         if (!tradeAmount.isFinite() || tradeAmount <= 0.0 || !tradePrice.isFinite()) {
             return QueueTradeUpdate(order, 0.0, order.orderPrice)
@@ -453,6 +482,20 @@ class QueueTracker {
             }
         }
 
+        val hasValidTouch = currentBestPrice.isFinite() && currentBestPrice > 0.0
+        val isAtBbo = tradesThrough || if (!hasValidTouch) {
+            true
+        } else if (order.side == OrderSide.BUY) {
+            order.orderPrice >= currentBestPrice - priceEps
+        } else {
+            order.orderPrice <= currentBestPrice + priceEps
+        }
+        val ticksBehindTouch = if (!isAtBbo && tickSize > 0.0) {
+            max(1.0, abs(currentBestPrice - order.orderPrice) / tickSize)
+        } else {
+            0.0
+        }
+
         val tauRemSec = max(0.05, (quoteTtlMs - max(0L, timestampMs - order.createdAtMs)) / 1000.0)
         val fillProb = QueueEstimatorMath.computeFillProbability(
             qAhead = qAhead,
@@ -460,7 +503,8 @@ class QueueTracker {
             ewmaCancelAheadRate = order.ewmaCancelAheadRate,
             ewmaTradeSize = ewmaTradeSize,
             tauRemSec = tauRemSec,
-            isAtBbo = true,
+            isAtBbo = isAtBbo,
+            ticksBehindTouch = ticksBehindTouch,
         )
 
         val updated = order.copy(
@@ -482,6 +526,9 @@ class QueueTracker {
         timestampMs: Long = order.lastBookTsMs,
         quoteTtlMs: Long = 3_500L,
         isAtBbo: Boolean = true,
+        hasExactLevelInBook: Boolean = true,
+        visibleQtyAheadOfOrder: Double = 0.0,
+        ticksBehindTouch: Double = 0.0,
     ): QueueTrackedOrder {
         val qNow = max(0.0, bookQtyAtOrderPrice)
         val qPrev = order.prevBookQtyAtPrice
@@ -504,7 +551,14 @@ class QueueTracker {
             ewmaCancelAheadRate = ewmaCancelAheadRate * exp(-dtSec / 2.0) + deltaAhead / 2.0
         }
 
-        qAhead = min(qNow, qAhead)
+        val safeBetterAhead = max(0.0, visibleQtyAheadOfOrder)
+        qAhead = if (hasExactLevelInBook) {
+            val cap = qNow + safeBetterAhead
+            if (isAtBbo) min(qNow, qAhead) else min(cap, max(qAhead, safeBetterAhead))
+        } else {
+            val minOff = if (!isAtBbo && safeBetterAhead <= EPS) max(0.0, order.amount * 2.0) else safeBetterAhead
+            max(qAhead, minOff)
+        }
 
         val tauRemSec = max(0.05, (quoteTtlMs - max(0L, timestampMs - order.createdAtMs)) / 1000.0)
         val fillProb = QueueEstimatorMath.computeFillProbability(
@@ -514,6 +568,7 @@ class QueueTracker {
             ewmaTradeSize = order.ewmaTradeSize,
             tauRemSec = tauRemSec,
             isAtBbo = isAtBbo,
+            ticksBehindTouch = ticksBehindTouch,
         )
 
         return order.copy(

@@ -108,6 +108,7 @@ object SovereignConfig {
     )
 
     const val BTC_INDEX: Int = 0
+    const val ETH_INDEX: Int = 1
 
     fun symbolIndexOf(symbol: String?): Int {
         if (symbol == null) return -1

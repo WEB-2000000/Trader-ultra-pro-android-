@@ -1794,7 +1794,7 @@ class SovereignQuantInvariantsTest {
         actor.setForceTradeModeSync(false)
         fakeNow += 20_000L
 
-        // ETH at $2000 with 1-tick ($0.01 = 0.05 bps < 1.0 bps) MUST be rejected as SPREAD_TOO_TIGHT even with Binance lead
+        // ETH at $2000 with 1-tick ($0.01 = 0.05 bps >= 0.01 bps Tier-1 floor) must NOT reject as SPREAD_TOO_TIGHT
         val ethBook = buildProtoAggreBookTickerWrapper(
             channel = "spot@public.aggre.bookTicker.v3.api.pb@100ms@ETHUSDT",
             symbol = "ETHUSDT",
@@ -1810,7 +1810,7 @@ class SovereignQuantInvariantsTest {
         actor.processHotFrameSync(ethBook, ethBook.size, fakeNow + 5L)
         actor.publishSnapshotSync(fakeNow + 10L)
         val ethReject = actor.snapshotFlow.value.symbols[ethIdx].lastRejectReason ?: ""
-        assertTrue("ETH 0.05 bps spread must be blocked by >=1.0 bps floor, got $ethReject", ethReject.contains("SPREAD_TOO_TIGHT"))
+        assertFalse("ETH 0.05 bps spread must pass 0.01 bps Tier-1 floor (actual=$ethReject)", ethReject.contains("SPREAD_TOO_TIGHT"))
         assertTrue("Feed Jitter must be non-zero (> 0ms), was ${actor.snapshotFlow.value.feedHealth.ewmaFeedJitterMs}", actor.snapshotFlow.value.feedHealth.ewmaFeedJitterMs > 0.0)
 
         // Open a position via fill and verify hot-path tick latency stays < 8.0us while holding pos != null
@@ -1987,11 +1987,15 @@ class SovereignQuantInvariantsTest {
         assertTrue(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.TRENDING_UP, 0.10f, 0.00f))
         assertFalse(SovereignTelemetryConfig.isLeadDriftPermitted(EntryGateRegime.AVALANCHE, -0.50f, 0.00f))
 
-        // 3. Kelly cap <= 0.50 * p_bayes, maxSlots=1 below $11.40, equity < $5.05 -> 0.0, notional never in (0.0, 5.00)
+        // 3. Quarter-Kelly cap <= 0.25 * raw && <= 0.50 * p_bayes, maxSlots=1 < $11.40, $4.99->0.0, ADA $5.01 passes, $5.05 slot cap
         assertEquals(1, SovereignTelemetryConfig.computeMaxSlotsForEquity(11.39))
         assertEquals(2, SovereignTelemetryConfig.computeMaxSlotsForEquity(11.40))
-        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(5.04, 0.25f, 0.60f, 0.95f, 5.04, 5.00, 0.01, 100.0), 1e-12)
-        val eqSweep = doubleArrayOf(0.0, 4.99, 5.04, 5.05, 8.0, 10.0, 11.39, 11.40, 25.0, 100.0)
+        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 0.40), 1e-12)
+        val ada501Notional = SovereignTelemetryConfig.computeClampedKellyNotional(5.01, 0.25f, 0.60f, 0.95f, 5.01, 5.00, 0.01, 0.501)
+        assertTrue("ADA $5.01 free cash must pass after $0.05 cushion reduction, got $ada501Notional", ada501Notional >= 5.00 - 1e-9 && ada501Notional <= 5.01 + 1e-9)
+        assertEquals(5.05, SovereignTelemetryConfig.computeClampedKellyNotional(25.0, 0.40f, 0.60f, 0.95f, 25.0, 5.00, 0.0001, 100.0), 1e-6)
+
+        val eqSweep = doubleArrayOf(0.0, 4.99, 5.01, 5.05, 8.0, 10.0, 11.39, 11.40, 25.0, 100.0)
         val pxSweep = doubleArrayOf(0.1453, 0.9430, 79.0, 182.45, 2000.0)
         val stepSweep = doubleArrayOf(0.1, 0.01, 0.01, 0.01, 0.0001)
         val harness = KellyHarness()
@@ -2008,6 +2012,7 @@ class SovereignQuantInvariantsTest {
                     execBidPx = pxSweep[idx],
                 )
                 assertTrue("Clamped notional $clamped must NEVER fall in (0.0, 5.00)", clamped == 0.0 || clamped >= 5.00 - 1e-9)
+                assertTrue("Slot notional $clamped must respect $5.05 slot target + 1 step", clamped <= 5.05 + stepSweep[idx] * pxSweep[idx] + 1e-6)
             }
             val res = harness.sizePosition(
                 equityUsdt = eq,
@@ -2019,10 +2024,44 @@ class SovereignQuantInvariantsTest {
                 closedTrades = emptyList(),
                 peakEquityUsdt = maxOf(eq, 5.00),
             )
+            assertTrue("Quarter-Kelly cap <= 0.25 * raw", res.cappedKellyFraction <= 0.25 * res.rawKellyStar + 1e-9)
             assertTrue("Kelly cap <= 0.50*p_bayes", res.cappedKellyFraction <= 0.50 * res.smoothedWinProb + 1e-9)
             assertTrue("KellyHarness notional ${res.notionalUsdt} must NEVER fall in (0.0, 5.00)", res.notionalUsdt == 0.0 || res.notionalUsdt >= 5.00 - 1e-9)
+            assertTrue("KellyHarness notional ${res.notionalUsdt} must respect $5.05 cap", res.notionalUsdt <= 5.05 + 1e-6)
+            if (eq == 5.01) {
+                assertTrue("ADA $5.01 KellyHarness must approve >= $5.00", res.approved && res.notionalUsdt >= 5.00 - 1e-9)
+            }
             if (eq < 11.40) assertEquals(1, res.maxConcurrentPositions)
         }
+
+        // 3b. Verify Tier-1 locked 0.00 bps, Tier-2 3.00 bps max cap, VPIN Padé backoff, SPARLS Delta_Hawkes & lambda_t, ETH bypass, <=45bps SL
+        assertTrue(SovereignTelemetryConfig.evaluateSpreadEntryGateForSymbol(0, 65000.0, 65000.0, 0.01, 0.2f, 0.9f, 0.8f, ofiLeadClean = true))
+        assertFalse(SovereignTelemetryConfig.evaluateSpreadEntryGateForSymbol(0, 65000.0, 65000.0, 0.01, 0.2f, 0.9f, 0.8f, ofiLeadClean = false))
+        assertTrue(SovereignTelemetryConfig.computeDynamicMinSpreadBps(0.01f, 20.0f, 0.95f, 0.1f, 0.995f, symIdx = 5) <= 3.00f + 1e-5f)
+        val backoff060 = SovereignTelemetryConfig.computeVpinBackoffMs(0.60f)
+        val backoff085 = SovereignTelemetryConfig.computeVpinBackoffMs(0.85f)
+        assertTrue("VPIN 0.60 backoff ~$backoff060 ms expected ~183ms", backoff060 in 175L..192L)
+        assertTrue("VPIN 0.85 backoff ~$backoff085 ms expected ~722ms", backoff085 in 690L..750L)
+        assertEquals(0.04, com.sovereign.protocol.ai.BayesianMath.computeDeltaHawkes(0.89), 1e-9)
+        assertEquals(0.995, com.sovereign.protocol.ai.BayesianMath.computeVariableForgetting(0.0), 1e-9)
+        assertEquals(0.96 + 0.035 * kotlin.math.exp(-2.0), com.sovereign.protocol.ai.BayesianMath.computeVariableForgetting(2.0), 1e-9)
+        assertEquals(0.0045, SovereignTelemetryConfig.MAX_STOP_LOSS_RATIO, 1e-9)
+
+        val ethContOut = com.sovereign.protocol.quant.MutableContinuumResult()
+        com.sovereign.protocol.quant.ContinuumConvictionEngine.computeInto(
+            symbolIndex = SovereignConfig.ETH_INDEX,
+            ofiEma = -0.10, ofiGate = 0.16, hawkesHRatio = -0.10, hawkesGate = 0.17,
+            microPrice = 2000.02, midPrice = 2000.00, spread = 0.02, tickSize = 0.01,
+            kalmanVelocityZ = -0.60, sectorScore = 0.5, rankScore = 0.8, leaderSpillover = 0.2,
+            hawkesTotalIntensity = 0.9, hawkesBaselineTotal = 0.5, binanceFresh = true,
+            leadDeltaBps = 0.5, hasLeadDelta = true, fairValueEdgeBps = 1.5, hasFairValueEdge = true,
+            compositeToxicity = 0.2, adverseCancelBps = 3.0, spoofScore = 0.1, liquidityVacuum = 0.1,
+            hBuy = 0.1, hBuyEntryGate = 0.4, hBuyCancelGate = 0.4, squeezeIntensity = 0.0,
+            uncertainty = 0.1, edgeScore = 0.15, paperTrading = false, forceTradeMode = false,
+            harvestModeActive = false, btcKalmanVelocityZ = 0.5, btcLeadDriftBps = 0.2,
+            hasBtcLeadDrift = true, absorptionReboundOk = false, out = ethContOut, trendingRegime = true,
+        )
+        assertTrue("ETH with RLS Edge > 0 and TRENDING must bypass FLOW_CONTRADICTION", ethContOut.nonContradicting)
 
         // 4. End-to-end FastBrainActor in RANGING: 1.25 bps spread + -0.50 bps lead noise must NOT reject with SPREAD_TOO_TIGHT or LEAD_NOT_POSITIVE
         var fakeNow = 1_700_003_000_000L

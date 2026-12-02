@@ -422,6 +422,7 @@ object ContinuumConvictionEngine {
         hasBtcLeadDrift: Boolean,
         absorptionReboundOk: Boolean,
         out: MutableContinuumResult,
+        trendingRegime: Boolean = false,
     ): MutableContinuumResult {
         val oEma = if (ofiEma.isFinite()) ofiEma else 0.0
         val oGate = min(0.28, max(0.08, if (ofiGate.isFinite()) ofiGate else 0.16))
@@ -488,9 +489,14 @@ object ContinuumConvictionEngine {
         val toxicityGuardOk = compTox < 0.62 && hb < hbEntry
         val harvestQualityOk = !harvestModeActive || spScore <= 0.15
         val floorPassed = score > 0.0 && (oEma > 0.0 || hRatio > 0.0 || squeezeActive)
-        val nonContradicting = min(oEma, hRatio) >= -0.08 &&
-            (!hasLead || leadDeltaBps >= -0.60 * advBps) &&
-            !(oEma < -0.02 && velZ < -0.35)
+        val ethRlsTrendBypass = (symbolIndex == SovereignConfig.ETH_INDEX) &&
+            (edgeScore > 0.0) &&
+            trendingRegime
+        val nonContradicting = ethRlsTrendBypass || (
+            min(oEma, hRatio) >= -0.08 &&
+                (!hasLead || leadDeltaBps >= -0.60 * advBps) &&
+                !(oEma < -0.02 && velZ < -0.35)
+            )
         val isPaperForced = paperTrading && forceTradeMode
         val minVelZFloor = if (absorptionReboundOk) -2.20 else -0.25
         val directionalAligned = if (isPaperForced) {

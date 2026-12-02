@@ -141,6 +141,8 @@ data class BayesianBrainDiagnostics(
     val edgeMean: Double = 0.0,
     val edgeStd: Double = 0.5,
     val edgeScore: Double = 0.0,
+    val deltaHawkes: Double = 0.0,
+    val lastLambdaT: Double = 0.995,
     val rlsUpdatesCount: Int = 0,
 )
 
@@ -157,11 +159,24 @@ data class PersistedBayesianBrainState(
 object BayesianMath {
     const val DIM: Int = 6
     const val RLS_GAMMA: Double = 0.97
+    const val RLS_LAMBDA_BASE: Double = 0.96
+    const val RLS_LAMBDA_SCALE: Double = 0.035
+    const val HAWKES_BASELINE_FILTER: Double = 0.85
     const val RLS_ETA_P: Double = 0.02
     const val RLS_P_MIN: Double = 0.01
     const val RLS_P_MAX: Double = 2.0
     const val HMM_SIGMA_MIN: Double = 0.12
     const val PROB_FLOOR: Double = 1e-9
+
+    fun computeDeltaHawkes(rawHawkes: Double): Double {
+        val h = if (rawHawkes.isFinite()) rawHawkes else HAWKES_BASELINE_FILTER
+        return clip(h - HAWKES_BASELINE_FILTER, -HAWKES_BASELINE_FILTER, 2.0)
+    }
+
+    fun computeVariableForgetting(klSurprise: Double): Double {
+        val kl = if (klSurprise.isFinite() && klSurprise > 0.0) klSurprise else 0.0
+        return clip(RLS_LAMBDA_BASE + RLS_LAMBDA_SCALE * exp(-kl), RLS_LAMBDA_BASE, RLS_LAMBDA_BASE + RLS_LAMBDA_SCALE)
+    }
 
     val TRANSITION_MATRIX = arrayOf(
         doubleArrayOf(0.92, 0.06, 0.02),
@@ -229,6 +244,7 @@ class ContextStatsHolder {
     var meanLiquidityVacuum: Double = 0.0
     var innovSurprise: Double = 0.0
     var ewmaFeedJitterMs: Double = 0.0
+    var deltaHawkes: Double = 0.0
     var riskOffActive: Boolean = false
 }
 
@@ -251,6 +267,8 @@ class BayesianSupervisor(
 
     private var currentRegime: SupervisorRegime = SupervisorRegime.RANGING
     private var rlsUpdatesCount: Int = 0
+    private var lastKlSurprise: Double = 0.0
+    private var lastLambdaT: Double = BayesianMath.RLS_LAMBDA_BASE + BayesianMath.RLS_LAMBDA_SCALE
     private var lastEvaluatedAtMs: Long = -1L
     private var lastDiagnostics = BayesianBrainDiagnostics()
 
@@ -377,11 +395,13 @@ class BayesianSupervisor(
         lastEvaluatedAtMs = -1L
 
         val d = state.lastDiagnostics
+        lastKlSurprise = max(0.0, finiteOr(d?.klSurprise ?: 0.0, 0.0))
+        lastLambdaT = BayesianMath.computeVariableForgetting(lastKlSurprise)
         lastDiagnostics = BayesianBrainDiagnostics(
             beliefs = BayesianBeliefs(beliefs[0], beliefs[1], beliefs[2]),
             regime = currentRegime,
             bayesianSurprise = clip(finiteOr(d?.bayesianSurprise ?: 0.0, 0.0), 0.0, 1.0),
-            klSurprise = max(0.0, finiteOr(d?.klSurprise ?: 0.0, 0.0)),
+            klSurprise = lastKlSurprise,
             innovationSurprise = max(0.0, finiteOr(d?.innovationSurprise ?: 0.0, 0.0)),
             uncertainty = clip(finiteOr(d?.uncertainty ?: 0.1, 0.1), 0.0, 1.0),
             orderflowEntropy = clip(finiteOr(d?.orderflowEntropy ?: 1.0, 1.0), 0.0, 1.0),
@@ -390,6 +410,8 @@ class BayesianSupervisor(
             edgeMean = finiteOr(d?.edgeMean ?: 0.0, 0.0),
             edgeStd = max(0.0, finiteOr(d?.edgeStd ?: 0.5, 0.5)),
             edgeScore = clip(finiteOr(d?.edgeScore ?: 0.0, 0.0), -1.0, 1.0),
+            deltaHawkes = finiteOr(d?.deltaHawkes ?: 0.0, 0.0),
+            lastLambdaT = lastLambdaT,
             rlsUpdatesCount = rlsUpdatesCount,
         )
         return true
@@ -408,6 +430,8 @@ class BayesianSupervisor(
         resetCovarianceToIdentity()
         currentRegime = SupervisorRegime.RANGING
         rlsUpdatesCount = 0
+        lastKlSurprise = 0.0
+        lastLambdaT = BayesianMath.RLS_LAMBDA_BASE + BayesianMath.RLS_LAMBDA_SCALE
         lastEvaluatedAtMs = -1L
         lastDiagnostics = BayesianBrainDiagnostics()
     }
@@ -504,6 +528,9 @@ class BayesianSupervisor(
         val riskOffActive = summary.riskOffActive
         val compositeToxicity = clip(max(meanSpoofScore, max(meanLiquidityVacuum, effectiveAdverseCancelRate)), 0.0, 1.0)
 
+        // SPARLS Feature Ablation: drop saturated raw Hawkes (~0.89), replace with filtered Delta_Hawkes = Hawkes - 0.85
+        val deltaHawkes = BayesianMath.computeDeltaHawkes(summary.meanHawkesIntensity)
+
         val ewmaRealizedEdgeBps = finiteOr(summary.ewmaRealizedEdgeBps, 0.0)
         val blendedEdgeBps = if (summary.closedTradesCount > 0) {
             0.80 * ewmaRealizedEdgeBps + 0.20 * clip(avgMarkout5sBps, -10.0, 20.0)
@@ -512,10 +539,10 @@ class BayesianSupervisor(
         }
 
         out[0] = 1.0
-        out[1] = clip(meanRegimeScore, 0.0, 1.0)
+        out[1] = clip(meanRegimeScore + 0.15 * max(0.0, deltaHawkes), 0.0, 1.0)
         out[2] = clip(2.0 * (marketBreadth - 0.5), -1.0, 1.0)
         out[3] = tanh(ln(clip(meanRhoSigma, 0.25, 4.0)))
-        out[4] = compositeToxicity
+        out[4] = clip(compositeToxicity + 0.10 * max(0.0, deltaHawkes), 0.0, 1.0)
         out[5] = clip(blendedEdgeBps / 15.0, -1.0, 1.0)
 
         statsOut.meanRegimeScore = meanRegimeScore
@@ -527,14 +554,21 @@ class BayesianSupervisor(
         statsOut.meanLiquidityVacuum = meanLiquidityVacuum
         statsOut.innovSurprise = innovSurprise
         statsOut.ewmaFeedJitterMs = ewmaFeedJitterMs
+        statsOut.deltaHawkes = deltaHawkes
         statsOut.riskOffActive = riskOffActive
         return statsOut
     }
 
     /**
-     * Online rank-1 Discounted Sherman-Morrison RLS update (O(36) scalar loops).
+     * Online rank-1 Variable-Forgetting Sherman-Morrison RLS update (O(36) scalar loops):
+     *   lambda_t = 0.96 + 0.035 * exp(-KL_Surprise)
      */
-    fun recordReward(rewardBps: Double, entryContext: DoubleArray, slRiskBps: Double = 35.0) {
+    fun recordReward(
+        rewardBps: Double,
+        entryContext: DoubleArray,
+        slRiskBps: Double = 35.0,
+        klSurpriseOverride: Double = lastKlSurprise,
+    ) {
         if (!rewardBps.isFinite() || entryContext.size < BayesianMath.DIM) return
         val x = ctxScratch
         for (i in 0 until BayesianMath.DIM) {
@@ -559,7 +593,9 @@ class BayesianSupervisor(
 
         var xPg = 0.0
         for (i in 0 until dim) xPg += x[i] * g[i]
-        val kappa = max(BayesianMath.RLS_GAMMA, BayesianMath.RLS_GAMMA + xPg)
+        val lambdaT = BayesianMath.computeVariableForgetting(klSurpriseOverride)
+        lastLambdaT = lambdaT
+        val kappa = max(lambdaT, lambdaT + xPg)
 
         for (i in 0 until dim) k[i] = g[i] / kappa
 
@@ -575,7 +611,7 @@ class BayesianSupervisor(
             theta[i] = clip(theta[i] + k[i] * err, -5.0, 5.0)
         }
 
-        val invGamma = 1.0 / BayesianMath.RLS_GAMMA
+        val invGamma = 1.0 / lambdaT
         for (i in 0 until dim) {
             for (j in i until dim) {
                 val rawIj = (p[i * dim + j] - k[i] * g[j]) * invGamma
@@ -606,7 +642,7 @@ class BayesianSupervisor(
         }
 
         rlsUpdatesCount += 1
-        lastDiagnostics = lastDiagnostics.copy(rlsUpdatesCount = rlsUpdatesCount)
+        lastDiagnostics = lastDiagnostics.copy(lastLambdaT = lambdaT, rlsUpdatesCount = rlsUpdatesCount)
     }
 
     fun evaluate(summary: SupervisorTelemetrySummary, nowMs: Long = System.currentTimeMillis()): BrainSupervisorParams {
@@ -698,6 +734,8 @@ class BayesianSupervisor(
             klSurprise += b[k] * ln((b[k] + BayesianMath.PROB_FLOOR) / (bPrior[k] + BayesianMath.PROB_FLOOR))
         }
         if (!klSurprise.isFinite() || klSurprise < 0.0) klSurprise = 0.0
+        lastKlSurprise = klSurprise
+        lastLambdaT = BayesianMath.computeVariableForgetting(klSurprise)
 
         val jitterTerm = tanh(stats.ewmaFeedJitterMs / 400.0)
         val innovTerm = tanh(0.5 * max(0.0, stats.innovSurprise - 1.0))

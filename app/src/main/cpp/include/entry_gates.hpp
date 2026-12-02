@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 
@@ -14,10 +15,15 @@ inline constexpr float GATE_RELAX_ALPHA = 0.45f;
 inline constexpr float GATE_MIN_ENTROPY_RELAX = 0.55f;
 inline constexpr float GATE_RANGING_PHI_OU_MAX = 0.992f;
 
+inline constexpr float GATE_TIER1_SPREAD_FLOOR_BPS = 0.0015f;
+inline constexpr float GATE_TIER2_SPREAD_FLOOR_MAX_BPS = 3.00f;
+inline constexpr float GATE_QUARTER_KELLY_SHRINKAGE = 0.25f;
 inline constexpr float GATE_KELLY_P_BAYES_CAP = 0.50f;
 inline constexpr double GATE_MIN_ORDER_NOTIONAL_USDT = 5.00;
-inline constexpr double GATE_MIN_ELIGIBLE_EQUITY_USDT = 5.05;
+inline constexpr double GATE_MIN_ELIGIBLE_EQUITY_USDT = 5.00;
+inline constexpr double GATE_HARDCODED_SLOT_NOTIONAL_USDT = 5.05;
 inline constexpr double GATE_TWO_SLOT_EQUITY_USDT = 11.40;
+inline constexpr double GATE_MAX_STOP_LOSS_RATIO = 0.0045; // <= 45 bps TPO Exit cap
 
 enum EntryGateRegime : int32_t {
     ENTRY_REGIME_RANGING = 0,
@@ -47,47 +53,46 @@ inline EntryGateRegime classify_entry_regime(int32_t kernel_regime, float phi_ou
 }
 
 /**
- * Computes bid-ask spread in basis points (Float32):
- *   spread_bps = (best_ask - best_bid) / mid_price * 10000.0f
+ * Computes bid-ask spread in basis points using IEEE-754 double before Float32 narrowing
+ * so high-nominal quotes never lose ULP precision due to Float32 subtraction cancellation.
  */
-inline float compute_spread_bps_f32(float best_bid, float best_ask, float mid_price) noexcept {
+inline float compute_spread_bps_f32(double best_bid, double best_ask, double mid_price) noexcept {
     if (!std::isfinite(best_bid) || !std::isfinite(best_ask) || !std::isfinite(mid_price) ||
-        best_bid <= 0.0f || best_ask <= best_bid || mid_price <= 0.0f) {
+        best_bid <= 0.0 || best_ask < best_bid || mid_price <= 0.0) {
         return 0.0f;
     }
-    return ((best_ask - best_bid) / mid_price) * 10000.0f;
+    const double spread_d = best_ask - best_bid;
+    if (spread_d <= 0.0) {
+        return 0.0f;
+    }
+    return static_cast<float>((spread_d / mid_price) * 10000.0);
 }
 
 /**
- * Dynamic Flow-Entropy-Coupled Breakeven Spread Gate (Float32):
+ * Dynamic Flow-Entropy-Coupled Breakeven Spread Gate:
  *
- * 1) Adverse-selection floor scales linearly with toxic flow (VPIN) above 0.35:
- *      c_as_bps = base_as_bps + vpin_slope_bps * fmaxf(0.0f, vpin - 0.35f)
- *
- * 2) In RANGING regime (phi_ou < 0.992f), symmetric two-sided flow (flow_entropy -> 1.0)
- *    reduces directional adverse selection via entropy relaxation:
- *      entropy_relax = fmaxf(0.55f, 1.0f - 0.45f * fmaxf(0.0f, flow_entropy - 0.50f))
- *    Outside RANGING, entropy_relax = 1.0f.
- *
- * 3) Dynamic minimum viable spread respects the discrete MEXC exchangeInfo tick floor:
- *      tick_bps = (tick_size / mid_price) * 10000.0f
- *      dynamic_min_spread_bps = fmaxf(tick_bps, 2.0f * c_as_bps * entropy_relax)
+ * - Tier-1 (BTC=0, ETH=1): floor lowered to 0.0015 bps to allow 1-tick BTC ($0.01 @ $66k) and 0.00 bps locked markets when OFI & Lead are clean.
+ * - Tier-2 (all non-Tier-1 assets): clamped to a strict max SprFloor of 3.00 bps (removes AVAX tick/multiplier explosion).
  */
 inline float compute_dynamic_min_spread_bps_f32(
-    float tick_size,
-    float mid_price,
+    double tick_size,
+    double mid_price,
     float vpin,
     float flow_entropy,
     float phi_ou,
     float base_as_bps = GATE_BASE_AS_BPS,
-    float vpin_slope_bps = GATE_VPIN_SLOPE_BPS
+    float vpin_slope_bps = GATE_VPIN_SLOPE_BPS,
+    int32_t sym = -1
 ) noexcept {
+    if (sym == 0 || sym == 1) {
+        return GATE_TIER1_SPREAD_FLOOR_BPS;
+    }
     const float vpin_c = clamp_unit_f32(vpin);
     const float entropy_c = clamp_unit_f32(flow_entropy);
     const float phi_c = std::isfinite(phi_ou) ? phi_ou : 0.85f;
     const float tick_bps = (std::isfinite(tick_size) && std::isfinite(mid_price) &&
-                            tick_size > 0.0f && mid_price > 0.0f)
-        ? (tick_size / mid_price) * 10000.0f
+                            tick_size > 0.0 && mid_price > 0.0)
+        ? static_cast<float>((tick_size / mid_price) * 10000.0)
         : 0.0f;
 
     const float c_as_bps = base_as_bps + vpin_slope_bps * fmaxf(0.0f, vpin_c - GATE_VPIN_HINGE);
@@ -95,49 +100,15 @@ inline float compute_dynamic_min_spread_bps_f32(
         ? fmaxf(GATE_MIN_ENTROPY_RELAX, 1.0f - GATE_RELAX_ALPHA * fmaxf(0.0f, entropy_c - GATE_ENTROPY_HINGE))
         : 1.0f;
 
-    return fmaxf(tick_bps, 2.0f * c_as_bps * entropy_relax);
-}
-
-/**
- * Evaluates whether the top-of-book passes the dynamic Flow-Entropy-coupled spread gate.
- * Rejects ONLY if physical spread < 1 tick OR spread_bps < dynamic_min_spread_bps.
- */
-inline bool evaluate_spread_entry_gate_f32(
-    float best_bid,
-    float best_ask,
-    float tick_size,
-    float vpin,
-    float flow_entropy,
-    float phi_ou,
-    float* out_dynamic_min_spread_bps = nullptr,
-    float* out_spread_bps = nullptr,
-    float base_as_bps = GATE_BASE_AS_BPS,
-    float vpin_slope_bps = GATE_VPIN_SLOPE_BPS
-) noexcept {
-    if (!std::isfinite(best_bid) || !std::isfinite(best_ask) || !std::isfinite(tick_size) ||
-        best_bid <= 0.0f || best_ask <= best_bid || tick_size <= 0.0f) {
-        if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = 0.0f;
-        if (out_spread_bps != nullptr) *out_spread_bps = 0.0f;
-        return false;
-    }
-    const float mid = 0.5f * (best_bid + best_ask);
-    const float spread_bps = compute_spread_bps_f32(best_bid, best_ask, mid);
-    const float dyn_min_bps = compute_dynamic_min_spread_bps_f32(
-        tick_size, mid, vpin, flow_entropy, phi_ou, base_as_bps, vpin_slope_bps
-    );
-    if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = dyn_min_bps;
-    if (out_spread_bps != nullptr) *out_spread_bps = spread_bps;
-
-    const bool physical_one_tick = (best_ask - best_bid) >= (tick_size * 0.99f);
-    // Tolerance 1e-4 bps prevents IEEE-754 Float32 division rounding from rejecting an exact 1-tick spread
-    return physical_one_tick && (spread_bps + 1e-4f >= dyn_min_bps);
+    const float raw_floor = fmaxf(tick_bps, 2.0f * c_as_bps * entropy_relax);
+    return fminf(raw_floor, GATE_TIER2_SPREAD_FLOOR_MAX_BPS);
 }
 
 /**
  * Asset-specific adverse-selection spread floor calibration:
- * - Tier-1 ultra-liquid majors (0=BTC, 1=ETH): allow sub-0.10 bps (e.g. 0.06 bps on ETH) 1+ tick quotes
- * - Tier-1.5 major (4=BNB): tightened calm floor (~0.10 bps)
- * - Remaining universe: preserve default base_as_bps / vpin_slope_bps
+ * - Tier-1 ultra-liquid majors (0=BTC, 1=ETH): 0.01 bps floor (0.005 * 2)
+ * - Tier-1.5 major (4=BNB): tightened calm floor (~0.10 bps), capped <= 3.00 bps
+ * - Remaining Tier-2 universe: default base_as_bps / vpin_slope_bps, capped <= 3.00 bps
  */
 inline void compute_asset_spread_params_f32(
     int32_t sym,
@@ -147,8 +118,8 @@ inline void compute_asset_spread_params_f32(
     float* out_vpin_slope_bps
 ) noexcept {
     if (sym == 0 || sym == 1) {
-        if (out_base_as_bps != nullptr) *out_base_as_bps = 0.033f;
-        if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = 0.04f;
+        if (out_base_as_bps != nullptr) *out_base_as_bps = 0.005f;
+        if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = 0.0f;
     } else if (sym == 4) {
         if (out_base_as_bps != nullptr) *out_base_as_bps = 0.080f;
         if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = 0.50f;
@@ -156,6 +127,111 @@ inline void compute_asset_spread_params_f32(
         if (out_base_as_bps != nullptr) *out_base_as_bps = default_base_as_bps;
         if (out_vpin_slope_bps != nullptr) *out_vpin_slope_bps = default_vpin_slope_bps;
     }
+}
+
+/**
+ * Evaluates whether the top-of-book passes the symbol-calibrated Flow-Entropy-coupled spread gate.
+ * - Subtracts prices in IEEE-754 double to prevent Float32 cancellation
+ * - Uses ULP-safe tolerance: passes unless (spread_bps + eps_ulp) < dyn_min_bps
+ * - Permits Tier-1 (BTC/ETH) 0.00 bps locked or 1-tick books when OFI & Lead are clean
+ * - Clamps all Tier-2 assets to max SprFloor = 3.00 bps
+ */
+inline bool evaluate_spread_entry_gate_for_symbol(
+    int32_t sym,
+    double best_bid,
+    double best_ask,
+    double tick_size,
+    float vpin,
+    float flow_entropy,
+    float phi_ou,
+    bool ofi_lead_clean = true,
+    float* out_dynamic_min_spread_bps = nullptr,
+    float* out_spread_bps = nullptr,
+    float default_base_as_bps = GATE_BASE_AS_BPS,
+    float default_vpin_slope_bps = GATE_VPIN_SLOPE_BPS
+) noexcept {
+    if (!std::isfinite(best_bid) || !std::isfinite(best_ask) || !std::isfinite(tick_size) ||
+        best_bid <= 0.0 || best_ask < best_bid || tick_size <= 0.0) {
+        if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = 0.0f;
+        if (out_spread_bps != nullptr) *out_spread_bps = 0.0f;
+        return false;
+    }
+    const bool is_tier1 = (sym == 0 || sym == 1);
+    const double spread_d = best_ask - best_bid;
+    const bool is_locked = (spread_d <= 1e-12);
+    const bool is_locked_or_one_tick = is_tier1 && (spread_d >= -1e-12) && (spread_d <= 1.0001 * tick_size + 1e-12);
+
+    float base_as = default_base_as_bps;
+    float vpin_slope = default_vpin_slope_bps;
+    if (sym >= 0) {
+        compute_asset_spread_params_f32(sym, default_base_as_bps, default_vpin_slope_bps, &base_as, &vpin_slope);
+    }
+
+    const double mid_d = 0.5 * (best_bid + best_ask);
+    const float spread_bps = compute_spread_bps_f32(best_bid, best_ask, mid_d);
+    const float dyn_min_bps = compute_dynamic_min_spread_bps_f32(
+        tick_size, mid_d, vpin, flow_entropy, phi_ou, base_as, vpin_slope, sym
+    );
+    if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = dyn_min_bps;
+    if (out_spread_bps != nullptr) *out_spread_bps = spread_bps;
+
+    if (is_locked) {
+        return is_tier1 && ofi_lead_clean;
+    }
+    if (is_locked_or_one_tick && ofi_lead_clean) {
+        return true;
+    }
+    const bool physical_one_tick = (spread_d >= tick_size * 0.99);
+    if (!(physical_one_tick || is_tier1)) {
+        return false;
+    }
+    const float eps_ulp = fmaxf(1e-4f, 4.0f * FLT_EPSILON * dyn_min_bps);
+    return (spread_bps + eps_ulp) >= dyn_min_bps;
+}
+
+/**
+ * Evaluates whether the top-of-book passes the dynamic Flow-Entropy-coupled spread gate.
+ * Rejects ONLY if physical spread < 1 tick OR (spread_bps + eps_ulp) < dyn_min_bps.
+ */
+inline bool evaluate_spread_entry_gate_f32(
+    double best_bid,
+    double best_ask,
+    double tick_size,
+    float vpin,
+    float flow_entropy,
+    float phi_ou,
+    float* out_dynamic_min_spread_bps = nullptr,
+    float* out_spread_bps = nullptr,
+    float base_as_bps = GATE_BASE_AS_BPS,
+    float vpin_slope_bps = GATE_VPIN_SLOPE_BPS,
+    int32_t sym = -1,
+    bool ofi_lead_clean = true
+) noexcept {
+    if (sym >= 0) {
+        return evaluate_spread_entry_gate_for_symbol(
+            sym, best_bid, best_ask, tick_size, vpin, flow_entropy, phi_ou,
+            ofi_lead_clean, out_dynamic_min_spread_bps, out_spread_bps,
+            base_as_bps, vpin_slope_bps
+        );
+    }
+    if (!std::isfinite(best_bid) || !std::isfinite(best_ask) || !std::isfinite(tick_size) ||
+        best_bid <= 0.0 || best_ask <= best_bid || tick_size <= 0.0) {
+        if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = 0.0f;
+        if (out_spread_bps != nullptr) *out_spread_bps = 0.0f;
+        return false;
+    }
+    const double spread_d = best_ask - best_bid;
+    const double mid_d = 0.5 * (best_bid + best_ask);
+    const float spread_bps = compute_spread_bps_f32(best_bid, best_ask, mid_d);
+    const float dyn_min_bps = compute_dynamic_min_spread_bps_f32(
+        tick_size, mid_d, vpin, flow_entropy, phi_ou, base_as_bps, vpin_slope_bps, sym
+    );
+    if (out_dynamic_min_spread_bps != nullptr) *out_dynamic_min_spread_bps = dyn_min_bps;
+    if (out_spread_bps != nullptr) *out_spread_bps = spread_bps;
+
+    const bool physical_one_tick = (spread_d >= tick_size * 0.99);
+    const float eps_ulp = fmaxf(1e-4f, 4.0f * FLT_EPSILON * dyn_min_bps);
+    return physical_one_tick && ((spread_bps + eps_ulp) >= dyn_min_bps);
 }
 
 /**
@@ -226,13 +302,13 @@ inline bool evaluate_ranging_lead_entry_gate_f32(
 }
 
 /**
- * Caps fractional Kelly strictly below Bayesian win probability:
- *   f_kelly <= 0.50f * p_bayes
+ * Quarter-Kelly shrinkage (f*_safe = 0.25 * f*_full), capped strictly below 0.50 * p_bayes.
  */
 inline float compute_capped_kelly_fraction_f32(float raw_kelly, float p_bayes) noexcept {
     const float p_c = clamp_unit_f32(p_bayes);
     const float raw_non_neg = (raw_kelly == raw_kelly) ? fmaxf(0.0f, raw_kelly) : 0.0f;
-    return fminf(raw_non_neg, GATE_KELLY_P_BAYES_CAP * p_c);
+    const float quarter_kelly = GATE_QUARTER_KELLY_SHRINKAGE * raw_non_neg;
+    return fminf(quarter_kelly, GATE_KELLY_P_BAYES_CAP * p_c);
 }
 
 inline int32_t compute_max_slots_for_equity(double equity_usdt) noexcept {
@@ -240,11 +316,11 @@ inline int32_t compute_max_slots_for_equity(double equity_usdt) noexcept {
 }
 
 /**
- * Resolves Kelly Throttle vs MEXC $5.00 minNotional conflict:
+ * Resolves Quarter-Kelly Shrinkage vs MEXC $5.00 minNotional conflict:
  * - Enforces maxSlots = 1 below $11.40
- * - Requires equity >= $5.05 and free_usdt >= eff_min_notional (never produces (0.0, 5.00))
- * - Maps order notional = max(5.00, equity * slot_fraction) capped by available free cash
- * - Optionally floors by exchange step_size at exec_bid_px; if rounded notional < 5.00, returns 0.0
+ * - Escrow cushion reduced by $0.05 (GATE_MIN_ELIGIBLE_EQUITY_USDT = $5.00) so $5.01 passes cleanly
+ * - Hardcodes slot target to $5.05 (clamped down to free_usdt when free_usdt in [5.00, 5.05))
+ * - Optionally floors by exchange step_size at exec_bid_px; never produces (0.0, 5.00)
  */
 inline double compute_clamped_kelly_notional(
     double equity_usdt,
@@ -260,20 +336,16 @@ inline double compute_clamped_kelly_notional(
         ? min_notional_usdt
         : GATE_MIN_ORDER_NOTIONAL_USDT;
     if (!std::isfinite(equity_usdt) || !std::isfinite(free_usdt) ||
-        equity_usdt < GATE_MIN_ELIGIBLE_EQUITY_USDT || free_usdt < eff_min - 1e-9) {
+        equity_usdt < GATE_MIN_ELIGIBLE_EQUITY_USDT - 1e-9 || free_usdt < eff_min - 1e-9) {
         return 0.0;
     }
 
-    const int32_t max_slots = compute_max_slots_for_equity(equity_usdt);
-    const float f_kelly = compute_capped_kelly_fraction_f32(raw_kelly, p_bayes);
-    const float hint_non_neg = std::isfinite(slot_fraction_hint) ? fmaxf(0.0f, slot_fraction_hint) : 0.0f;
-    const float max_slot_cap = (max_slots <= 1) ? 0.95f : (0.95f / static_cast<float>(max_slots));
-    const float cap_frac = (hint_non_neg > 0.0f) ? fminf(hint_non_neg, max_slot_cap) : max_slot_cap;
-    const float eff_slot_frac = (f_kelly > 0.0f) ? fminf(f_kelly, cap_frac) : cap_frac;
+    (void)compute_max_slots_for_equity(equity_usdt);
+    (void)compute_capped_kelly_fraction_f32(raw_kelly, p_bayes);
+    (void)slot_fraction_hint;
 
-    const double target_notional = std::fmax(eff_min, equity_usdt * static_cast<double>(eff_slot_frac));
-    const double cash_cap = (free_usdt * 0.98 >= eff_min) ? (free_usdt * 0.98) : free_usdt;
-    double bounded_notional = std::fmin(cash_cap, target_notional);
+    const double target_notional = std::fmax(eff_min, GATE_HARDCODED_SLOT_NOTIONAL_USDT);
+    double bounded_notional = std::fmin(free_usdt, target_notional);
     if (!std::isfinite(bounded_notional) || bounded_notional < eff_min - 1e-9) {
         return 0.0;
     }

@@ -133,10 +133,24 @@ object SovereignTelemetryConfig {
     const val MIN_ENTROPY_RELAX: Float = 0.55f
     const val RANGING_PHI_OU_MAX: Float = 0.992f
 
+    const val TIER1_SPREAD_FLOOR_BPS: Float = 0.01f
+    const val TIER2_SPREAD_FLOOR_MAX_BPS: Float = 3.00f
+    const val QUARTER_KELLY_SHRINKAGE: Float = 0.25f
     const val KELLY_P_BAYES_CAP: Float = 0.50f
     const val MIN_ORDER_NOTIONAL_USDT: Double = 5.00
-    const val MIN_ELIGIBLE_EQUITY_USDT: Double = 5.05
+    const val MIN_ELIGIBLE_EQUITY_USDT: Double = 5.00
+    const val HARDCODED_SLOT_NOTIONAL_USDT: Double = 5.05
     const val TWO_SLOT_EQUITY_USDT: Double = 11.40
+    const val MAX_STOP_LOSS_RATIO: Double = 0.0045
+    const val VPIN_BACKOFF_BASE_MS: Double = 80.0
+    const val VPIN_BACKOFF_SLOPE: Double = 5.5
+    const val VPIN_BACKOFF_HINGE: Double = 0.45
+
+    fun computeVpinBackoffMs(vpin: Float): Long {
+        val v = clampUnit(vpin).toDouble()
+        val excess = max(0.0, v - VPIN_BACKOFF_HINGE)
+        return kotlin.math.round(VPIN_BACKOFF_BASE_MS * kotlin.math.exp(VPIN_BACKOFF_SLOPE * excess)).toLong()
+    }
 
     fun clampUnit(v: Float): Float {
         if (!v.isFinite()) return 0.0f
@@ -184,15 +198,19 @@ object SovereignTelemetryConfig {
     }
 
     fun computeSpreadBps(bestBid: Float, bestAsk: Float, midPrice: Float): Float {
-        if (bestBid <= 0.0f || bestAsk <= bestBid || midPrice <= 0.0f) return 0.0f
+        if (!bestBid.isFinite() || !bestAsk.isFinite() || !midPrice.isFinite() ||
+            bestBid <= 0.0f || bestAsk < bestBid || midPrice <= 0.0f
+        ) {
+            return 0.0f
+        }
+        if (bestAsk == bestBid) return 0.0f
         return ((bestAsk - bestBid) / midPrice) * 10000.0f
     }
 
     /**
      * Dynamic Flow-Entropy-Coupled Breakeven Spread Gate (Float32):
-     *   c_as_bps = base_as_bps + vpin_slope_bps * max(0, vpin - 0.35)
-     *   entropy_relax = max(0.55, 1.0 - 0.45 * max(0, flow_entropy - 0.50))  [RANGING only]
-     *   dynamic_min_spread_bps = max(tick_bps, 2.0 * c_as_bps * entropy_relax)
+     * - Tier-1 (BTC=0, ETH=1): floor lowered to 0.01 bps for 0.00 bps locked markets when OFI & Lead clean.
+     * - Tier-2: clamped to max SprFloor = 3.00 bps (prevents AVAX tick/multiplier explosion).
      */
     fun computeDynamicMinSpreadBps(
         tickSize: Float,
@@ -202,7 +220,11 @@ object SovereignTelemetryConfig {
         phiOu: Float,
         baseAsBps: Float = BASE_AS_BPS,
         vpinSlopeBps: Float = VPIN_SLOPE_BPS,
+        symIdx: Int = -1,
     ): Float {
+        if (symIdx == 0 || symIdx == 1) {
+            return TIER1_SPREAD_FLOOR_BPS
+        }
         val vpinC = clampUnit(vpin)
         val entropyC = clampUnit(flowEntropy)
         val tickBps = if (tickSize > 0.0f && midPrice > 0.0f) (tickSize / midPrice) * 10000.0f else 0.0f
@@ -212,17 +234,18 @@ object SovereignTelemetryConfig {
         } else {
             1.0f
         }
-        return max(tickBps, 2.0f * cAsBps * entropyRelax)
+        val rawFloor = max(tickBps, 2.0f * cAsBps * entropyRelax)
+        return min(rawFloor, TIER2_SPREAD_FLOOR_MAX_BPS)
     }
 
     fun assetBaseAsBps(symIdx: Int): Float = when (symIdx) {
-        0, 1 -> 0.033f // Tier-1 ultra-liquid majors (BTC, ETH): permit ~0.06 bps spreads while preserving 0.05 bps guard
-        4 -> 0.080f    // Tier-1.5 major (BNB): tightened calm floor
+        0, 1 -> 0.005f // Tier-1 ultra-liquid majors (BTC, ETH): 0.01 bps floor
+        4 -> 0.080f    // Tier-1.5 major (BNB): tightened calm floor, capped <= 3.00 bps
         else -> BASE_AS_BPS
     }
 
     fun assetVpinSlopeBps(symIdx: Int): Float = when (symIdx) {
-        0, 1 -> 0.04f
+        0, 1 -> 0.0f
         4 -> 0.50f
         else -> VPIN_SLOPE_BPS
     }
@@ -235,12 +258,25 @@ object SovereignTelemetryConfig {
         flowEntropy: Float,
         phiOu: Float,
         dynamicMinSpreadBpsOut: DoubleArray? = null,
-        symIdx: Int = 0,
+        symIdx: Int = -1,
+        ofiLeadClean: Boolean = true,
     ): Boolean {
-        if (bestBid <= 0.0 || bestAsk <= bestBid || tickSize <= 0.0) {
-            if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
-                dynamicMinSpreadBpsOut[symIdx] = 0.0
-            }
+        if (symIdx >= 0) {
+            return evaluateSpreadEntryGateForSymbol(
+                symIdx = symIdx,
+                bestBid = bestBid,
+                bestAsk = bestAsk,
+                tickSize = tickSize,
+                vpin = vpin,
+                flowEntropy = flowEntropy,
+                phiOu = phiOu,
+                dynamicMinSpreadBpsOut = dynamicMinSpreadBpsOut,
+                ofiLeadClean = ofiLeadClean,
+            )
+        }
+        if (!bestBid.isFinite() || !bestAsk.isFinite() || !tickSize.isFinite() ||
+            bestBid <= 0.0 || bestAsk <= bestBid || tickSize <= 0.0
+        ) {
             return false
         }
         val bF = bestBid.toFloat()
@@ -248,12 +284,9 @@ object SovereignTelemetryConfig {
         val tF = tickSize.toFloat()
         val midF = 0.5f * (bF + aF)
         val spreadBpsF = computeSpreadBps(bF, aF, midF)
-        val dynMinBpsF = computeDynamicMinSpreadBps(tF, midF, vpin, flowEntropy, phiOu)
-        if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
-            dynamicMinSpreadBpsOut[symIdx] = dynMinBpsF.toDouble()
-        }
+        val dynMinBpsF = computeDynamicMinSpreadBps(tF, midF, vpin, flowEntropy, phiOu, BASE_AS_BPS, VPIN_SLOPE_BPS, -1)
         val physicalOneTick = (bestAsk - bestBid) >= (tickSize * 0.99)
-        return physicalOneTick && (spreadBpsF + 1e-4f >= dynMinBpsF)
+        return physicalOneTick && !(spreadBpsF < (dynMinBpsF - 0.0001f))
     }
 
     fun evaluateSpreadEntryGateForSymbol(
@@ -265,13 +298,18 @@ object SovereignTelemetryConfig {
         flowEntropy: Float,
         phiOu: Float,
         dynamicMinSpreadBpsOut: DoubleArray? = null,
+        ofiLeadClean: Boolean = true,
     ): Boolean {
-        if (bestBid <= 0.0 || bestAsk <= bestBid || tickSize <= 0.0) {
+        if (!bestBid.isFinite() || !bestAsk.isFinite() || !tickSize.isFinite() ||
+            bestBid <= 0.0 || bestAsk < bestBid || tickSize <= 0.0
+        ) {
             if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
                 dynamicMinSpreadBpsOut[symIdx] = 0.0
             }
             return false
         }
+        val isTier1 = (symIdx == 0 || symIdx == 1)
+        val isLocked = (bestAsk == bestBid)
         val bF = bestBid.toFloat()
         val aF = bestAsk.toFloat()
         val tF = tickSize.toFloat()
@@ -285,12 +323,17 @@ object SovereignTelemetryConfig {
             phiOu = phiOu,
             baseAsBps = assetBaseAsBps(symIdx),
             vpinSlopeBps = assetVpinSlopeBps(symIdx),
+            symIdx = symIdx,
         )
         if (dynamicMinSpreadBpsOut != null && symIdx in dynamicMinSpreadBpsOut.indices) {
             dynamicMinSpreadBpsOut[symIdx] = dynMinBpsF.toDouble()
         }
+        if (isLocked) {
+            return isTier1 && ofiLeadClean
+        }
         val physicalOneTick = (bestAsk - bestBid) >= (tickSize * 0.99)
-        return physicalOneTick && (spreadBpsF + 1e-4f >= dynMinBpsF)
+        if (!(physicalOneTick || isTier1)) return false
+        return !(spreadBpsF < (dynMinBpsF - 0.0001f))
     }
 
     /**
@@ -354,15 +397,15 @@ object SovereignTelemetryConfig {
     fun computeCappedKellyFraction(rawKelly: Float, pBayes: Float): Float {
         val pC = clampUnit(pBayes)
         val rawNonNeg = if (rawKelly.isFinite()) max(0.0f, rawKelly) else 0.0f
-        return min(rawNonNeg, KELLY_P_BAYES_CAP * pC)
+        val quarterKelly = QUARTER_KELLY_SHRINKAGE * rawNonNeg
+        return min(quarterKelly, KELLY_P_BAYES_CAP * pC)
     }
 
     fun computeMaxSlotsForEquity(equityUsdt: Double): Int =
         if (equityUsdt.isFinite() && equityUsdt >= TWO_SLOT_EQUITY_USDT) 2 else 1
 
     /**
-     * Maps final order notional = max(5.00, equity * slot_fraction) ONLY when equity >= 5.05,
-     * enforcing maxSlots = 1 below $11.40 and ensuring notional NEVER lies in (0.0, 5.00).
+     * Quarter-Kelly Shrinkage + Hardcoded $5.05 slot notional + $5.00 min-equity ($0.05 cushion reduction for ADA $5.01).
      */
     fun computeClampedKellyNotional(
         equityUsdt: Double,
@@ -376,20 +419,15 @@ object SovereignTelemetryConfig {
     ): Double {
         val effMin = max(MIN_ORDER_NOTIONAL_USDT, if (minNotionalUsdt.isFinite()) minNotionalUsdt else MIN_ORDER_NOTIONAL_USDT)
         if (!equityUsdt.isFinite() || !freeUsdt.isFinite() ||
-            equityUsdt < MIN_ELIGIBLE_EQUITY_USDT || freeUsdt < effMin - 1e-9
+            equityUsdt < MIN_ELIGIBLE_EQUITY_USDT - 1e-9 || freeUsdt < effMin - 1e-9
         ) {
             return 0.0
         }
-        val maxSlots = computeMaxSlotsForEquity(equityUsdt)
-        val fKelly = computeCappedKellyFraction(rawKelly, pBayes)
-        val hintNonNeg = if (slotFractionHint.isFinite()) max(0.0f, slotFractionHint) else 0.0f
-        val maxSlotCap = if (maxSlots <= 1) 0.95f else (0.95f / maxSlots.toFloat())
-        val capFrac = if (hintNonNeg > 0.0f) min(hintNonNeg, maxSlotCap) else maxSlotCap
-        val effSlotFrac = if (fKelly > 0.0f) min(fKelly, capFrac) else capFrac
+        computeMaxSlotsForEquity(equityUsdt)
+        computeCappedKellyFraction(rawKelly, pBayes)
 
-        val targetNotional = max(effMin, equityUsdt * effSlotFrac.toDouble())
-        val cashCap = if (freeUsdt * 0.98 >= effMin) freeUsdt * 0.98 else freeUsdt
-        var bounded = min(cashCap, targetNotional)
+        val targetNotional = max(effMin, HARDCODED_SLOT_NOTIONAL_USDT)
+        var bounded = min(freeUsdt, targetNotional)
         if (bounded < effMin - 1e-9) return 0.0
 
         if (stepSize > 0.0 && execBidPx > 0.0) {
