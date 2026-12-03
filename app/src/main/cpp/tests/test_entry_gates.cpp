@@ -160,7 +160,8 @@ static void test_dynamic_spread_gate_high_entropy_ranging() {
     assert(pass_avax_154);
     assert(dyn_min_bps <= GATE_TIER2_SPREAD_FLOOR_MAX_BPS + 1e-5f);
     assert(std::fabs(spread_bps - 1.54119f) < 0.01f);
-    const double avax_eq_ask = 6.4880 * (1.0 + static_cast<double>(dyn_min_bps) * 1e-4);
+    const double half_ratio = 0.5 * static_cast<double>(dyn_min_bps) * 1e-4;
+    const double avax_eq_ask = 6.4880 * (1.0 + half_ratio) / (1.0 - half_ratio);
     assert(evaluate_spread_entry_gate_for_symbol(5, 6.4880, avax_eq_ask, 0.001, 0.25f, 1.00f, 0.85f, true));
 
     // Case 5: ADA 1-tick ($0.1453 / $0.1454 = 6.88 bps) exceeds tick_bps floor and passes
@@ -280,7 +281,7 @@ static void test_zero_heap_allocations_hot_path() {
     for (int w = 0; w < 200; ++w) {
         t += 50'000'000LL;
         kernel.on_binance_book(2, 160.01, 25.0, 160.03, 25.0, t);
-        kernel.on_trade(2, 160.01, 0.5, (w % 2 == 0), false, t + 500'000LL);
+        kernel.on_trade(2, 160.01, 0.1, (w % 2 == 0), false, t + 500'000LL);
         kernel.on_tick(2, 160.00, 25.0, 160.02, 25.0, t + 1'000'000LL);
     }
 

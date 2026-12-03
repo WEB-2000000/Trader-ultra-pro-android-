@@ -246,7 +246,13 @@ class WsHub(
         private const val PARSE_RING_MASK = PARSE_RING_SLOTS - 1
         private const val LISTEN_KEY_RENEW_INTERVAL_MS = 25L * 60_000L
         private const val OPEN_ORDERS_SYNC_INTERVAL_MS = 10_000L
-        const val STALE_TICK_MAX_AGE_MS = 50L
+        private const val TIME_SYNC_INTERVAL_MS = 30_000L
+        private const val SKEW_RESYNC_COOLDOWN_MS = 5_000L
+        const val QUEUE_AGE_MAX_MS = 250L
+        const val FEED_AGE_MAX_MS_AGGRE = 2_500L
+        const val FEED_AGE_MAX_MS_RAW = 1_000L
+        const val DEFAULT_MIN_RTT_FLOOR_MS = 5L
+        const val STALE_TICK_MAX_AGE_MS = QUEUE_AGE_MAX_MS
     }
 
     private val wsDispatcher: Dispatcher = Dispatcher(
@@ -310,6 +316,18 @@ class WsHub(
         private set
     @Volatile private var mexcTimeSynced: Boolean = false
     @Volatile private var binanceTimeSynced: Boolean = false
+    @Volatile private var mexcMinRttMs: Long = Long.MAX_VALUE
+    @Volatile private var binanceMinRttMs: Long = Long.MAX_VALUE
+    @Volatile private var mexcMinRttFloorMs: Long = DEFAULT_MIN_RTT_FLOOR_MS
+    @Volatile private var binanceMinRttFloorMs: Long = DEFAULT_MIN_RTT_FLOOR_MS
+    @Volatile private var lastSkewResyncTriggerMs: Long = 0L
+    private val clockResyncInFlight = AtomicBoolean(false)
+    private val consecutiveClockSkewDrops = AtomicLong(0L)
+
+    fun getBaselineMinRttFloorMs(isBinance: Boolean): Long =
+        if (isBinance) binanceMinRttFloorMs else mexcMinRttFloorMs
+
+    fun getConsecutiveClockSkewDrops(): Long = consecutiveClockSkewDrops.get()
 
     private val depthResyncPending = BooleanArray(SovereignConfig.PAIR_COUNT)
     private val lastDepthResyncMs = LongArray(SovereignConfig.PAIR_COUNT)
@@ -434,17 +452,44 @@ class WsHub(
         nowMs: Long,
         timeOffsetMs: Long,
         clockSynced: Boolean = true,
+        msgType: Int = AsciiByteScanner.MSG_MEXC_BOOK_TICKER,
+        baselineMinRttFloorMs: Long = DEFAULT_MIN_RTT_FLOOR_MS,
     ): Boolean {
         val queueAgeMs = nowMs - receivedAtMs
-        if (queueAgeMs > STALE_TICK_MAX_AGE_MS) return true
+        if (queueAgeMs > QUEUE_AGE_MAX_MS) return true
         if (eventTsMs > 0L) {
-            val feedAgeMs = (receivedAtMs + timeOffsetMs) - eventTsMs
+            val rawFeedAgeMs = (receivedAtMs + timeOffsetMs) - eventTsMs
+            val clampedFloorMs = max(DEFAULT_MIN_RTT_FLOOR_MS, baselineMinRttFloorMs)
+            // Clamp negative/clock-skewed feedAgeMs against baseline min-RTT floor so Android NTP drift
+            // never silently drops live MEXC .pb@100ms or Binance @aggTrade frames.
+            val effectiveFeedAgeMs = if (rawFeedAgeMs < clampedFloorMs) clampedFloorMs else rawFeedAgeMs
+            val maxFeedAgeMs = if (msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER) {
+                FEED_AGE_MAX_MS_RAW
+            } else {
+                FEED_AGE_MAX_MS_AGGRE
+            }
             val maxRecognizedLagMs = if (clockSynced) 60_000L else 5_000L
-            if (feedAgeMs in (STALE_TICK_MAX_AGE_MS + 1L)..maxRecognizedLagMs) {
+            if (effectiveFeedAgeMs in (maxFeedAgeMs + 1L)..maxRecognizedLagMs) {
                 return true
             }
         }
         return false
+    }
+
+    private fun triggerSkewResyncIfNeeded(nowMs: Long) {
+        if (!running.get()) return
+        if (nowMs - lastSkewResyncTriggerMs < SKEW_RESYNC_COOLDOWN_MS) return
+        if (!clockResyncInFlight.compareAndSet(false, true)) return
+        lastSkewResyncTriggerMs = nowMs
+        ioScheduler.execute {
+            try {
+                if (running.get()) {
+                    syncServerTimeSync()
+                }
+            } finally {
+                clockResyncInFlight.set(false)
+            }
+        }
     }
 
     internal fun evaluateAndDispatchFrame(
@@ -456,7 +501,7 @@ class WsHub(
         val safeLen = length.coerceIn(0, DIRECT_FRAME_CAP_BYTES)
         if (safeLen <= 0) return false
         val nowMs = nowMsFn()
-        if (nowMs - receivedAtMs > STALE_TICK_MAX_AGE_MS) {
+        if (nowMs - receivedAtMs > QUEUE_AGE_MAX_MS) {
             staleFeedTicksDropped.incrementAndGet()
             return false
         }
@@ -471,10 +516,22 @@ class WsHub(
             msgType == AsciiByteScanner.MSG_BINANCE_AGG_TRADE
         val offset = if (isBinMsg) binanceTimeOffsetMs else serverTimeOffsetMs
         val synced = if (isBinMsg) binanceTimeSynced else mexcTimeSynced
-        if (isStaleTickAge(eventTs, receivedAtMs, nowMs, offset, synced)) {
+        val minRttFloorMs = getBaselineMinRttFloorMs(isBinMsg)
+        if (eventTs > 0L) {
+            val rawFeedAgeMs = (receivedAtMs + offset) - eventTs
+            if (rawFeedAgeMs < -500L) {
+                triggerSkewResyncIfNeeded(nowMs)
+            }
+        }
+        if (isStaleTickAge(eventTs, receivedAtMs, nowMs, offset, synced, msgType, minRttFloorMs)) {
             staleFeedTicksDropped.incrementAndGet()
+            val drops = consecutiveClockSkewDrops.incrementAndGet()
+            if (drops >= 3L) {
+                triggerSkewResyncIfNeeded(nowMs)
+            }
             return false
         }
+        consecutiveClockSkewDrops.set(0L)
         val poolIdx = freeDirectSlots.poll()
         if (poolIdx != null) {
             val outBuf = directFramePool[poolIdx]
@@ -620,7 +677,7 @@ class WsHub(
             if (running.get()) {
                 syncServerTimeSync()
             }
-        }, 60, 60, TimeUnit.SECONDS)
+        }, 30, 30, TimeUnit.SECONDS)
 
         ioScheduler.scheduleAtFixedRate({
             if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
@@ -834,12 +891,47 @@ class WsHub(
         nextTask?.invoke()
     }
 
+    internal fun applyTimeSyncSample(srvTime: Long, t0: Long, t1: Long, isBinance: Boolean) {
+        if (srvTime <= 0L) return
+        val rttMs = max(0L, t1 - t0)
+        val midpoint = t0 + (rttMs ushr 1)
+        val offsetSample = srvTime - midpoint
+        val boundedRtt = max(2L, rttMs)
+        if (isBinance) {
+            val prevMin = binanceMinRttMs
+            val nextMin = if (prevMin == Long.MAX_VALUE) boundedRtt else min(prevMin, boundedRtt)
+            binanceMinRttMs = nextMin
+            binanceMinRttFloorMs = max(DEFAULT_MIN_RTT_FLOOR_MS, min(50L, nextMin ushr 1))
+            val spikeProbe = binanceTimeSynced &&
+                prevMin != Long.MAX_VALUE &&
+                rttMs > max(500L, prevMin * 4L) &&
+                kotlin.math.abs(offsetSample - binanceTimeOffsetMs) <= 1_000L
+            if (!spikeProbe) {
+                binanceTimeOffsetMs = offsetSample
+                binanceTimeSynced = true
+            }
+        } else {
+            val prevMin = mexcMinRttMs
+            val nextMin = if (prevMin == Long.MAX_VALUE) boundedRtt else min(prevMin, boundedRtt)
+            mexcMinRttMs = nextMin
+            mexcMinRttFloorMs = max(DEFAULT_MIN_RTT_FLOOR_MS, min(50L, nextMin ushr 1))
+            val spikeProbe = mexcTimeSynced &&
+                prevMin != Long.MAX_VALUE &&
+                rttMs > max(500L, prevMin * 4L) &&
+                kotlin.math.abs(offsetSample - serverTimeOffsetMs) <= 1_000L
+            if (!spikeProbe) {
+                serverTimeOffsetMs = offsetSample
+                mexcTimeSynced = true
+            }
+        }
+    }
+
     private fun syncServerTimeSync() {
         try {
-            val t0 = System.currentTimeMillis()
+            val t0 = nowMsFn()
             val req = Request.Builder().url("$MEXC_REST_BASE/api/v3/time").get().build()
             client.newCall(req).execute().use { resp ->
-                val t1 = System.currentTimeMillis()
+                val t1 = nowMsFn()
                 if (resp.code == 429 || resp.code == 418) {
                     handleRateLimitResponse(resp.code, resp.header("Retry-After"), 0, "TIME")
                     return@use
@@ -851,27 +943,21 @@ class WsHub(
                 }
                 val obj = MiniJson.parse(body)?.asObj() ?: return@use
                 val srvTime = obj["serverTime"]?.asLong() ?: return@use
-                if (srvTime > 0L) {
-                    serverTimeOffsetMs = srvTime - ((t0 + t1) ushr 1)
-                    mexcTimeSynced = true
-                }
+                applyTimeSyncSample(srvTime, t0, t1, isBinance = false)
             }
         } catch (e: Exception) {
             reportRestError("TIME", e.message ?: "NET_ERR")
         }
         try {
-            val t0 = System.currentTimeMillis()
+            val t0 = nowMsFn()
             val req = Request.Builder().url(BINANCE_TIME_URL).get().build()
             client.newCall(req).execute().use { resp ->
-                val t1 = System.currentTimeMillis()
+                val t1 = nowMsFn()
                 val body = resp.body?.string() ?: return@use
                 if (resp.isSuccessful) {
                     val obj = MiniJson.parse(body)?.asObj() ?: return@use
                     val srvTime = obj["serverTime"]?.asLong() ?: return@use
-                    if (srvTime > 0L) {
-                        binanceTimeOffsetMs = srvTime - ((t0 + t1) ushr 1)
-                        binanceTimeSynced = true
-                    }
+                    applyTimeSyncSample(srvTime, t0, t1, isBinance = true)
                 }
             }
         } catch (_: Exception) {
@@ -1027,7 +1113,7 @@ class WsHub(
         }
     }
 
-    private fun emitBookTickerJsonArray(jsonBody: String, isBinance: Boolean) {
+    internal fun emitBookTickerJsonArray(jsonBody: String, isBinance: Boolean) {
         val arr = MiniJson.parse(jsonBody)?.asArr() ?: return
         val n = SovereignConfig.PAIR_COUNT
         val bids = DoubleArray(n)
@@ -1042,7 +1128,8 @@ class WsHub(
             if (idx !in 0 until n) continue
             val b = parseJsonNumberOrStr(obj["bidPrice"])
             val a = parseJsonNumberOrStr(obj["askPrice"])
-            if (!b.isFinite() || !a.isFinite() || b <= 0.0 || a <= 0.0 || b >= a) continue
+            val isTier1 = (idx == SovereignConfig.BTC_INDEX || idx == SovereignConfig.ETH_INDEX)
+            if (!b.isFinite() || !a.isFinite() || b <= 0.0 || a <= 0.0 || b > a || (!isTier1 && b == a)) continue
             val bq = parseJsonNumberOrStr(obj["bidQty"]).let { if (it.isFinite() && it > 0.0) it else 1.0 }
             val aq = parseJsonNumberOrStr(obj["askQty"]).let { if (it.isFinite() && it > 0.0) it else 1.0 }
             bids[idx] = b

@@ -125,8 +125,14 @@ private fun MatrixHeader(snapshot: EngineSnapshot) {
             )
             Spacer(Modifier.height(3.dp))
             CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                val fh = snapshot.feedHealth
+                val restTag = when {
+                    fh.isRestFallbackActive -> " • REST(${fh.restFallbackCount})"
+                    fh.restFallbackCount > 0L -> " • REST#${fh.restFallbackCount}"
+                    else -> ""
+                }
                 Text(
-                    text = "Feed Jitter ${fmtNum(snapshot.feedHealth.ewmaFeedJitterMs, 1)}ms • Crossed Shield: ${snapshot.feedHealth.crossedShieldCount} • Stale: ${snapshot.feedHealth.staleSymbolsCount}",
+                    text = "Jitter ${fmtNum(fh.ewmaFeedJitterMs, 1)}ms • Crossed: ${fh.crossedShieldCount} • Stale: ${fh.staleSymbolsCount} • Dropped: ${fh.staleFeedTicksDropped}$restTag",
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = InterFamily,
                         fontSize = 12.sp,

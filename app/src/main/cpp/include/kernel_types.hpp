@@ -38,9 +38,12 @@ inline constexpr int64_t VPIN_BACKOFF_BASE_NS = 80'000'000LL;      // 80 ms base
 inline constexpr float VPIN_BACKOFF_SLOPE = 5.5f;
 inline constexpr float VPIN_BACKOFF_HINGE = 0.45f;
 inline constexpr int64_t MIN_TOXIC_CANCEL_HOLD_NS = 1'200'000'000LL; // 1.2s min bid hold vs transient trend veto
-inline constexpr int64_t MIN_HOLD_EXIT_NS = 3'500'000'000LL;   // 3.5s anti-whipsaw min hold
-inline constexpr double EXIT_FEE_GUARD_RATIO = 2.5e-4;         // +2.5 bps maker floor guard
-inline constexpr double MAX_STOP_LOSS_RATIO = 0.0045;          // <= 45 bps max stop-loss (TPO Exit)
+inline constexpr int64_t BUY_TTL_NS = 3'500'000'000LL;               // 3.5s deterministic BUY quote TTL (cures zombie bids)
+inline constexpr int64_t UPWARD_RUNAWAY_HOLD_NS = 1'200'000'000LL;   // 1.2s min hold before canceling orphan lagging bid
+inline constexpr double UPWARD_RUNAWAY_MIN_BPS = 2.0e-4;             // >= max(2*tick, 2.0 bps) best_bid run-away
+inline constexpr int64_t MIN_HOLD_EXIT_NS = 3'500'000'000LL;         // 3.5s anti-whipsaw min hold
+inline constexpr double EXIT_FEE_GUARD_RATIO = 2.5e-4;               // +2.5 bps maker floor guard
+inline constexpr double MAX_STOP_LOSS_RATIO = 0.0045;                // <= 45 bps max stop-loss (TPO Exit)
 
 /**
  * Exponential VPIN backoff using zero-libm Padé (2,2) exp_pade() for sub-8us hot-path latency:
@@ -93,7 +96,9 @@ enum RejectCode : int32_t {
     REJECT_ESCROW_INSUFFICIENT = 19,
     REJECT_LEAD_NOT_POSITIVE = 21,
     REJECT_MAX_SLOTS_REACHED = 22,
-    REJECT_MIN_NOTIONAL = 23
+    REJECT_MIN_NOTIONAL = 23,
+    REJECT_BUY_TTL_EXPIRED = 24,
+    REJECT_UPWARD_RUNAWAY = 25
 };
 
 // O(1) 64-Bucket Nanosecond Latency Histogram (125 ns linear buckets: [0..7875ns], bucket 63 = >=7875ns)

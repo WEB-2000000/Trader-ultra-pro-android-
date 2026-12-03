@@ -153,6 +153,9 @@ data class FeedHealthUiSnapshot(
     val ewmaFeedJitterMs: Double = 0.0,
     val serverTimeOffsetMs: Long = 0L,
     val liveRateQueueDepth: Int = 0,
+    val staleFeedTicksDropped: Long = 0L,
+    val restFallbackCount: Long = 0L,
+    val isRestFallbackActive: Boolean = false,
 )
 
 @Immutable

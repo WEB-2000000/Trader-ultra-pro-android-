@@ -204,4 +204,67 @@ class QueueAndEscrowTest {
         assertEquals(0.0, metrics.lockedOrderUsdt, 1e-9)
         assertTrue("Final conservation error ${metrics.balanceConservationErrorUsdt}", metrics.balanceConservationErrorUsdt < 0.001)
     }
+
+    @Test
+    fun restFallbackHydratesMakerQueueAndPreservesProfilerIsolation() {
+        var fakeNowMs = 1_700_000_000_000L
+        val actor = com.sovereign.protocol.engine.FastBrainActor(
+            connectNetwork = false,
+            nowMsFn = { fakeNowMs },
+        )
+        actor.setShadowModeEnabledSync(false)
+
+        val ethIdx = SovereignConfig.symbolIndexOf("ETH/USDT")
+        val ethRules = SymbolRules("ETH/USDT", tickSize = 0.01, stepSize = 0.0001, minAmount = 0.0001, minNotional = 5.0)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 1668.66 }
+        val ord = actor.makerExecutor.placeMakerBuy(
+            symbol = "ETH/USDT",
+            bestBid = 1668.66,
+            bestAsk = 1668.68,
+            notionalUsdt = 5.05,
+            rules = ethRules,
+            bookQtyAtOrderPrice = 0.01,
+            nowMs = fakeNowMs,
+            reason = "MAKER_BID",
+            latestPrices = prices,
+            liveBestBid = 1668.66,
+            liveBestAsk = 1668.68,
+        )
+        assertNotNull(ord)
+
+        // Advance >= 1000ms and inject REST bookTicker moving best_bid above our resting 1668.66
+        fakeNowMs += 1_200L
+        val bids = DoubleArray(SovereignConfig.PAIR_COUNT)
+        val bidQs = DoubleArray(SovereignConfig.PAIR_COUNT)
+        val asks = DoubleArray(SovereignConfig.PAIR_COUNT)
+        val askQs = DoubleArray(SovereignConfig.PAIR_COUNT)
+        bids[ethIdx] = 1668.72
+        bidQs[ethIdx] = 1.50
+        asks[ethIdx] = 1668.74
+        askQs[ethIdx] = 1.20
+        actor.onRestBookTickers(
+            bidPrices = bids,
+            bidQtys = bidQs,
+            askPrices = asks,
+            askQtys = askQs,
+            validMask = 1 shl ethIdx,
+            isBinance = false,
+            receivedAtMs = fakeNowMs,
+        )
+
+        val updated = actor.makerExecutor.getRestingOrder("ETH/USDT")
+        assertNotNull(updated)
+        assertTrue("REST fallback must refresh off-BBO qAhead (${updated!!.qAhead})", updated.qAhead >= 1.50)
+        assertTrue("REST fallback must prevent phantom 100% P(Fill): ${updated.fillProbability}", updated.fillProbability <= 0.35)
+        assertEquals(0L, actor.stageProfiler.getCount(com.sovereign.protocol.core.StageProfiler.STAGE_TICK_TOTAL))
+        assertTrue(actor.restFallbackCount.get() >= 1L)
+        assertEquals(8.0, SovereignConfig.HOT_PATH_P99_TARGET_US, 1e-9)
+
+        actor.staleFeedTicksDropped.set(4L)
+        actor.publishSnapshotSync(fakeNowMs)
+        val snap = actor.snapshotFlow.value
+        assertTrue(snap.feedHealth.isRestFallbackActive)
+        assertTrue(snap.feedHealth.restFallbackCount >= 1L)
+        assertEquals(4L, snap.feedHealth.staleFeedTicksDropped)
+    }
 }

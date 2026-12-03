@@ -92,7 +92,9 @@ fun ExecutionsTab(
     ) {
         // Sub-8us Hot-Path StageProfiler Card
         item(key = "stage_profiler_card", contentType = "profiler") {
-            val withinTarget = snapshot.meanTickUs <= SovereignConfig.HOT_PATH_TARGET_US
+            val meanWithinTarget = snapshot.meanTickUs <= SovereignConfig.HOT_PATH_TARGET_US
+            val p99WithinTarget = snapshot.p99TickUs <= SovereignConfig.HOT_PATH_P99_TARGET_US
+            val withinTarget = meanWithinTarget && p99WithinTarget
             GlassCard(
                 modifier = Modifier.testTag("stage_profiler_card"),
                 borderBrush = if (withinTarget) {
@@ -105,7 +107,11 @@ fun ExecutionsTab(
                     title = stringResource(R.string.profiler_title),
                     badge = {
                         StatusPill(
-                            text = if (withinTarget) "SUB-8µs OK" else "BUDGET WARN",
+                            text = when {
+                                withinTarget -> "SUB-8µs OK"
+                                !p99WithinTarget -> "P99 BUDGET WARN"
+                                else -> "BUDGET WARN"
+                            },
                             textColor = if (withinTarget) SovereignColors.Emerald else SovereignColors.Warning,
                         )
                     },
@@ -123,7 +129,7 @@ fun ExecutionsTab(
                             unit = "µs",
                             valueColor = when {
                                 abs(snapshot.meanTickUs) < 1e-12 -> SovereignColors.Neutral
-                                withinTarget -> SovereignColors.Emerald
+                                meanWithinTarget -> SovereignColors.Emerald
                                 else -> SovereignColors.Warning
                             },
                             numericValue = snapshot.meanTickUs,
@@ -134,7 +140,11 @@ fun ExecutionsTab(
                             label = stringResource(R.string.label_p99_tick_latency),
                             value = fmtNum(snapshot.p99TickUs, 2),
                             unit = "µs",
-                            valueColor = if (abs(snapshot.p99TickUs) < 1e-12) SovereignColors.Neutral else SovereignColors.TextPrimary,
+                            valueColor = when {
+                                abs(snapshot.p99TickUs) < 1e-12 -> SovereignColors.Neutral
+                                !p99WithinTarget -> SovereignColors.Warning
+                                else -> SovereignColors.TextPrimary
+                            },
                             numericValue = snapshot.p99TickUs,
                             muteWhenZero = true,
                             modifier = Modifier.weight(1f),

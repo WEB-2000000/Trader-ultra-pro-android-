@@ -1421,12 +1421,18 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     const float raw_kelly = simd::clampf(0.50f * p_bayes, 0.0f, 0.50f);
     const float slot_hint = (state_.max_slots >= 2) ? 0.48f : 0.95f;
     const double sym_throttle = (state_.sym_loss_streak[sym] >= 2) ? 0.50 : 1.0;
+    const double resting_bid_escrow = has_resting_buy
+        ? ((state_.active_bid_reserved_usdt[sym] > 0.0)
+               ? std::fmin(state_.locked_usdt, state_.active_bid_reserved_usdt[sym])
+               : std::fmin(state_.locked_usdt, state_.active_bid_px[sym] * state_.own_bid_qty[sym]))
+        : 0.0;
+    const double available_usdt_for_order = state_.free_usdt + resting_bid_escrow;
     const double raw_clamped_notional = compute_clamped_kelly_notional(
         eq,
         raw_kelly,
         p_bayes,
         slot_hint * static_cast<float>(sym_throttle),
-        state_.free_usdt,
+        available_usdt_for_order,
         state_.min_notional[sym],
         step,
         state_.exec_bid_px[sym]
@@ -1580,6 +1586,25 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     }
 
     state_.reject_code[sym] = REJECT_NONE;
+    // Hardened Zombie-Bid Deadlock Guard (allowTickImprove = false, Reprice = 0 upward):
+    // Deterministically cancel expired (3500ms TTL) or runaway-lagging resting bids and refund escrow.
+    if (state_.active_bid_px[sym] > 0.0) {
+        if (state_.active_bid_ts_ns[sym] <= 0 && now_ns > 0) {
+            state_.active_bid_ts_ns[sym] = now_ns;
+        }
+        const int64_t resting_bid_age_ns = (state_.active_bid_ts_ns[sym] > 0 && now_ns > state_.active_bid_ts_ns[sym])
+            ? (now_ns - state_.active_bid_ts_ns[sym])
+            : 0LL;
+        if (resting_bid_age_ns >= BUY_TTL_NS) {
+            return cancel_or_reject(REJECT_BUY_TTL_EXPIRED, false);
+        }
+        const double runaway_threshold = std::fmax(2.0 * tick, state_.active_bid_px[sym] * UPWARD_RUNAWAY_MIN_BPS);
+        if (resting_bid_age_ns >= UPWARD_RUNAWAY_HOLD_NS &&
+            (b_bid - state_.active_bid_px[sym]) >= (runaway_threshold - 1e-12)) {
+            return cancel_or_reject(REJECT_UPWARD_RUNAWAY, false);
+        }
+    }
+
     // RG Reprice Hysteresis: downward-only >= 2 ticks AND >= 3.0s AND (VPIN > 0.60 or >= 3.5 bps adverse fair drop)
     const bool downward = state_.exec_bid_px[sym] <= state_.active_bid_px[sym] - 2.0 * tick + 1e-12;
     const bool hyst_ok = (now_ns - state_.active_bid_ts_ns[sym]) >= REPRICE_HYST_NS;
@@ -1675,6 +1700,8 @@ int32_t UnifiedKernel::on_tick(
     const uint64_t t_cont = monotonic_now_ns();
     state_.last_continuum_ns = (t_cont >= t_risk) ? (t_cont - t_risk) : 0ULL;
 
+    const int32_t cb_before = state_.circuit_breaker_triggered;
+    const bool had_inv_before_cb = state_.inv_qty[sym] > 0.0;
     if (allow_inline_snapshot) {
         if (state_.last_epoch_ns == 0 || (now_ns - state_.last_epoch_ns) >= EPOCH_NS) {
             run_snapshot_slice(now_ns);
@@ -1684,7 +1711,12 @@ int32_t UnifiedKernel::on_tick(
     }
 
     const uint64_t t_before_exec = monotonic_now_ns();
-    const int32_t act = stage5_rg4_spot_quote_and_exit(sym, now_ns);
+    int32_t act = stage5_rg4_spot_quote_and_exit(sym, now_ns);
+    if (cb_before == 0 && state_.circuit_breaker_triggered != 0 && had_inv_before_cb &&
+        act == ACTION_NONE && state_.exec_qty[sym] > 0.0) {
+        act = ACTION_COLLAR_IOC_EXIT;
+        state_.last_action[sym] = ACTION_COLLAR_IOC_EXIT;
+    }
 
     const uint64_t t1 = monotonic_now_ns();
     state_.last_exec_ns = (t1 >= t_before_exec) ? (t1 - t_before_exec) : 0ULL;
@@ -2023,7 +2055,12 @@ void UnifiedKernel::trigger_emergency_circuit_breaker(int64_t now_ns) noexcept {
         state_.bid_order_filled[i] = 0.0;
         if (state_.inv_qty[i] > 0.0 && state_.best_bid[i] > 0.0) {
             // COLLAR_IOC emergency spot liquidation strictly under 3.00% CB
-            simulate_fill(i, false, state_.best_bid[i], state_.inv_qty[i], now_ns);
+            state_.exec_ask_px[i] = state_.best_bid[i];
+            state_.exec_qty[i] = state_.inv_qty[i];
+            state_.last_action[i] = ACTION_COLLAR_IOC_EXIT;
+            if (state_.paper_trading != 0) {
+                simulate_fill(i, false, state_.best_bid[i], state_.inv_qty[i], now_ns);
+            }
         }
     }
 }

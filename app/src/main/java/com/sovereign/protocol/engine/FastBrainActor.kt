@@ -111,7 +111,9 @@ class FastBrainActor(
         private const val RING_SLOTS = 128
         private const val RING_MASK = RING_SLOTS - 1
         private const val FRAME_SLOT_BYTES = 8192
-        private const val STALE_TICK_MAX_AGE_MS = 50L
+        private const val QUEUE_AGE_MAX_MS = WsHub.QUEUE_AGE_MAX_MS
+        private const val FEED_AGE_MAX_MS_AGGRE = WsHub.FEED_AGE_MAX_MS_AGGRE
+        private const val FEED_AGE_MAX_MS_RAW = WsHub.FEED_AGE_MAX_MS_RAW
     }
 
     private val stateStore = SovereignStateStore(rootDir)
@@ -129,6 +131,8 @@ class FastBrainActor(
     private var ringReadIdx: Long = 0L
     private val hotFrameDropped = AtomicLong(0L)
     val staleFeedTicksDropped = AtomicLong(0L)
+    val restFallbackCount = AtomicLong(0L)
+    @Volatile private var lastRestFallbackMexcMs: Long = 0L
     private val controlQueue = ConcurrentLinkedQueue<Runnable>()
     @Volatile private var hotActorAlive: Boolean = false
     @Volatile private var hotThread: Thread? = null
@@ -268,6 +272,8 @@ class FastBrainActor(
     private val REJECT_LEAD_NOT_POSITIVE = 21
     private val REJECT_MAX_SLOTS_REACHED = 22
     private val REJECT_MIN_NOTIONAL = 23
+    private val REJECT_BUY_TTL_EXPIRED = 24
+    private val REJECT_UPWARD_RUNAWAY = 25
 
     // Pre-allocated scratch buffers (zero allocation on hot ticks)
     private val continuumScratch = MutableContinuumResult()
@@ -629,7 +635,7 @@ class FastBrainActor(
         val len = ringLen[slotIdx]
         val tsMs = ringTsMs[slotIdx]
         try {
-            if (connectNetwork && nowMsFn() - tsMs > STALE_TICK_MAX_AGE_MS) {
+            if (connectNetwork && nowMsFn() - tsMs > QUEUE_AGE_MAX_MS) {
                 staleFeedTicksDropped.incrementAndGet()
             } else {
                 processDirectFrameSync(buf, len, tsMs)
@@ -1117,13 +1123,15 @@ class FastBrainActor(
                             binanceBookValid[i] = true
                             binanceBookTsMs[i] = receivedAtMs
                         } else {
-                            handleBinanceBookTickerHot(i, bp, bq, ap, aq, receivedAtMs, tStartNs, tStartNs)
+                            handleBinanceBookTickerHot(i, bp, bq, ap, aq, receivedAtMs, tStartNs, tStartNs, recordProfiler = false)
                         }
                     }
                 } else {
                     // Only hydrate MEXC REST book if WS hasn't pushed in the last 1,000ms
                     if (!mexcBookValid[i] || receivedAtMs - mexcBookTsMs[i] >= 1_000L) {
                         hotTickCount++
+                        restFallbackCount.incrementAndGet()
+                        lastRestFallbackMexcMs = receivedAtMs
                         if (vertical) {
                             val zc = shadowBridge.isZeroCopyBound
                             val act = if (zc) {
@@ -1141,10 +1149,28 @@ class FastBrainActor(
                             mexcBookValid[i] = true
                             mexcBookTsMs[i] = receivedAtMs
                             staleReason[i] = null
+                            if (zc) {
+                                lastRejectCode[i] = shadowBridge.hotRejectCode()
+                            }
+                            val sym = SovereignConfig.TRADING_PAIRS[i]
+                            if (makerExecutor.hasActiveOrdersForSymbol(sym)) {
+                                val sliceDepth = populateSliceWithLiveBbo(i, bp, bq, ap, aq)
+                                makerExecutor.onBookUpdate(
+                                    symbol = sym,
+                                    bidPrices = sliceBidPrices,
+                                    bidQtys = sliceBidQtys,
+                                    askPrices = sliceAskPrices,
+                                    askQtys = sliceAskQtys,
+                                    depthCount = sliceDepth,
+                                    rules = symbolRules[i],
+                                    timestampMs = receivedAtMs,
+                                    quoteTtlMs = 3_500L,
+                                )
+                            }
                             if (act != NativeKernelBridge.ACTION_NONE) {
                                 dispatchNativeActionHot(
                                     idx = i,
-                                    sym = SovereignConfig.TRADING_PAIRS[i],
+                                    sym = sym,
                                     rules = symbolRules[i],
                                     action = act,
                                     execPx = execPx,
@@ -1157,7 +1183,7 @@ class FastBrainActor(
                                 )
                             }
                         } else {
-                            handleMexcBookTickerHot(i, bp, bq, ap, aq, receivedAtMs, tStartNs, tStartNs)
+                            handleMexcBookTickerHot(i, bp, bq, ap, aq, receivedAtMs, tStartNs, tStartNs, recordProfiler = false)
                         }
                     }
                 }
@@ -1387,21 +1413,29 @@ class FastBrainActor(
                 isBinanceFrame -> wsHub?.binanceTimeOffsetMs ?: 0L
                 else -> 0L
             }
-            val rawLag = ((receivedAtMs + serverOffset) - eventTs).toDouble()
-            if (connectNetwork && rawLag > STALE_TICK_MAX_AGE_MS.toDouble() && rawLag <= 5_000.0) {
+            val minRttFloorMs = wsHub?.getBaselineMinRttFloorMs(isBinanceFrame) ?: WsHub.DEFAULT_MIN_RTT_FLOOR_MS
+            val rawLagMs = (receivedAtMs + serverOffset) - eventTs
+            val effectiveLagMs = if (rawLagMs < minRttFloorMs) minRttFloorMs else rawLagMs
+            val maxFeedAgeMs = if (msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER) {
+                FEED_AGE_MAX_MS_RAW
+            } else {
+                FEED_AGE_MAX_MS_AGGRE
+            }
+            if (connectNetwork && effectiveLagMs in (maxFeedAgeMs + 1L)..60_000L) {
                 staleFeedTicksDropped.incrementAndGet()
                 stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
                 return
             }
-            if (rawLag in -2_000.0..3_000.0) {
+            val rawLag = effectiveLagMs.toDouble()
+            if (rawLagMs in -2_000L..3_000L) {
                 if (!hasClockLagSample) {
                     ewmaClockLagMs = rawLag
                     hasClockLagSample = true
-                    ewmaFeedJitterMs = max(1.0, max(0.0, rawLag))
+                    ewmaFeedJitterMs = max(1.0, rawLag)
                 } else {
                     val deviation = abs(rawLag - ewmaClockLagMs)
                     ewmaClockLagMs = 0.05 * rawLag + 0.95 * ewmaClockLagMs
-                    val sampleJitter = max(deviation, max(0.0, rawLag) * 0.5).coerceAtMost(3_000.0)
+                    val sampleJitter = max(deviation, rawLag * 0.5).coerceAtMost(3_000.0)
                     ewmaFeedJitterMs = 0.05 * sampleJitter + 0.95 * ewmaFeedJitterMs
                 }
             }
@@ -1519,21 +1553,29 @@ class FastBrainActor(
                 isBinanceFrame -> wsHub?.binanceTimeOffsetMs ?: 0L
                 else -> 0L
             }
-            val rawLag = ((receivedAtMs + serverOffset) - eventTs).toDouble()
-            if (connectNetwork && rawLag > STALE_TICK_MAX_AGE_MS.toDouble() && rawLag <= 5_000.0) {
+            val minRttFloorMs = wsHub?.getBaselineMinRttFloorMs(isBinanceFrame) ?: WsHub.DEFAULT_MIN_RTT_FLOOR_MS
+            val rawLagMs = (receivedAtMs + serverOffset) - eventTs
+            val effectiveLagMs = if (rawLagMs < minRttFloorMs) minRttFloorMs else rawLagMs
+            val maxFeedAgeMs = if (msgType == AsciiByteScanner.MSG_BINANCE_BOOK_TICKER) {
+                FEED_AGE_MAX_MS_RAW
+            } else {
+                FEED_AGE_MAX_MS_AGGRE
+            }
+            if (connectNetwork && effectiveLagMs in (maxFeedAgeMs + 1L)..60_000L) {
                 staleFeedTicksDropped.incrementAndGet()
                 stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tKernelNs - tStartNs)
                 return
             }
-            if (rawLag in -2_000.0..3_000.0) {
+            val rawLag = effectiveLagMs.toDouble()
+            if (rawLagMs in -2_000L..3_000L) {
                 if (!hasClockLagSample) {
                     ewmaClockLagMs = rawLag
                     hasClockLagSample = true
-                    ewmaFeedJitterMs = max(1.0, max(0.0, rawLag))
+                    ewmaFeedJitterMs = max(1.0, rawLag)
                 } else {
                     val deviation = abs(rawLag - ewmaClockLagMs)
                     ewmaClockLagMs = 0.05 * rawLag + 0.95 * ewmaClockLagMs
-                    val sampleJitter = max(deviation, max(0.0, rawLag) * 0.5).coerceAtMost(3_000.0)
+                    val sampleJitter = max(deviation, rawLag * 0.5).coerceAtMost(3_000.0)
                     ewmaFeedJitterMs = 0.05 * sampleJitter + 0.95 * ewmaFeedJitterMs
                 }
             }
@@ -1676,16 +1718,19 @@ class FastBrainActor(
                 isBinanceFrame -> wsHub?.binanceTimeOffsetMs ?: 0L
                 else -> 0L
             }
-            val rawLag = ((receivedAtMs + serverOffset) - eventTs).toDouble()
-            if (rawLag in -2_000.0..3_000.0) {
+            val minRttFloorMs = wsHub?.getBaselineMinRttFloorMs(isBinanceFrame) ?: WsHub.DEFAULT_MIN_RTT_FLOOR_MS
+            val rawLagMs = (receivedAtMs + serverOffset) - eventTs
+            val effectiveLagMs = if (rawLagMs < minRttFloorMs) minRttFloorMs else rawLagMs
+            val rawLag = effectiveLagMs.toDouble()
+            if (rawLagMs in -2_000L..3_000L) {
                 if (!hasClockLagSample) {
                     ewmaClockLagMs = rawLag
                     hasClockLagSample = true
-                    ewmaFeedJitterMs = max(1.0, max(0.0, rawLag))
+                    ewmaFeedJitterMs = max(1.0, rawLag)
                 } else {
                     val deviation = abs(rawLag - ewmaClockLagMs)
                     ewmaClockLagMs = 0.05 * rawLag + 0.95 * ewmaClockLagMs
-                    val sampleJitter = max(deviation, max(0.0, rawLag) * 0.5).coerceAtMost(3_000.0)
+                    val sampleJitter = max(deviation, rawLag * 0.5).coerceAtMost(3_000.0)
                     ewmaFeedJitterMs = 0.05 * sampleJitter + 0.95 * ewmaFeedJitterMs
                 }
             }
@@ -1897,12 +1942,32 @@ class FastBrainActor(
         when (action) {
             NativeKernelBridge.ACTION_CANCEL_BUY -> {
                 val activeBuy = makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.BUY)
+                val rejCodeNow = if (shadowBridge.isZeroCopyBound) shadowBridge.hotRejectCode() else lastRejectCode[idx]
+                lastRejectCode[idx] = rejCodeNow
                 if (activeBuy != null && activeBuy.state != OrderLifecycleState.PENDING_CANCEL) {
                     val leadBps = shadowBridge.hotLeadDeltaBps()
                     val ofiVal = shadowBridge.hotOfiNorm()
                     val pToxVal = shadowBridge.hotPHatTox()
+                    val isTtlCancel = rejCodeNow == REJECT_BUY_TTL_EXPIRED
+                    val isRunawayCancel = rejCodeNow == REJECT_UPWARD_RUNAWAY
+                    val isAdverse = !isTtlCancel && !isRunawayCancel
+                    val reasonStr = when {
+                        isTtlCancel -> "BUY_TTL_EXPIRED"
+                        isRunawayCancel -> "UPWARD_RUNAWAY"
+                        else -> "NEON_TOXIC_CANCEL"
+                    }
                     val (subCode, metricBps) = when {
-                        lastRejectCode[idx] == REJECT_LEAD_NOT_POSITIVE ->
+                        isTtlCancel ->
+                            ExecutionLogRingBuffer.SUB_CANCEL_TTL to max(0L, nowMs - activeBuy.createdAtMs).toDouble()
+                        isRunawayCancel ->
+                            ExecutionLogRingBuffer.SUB_CANCEL_QUEUE to (
+                                if (activeBuy.orderPrice > 0.0 && bPrice > activeBuy.orderPrice) {
+                                    ((bPrice - activeBuy.orderPrice) / activeBuy.orderPrice) * 1e4
+                                } else {
+                                    0.0
+                                }
+                            )
+                        rejCodeNow == REJECT_LEAD_NOT_POSITIVE ->
                             ExecutionLogRingBuffer.SUB_CANCEL_LEAD to leadBps
                         ofiVal < -0.35 ->
                             ExecutionLogRingBuffer.SUB_CANCEL_FLOW_FLIP to ofiVal
@@ -1911,16 +1976,20 @@ class FastBrainActor(
                         else ->
                             ExecutionLogRingBuffer.SUB_NONE to leadBps
                     }
-                    makerExecutor.cancelRestingOrder(sym, "NEON_TOXIC_CANCEL", isAdverse = true, nowMs = nowMs)
+                    makerExecutor.cancelRestingOrder(sym, reasonStr, isAdverse = isAdverse, nowMs = nowMs)
                     shadowLastBidPx[idx] = 0.0
                     shadowLastQty[idx] = 0.0
-                    pairAdverseCancelCount[idx]++
+                    if (isAdverse) pairAdverseCancelCount[idx]++
                     recordHotAndNdjson(
                         nowMs = nowMs,
                         idx = idx,
                         side = ExecutionLogRingBuffer.SIDE_BUY,
                         orderType = ExecutionLogRingBuffer.ORDER_LIMIT_MAKER,
-                        actionCode = ExecutionLogRingBuffer.ACTION_ADVERSE_CANCEL,
+                        actionCode = if (isAdverse) {
+                            ExecutionLogRingBuffer.ACTION_ADVERSE_CANCEL
+                        } else {
+                            ExecutionLogRingBuffer.ACTION_STALE_CANCEL
+                        },
                         price = activeBuy.orderPrice,
                         qty = activeBuy.amount - activeBuy.filled,
                         metricBps = metricBps,
@@ -2236,11 +2305,14 @@ class FastBrainActor(
         nowMs: Long,
         tStartNs: Long,
         tParseNs: Long,
+        recordProfiler: Boolean = true,
     ) {
         val isTier1 = (idx == SovereignConfig.BTC_INDEX || idx == SovereignConfig.ETH_INDEX)
         if (bPrice <= 0.0 || aPrice <= 0.0 || bPrice > aPrice || (!isTier1 && bPrice == aPrice)) {
             binanceBookValid[idx] = false
-            stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+            if (recordProfiler) {
+                stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+            }
             return
         }
         binanceBestBid[idx] = bPrice
@@ -2261,9 +2333,11 @@ class FastBrainActor(
             shadowBridge.onBinanceBook(idx, bPrice, bQty, aPrice, aQty, nowMs * 1_000_000L)
         }
 
-        val tMicroEnd = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_MICROSTRUCTURE, tMicroEnd - tParseNs)
-        stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tMicroEnd - tStartNs)
+        if (recordProfiler) {
+            val tMicroEnd = System.nanoTime()
+            stageProfiler.recordStageNs(StageProfiler.STAGE_MICROSTRUCTURE, tMicroEnd - tParseNs)
+            stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tMicroEnd - tStartNs)
+        }
     }
 
     private fun handleMexcBookTickerHot(
@@ -2275,6 +2349,7 @@ class FastBrainActor(
         nowMs: Long,
         tStartNs: Long,
         tParseNs: Long,
+        recordProfiler: Boolean = true,
     ) {
         val sym = SovereignConfig.TRADING_PAIRS[idx]
         // Android Translation Guard #2: CROSSED_BOOK_SHIELD (Tier-1 permits locked bPrice == aPrice)
@@ -2288,7 +2363,9 @@ class FastBrainActor(
             shadowLastQty[idx] = 0.0
             emitImmediateQuotesAndPositions(nowMs)
             wsHub?.triggerDepthResync(idx)
-            stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+            if (recordProfiler) {
+                stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+            }
             return
         }
 
@@ -2434,7 +2511,9 @@ class FastBrainActor(
         }
 
         val tMicroNs = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_MICROSTRUCTURE, tMicroNs - tParseNs)
+        if (recordProfiler) {
+            stageProfiler.recordStageNs(StageProfiler.STAGE_MICROSTRUCTURE, tMicroNs - tParseNs)
+        }
 
         // STAGE 2: Sector Rotation (Tiered: genuinely buy-ready > tradeable > spread/cooldown blocked)
         val spreadNow = stoikovBank.spread[idx]
@@ -2539,9 +2618,11 @@ class FastBrainActor(
         prevRiskOffActive[idx] = riskOffNow
 
         val tSectorNs = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_SECTOR_ROTATION, tSectorNs - tMicroNs)
+        if (recordProfiler) {
+            stageProfiler.recordStageNs(StageProfiler.STAGE_SECTOR_ROTATION, tSectorNs - tMicroNs)
+        }
 
-        runDecisionAndExecutionHot(idx, nowMs, tStartNs, tSectorNs, isBookTick = true)
+        runDecisionAndExecutionHot(idx, nowMs, tStartNs, tSectorNs, isBookTick = true, recordProfiler = recordProfiler)
     }
 
     private fun handleMexcDealHot(
@@ -2618,6 +2699,7 @@ class FastBrainActor(
         tStartNs: Long,
         tPrevNs: Long,
         isBookTick: Boolean,
+        recordProfiler: Boolean = true,
     ) {
         val sym = SovereignConfig.TRADING_PAIRS[idx]
         val rules = symbolRules[idx]
@@ -2628,7 +2710,9 @@ class FastBrainActor(
         val pos = makerExecutor.getPosition(sym)
         if (!isBookTick && pos == null) {
             if (makerExecutor.getPositionsCollection().isEmpty()) {
-                stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+                if (recordProfiler) {
+                    stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, System.nanoTime() - tStartNs)
+                }
                 return
             }
         }
@@ -2637,24 +2721,32 @@ class FastBrainActor(
         val tRiskStart = System.nanoTime()
         val supParams = evaluateRiskAndCircuitBreakerHot(idx, rules, mid, nowMs)
         val tRiskEnd = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_RISK_KELLY, tRiskEnd - tRiskStart)
+        if (recordProfiler) {
+            stageProfiler.recordStageNs(StageProfiler.STAGE_RISK_KELLY, tRiskEnd - tRiskStart)
+        }
 
         // STAGE 5: Exit Control (Active Spot Inventory)
         if (pos != null) {
             evaluatePositionExitHot(idx, sym, pos, rules, bPrice, aPrice, mid, nowMs, slowSupervisor.getDiagnostics(), supParams)
         }
         val tExitEnd = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_EXIT_CONTROL, tExitEnd - tRiskEnd)
+        if (recordProfiler) {
+            stageProfiler.recordStageNs(StageProfiler.STAGE_EXIT_CONTROL, tExitEnd - tRiskEnd)
+        }
 
         if (!isBookTick) {
-            stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tExitEnd - tStartNs)
+            if (recordProfiler) {
+                stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tExitEnd - tStartNs)
+            }
             return
         }
 
         // STAGE 3: Continuum Conviction Signal
         val sig = evaluateContinuumSignalHot(idx, rules, bPrice, mid, nowMs)
         val tSigEnd = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_CONTINUUM_SIGNAL, tSigEnd - tExitEnd)
+        if (recordProfiler) {
+            stageProfiler.recordStageNs(StageProfiler.STAGE_CONTINUUM_SIGNAL, tSigEnd - tExitEnd)
+        }
 
         // STAGE 4: Maker Execution (Cancel/Manage Resting BUY or Enter New Spot Position)
         manageMakerExecutionHot(
@@ -2682,9 +2774,11 @@ class FastBrainActor(
             syncShadowOnMexcBook(idx, bPrice, bestBidQty[idx], aPrice, bestAskQty[idx], rules, nowMs)
         }
 
-        val tExecEnd = System.nanoTime()
-        stageProfiler.recordStageNs(StageProfiler.STAGE_MAKER_EXECUTION, tExecEnd - tSigEnd)
-        stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tExecEnd - tStartNs)
+        if (recordProfiler) {
+            val tExecEnd = System.nanoTime()
+            stageProfiler.recordStageNs(StageProfiler.STAGE_MAKER_EXECUTION, tExecEnd - tSigEnd)
+            stageProfiler.recordStageNs(StageProfiler.STAGE_TICK_TOTAL, tExecEnd - tStartNs)
+        }
     }
 
     private fun evaluateRiskAndCircuitBreakerHot(
@@ -4164,6 +4258,9 @@ class FastBrainActor(
             val jitterNow = ewmaFeedJitterMs
             val srvOffsetNow = wsHub?.serverTimeOffsetMs ?: 0L
             val rateDepthNow = wsHub?.getRateQueueDepth() ?: 0
+            val staleDropsNow = staleFeedTicksDropped.get() + (wsHub?.staleFeedTicksDropped?.get() ?: 0L)
+            val restFallbackCountNow = restFallbackCount.get()
+            val restFallbackActiveNow = lastRestFallbackMexcMs > 0L && (nowMs - lastRestFallbackMexcMs) in 0L..3_500L
             val waveWinsNow = waveWins
             val waveLossesNow = waveLosses
             val maxWaveCapNow = maxWaveCapturePct
@@ -4341,6 +4438,9 @@ class FastBrainActor(
                             jitterNow = jitterNow,
                             srvOffsetNow = srvOffsetNow,
                             rateDepthNow = rateDepthNow,
+                            staleDropsNow = staleDropsNow,
+                            restFallbackCountNow = restFallbackCountNow,
+                            restFallbackActiveNow = restFallbackActiveNow,
                             waveWinsNow = waveWinsNow,
                             waveLossesNow = waveLossesNow,
                             maxWaveCapNow = maxWaveCapNow,
@@ -4420,6 +4520,9 @@ class FastBrainActor(
         jitterNow: Double,
         srvOffsetNow: Long,
         rateDepthNow: Int,
+        staleDropsNow: Long,
+        restFallbackCountNow: Long,
+        restFallbackActiveNow: Boolean,
         waveWinsNow: Int,
         waveLossesNow: Int,
         maxWaveCapNow: Double,
@@ -4875,6 +4978,9 @@ class FastBrainActor(
                 ewmaFeedJitterMs = jitterNow,
                 serverTimeOffsetMs = srvOffsetNow,
                 liveRateQueueDepth = rateDepthNow,
+                staleFeedTicksDropped = staleDropsNow,
+                restFallbackCount = restFallbackCountNow,
+                isRestFallbackActive = restFallbackActiveNow,
             ),
             kpis = EngineKpiSnapshot(
                 totalEquityUsdt = metrics.totalEquityUsdt,
@@ -5398,6 +5504,8 @@ class FastBrainActor(
             }
             REJECT_MAX_SLOTS_REACHED -> "MAX_SLOTS_REACHED"
             REJECT_MIN_NOTIONAL -> "MIN_NOTIONAL_GUARD"
+            REJECT_BUY_TTL_EXPIRED -> "BUY_TTL_EXPIRED"
+            REJECT_UPWARD_RUNAWAY -> "UPWARD_RUNAWAY"
             else -> uiStageRejectReason[idx]
         }
         cachedFmtCode[idx] = code

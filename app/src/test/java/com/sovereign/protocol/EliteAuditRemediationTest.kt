@@ -735,9 +735,11 @@ class EliteAuditRemediationTest {
         assertTrue("Calm RANGING -3.49 bps must pass widened -4.00 bps floor", nearOk)
         assertEquals(-4.00, leadOut[SovereignConfig.symbolIndexOf("NEARUSDT")], 1e-3)
 
-        // 3. WsHub drops ticks > 50ms old and dispatches fresh ticks <= 50ms old
-        var fakeNowMs = 1_700_000_000_100L
+        // 3. Split Stale-Tick Gate (QUEUE=250ms, AGGRE=2500ms, RAW=1000ms) + RTT/2 clock-skew hardening + Tier-1 locked JSON REST
+        assertEquals(0.0015f, SovereignTelemetryConfig.TIER1_SPREAD_FLOOR_BPS, 1e-6f)
+        var fakeNowMs = 1_700_000_000_500L
         val dispatched = AtomicInteger(0)
+        var lastRestMask = 0
         val hub = WsHub(
             sink = object : WsFeedSink {
                 override fun onRawFeedBytes(bytes: ByteArray, length: Int, receivedAtMs: Long) {}
@@ -749,7 +751,9 @@ class EliteAuditRemediationTest {
                     validMask: Int,
                     isBinance: Boolean,
                     receivedAtMs: Long,
-                ) {}
+                ) {
+                    lastRestMask = validMask
+                }
                 override fun onMexcDepthResync(
                     symbolIndex: Int,
                     bidPrices: DoubleArray,
@@ -778,23 +782,63 @@ class EliteAuditRemediationTest {
             nowMsFn = { fakeNowMs },
         )
 
-        val staleBytes = """{"stream":"btcusdt@bookTicker","data":{"u":1,"s":"BTCUSDT","b":"65000.0","B":"1.0","a":"65000.1","A":"1.0","E":1700000000000}}""".toByteArray()
-        val staleBuf = ByteBuffer.allocateDirect(staleBytes.size).apply { put(staleBytes); flip() }
-        // Event ts is 100ms old, receivedAtMs = fakeNowMs -> rejected by eventTs lag > 50ms
-        assertFalse(hub.evaluateAndDispatchFrame(staleBuf, staleBytes.size, fakeNowMs, isBinance = true))
-        assertEquals(0, dispatched.get())
+        // Calibrate MEXC server clock with RTT = 20ms -> baseline min-RTT floor = 10ms
+        hub.applyTimeSyncSample(srvTime = 1_700_000_000_510L, t0 = 1_700_000_000_490L, t1 = 1_700_000_000_510L, isBinance = false)
+        assertEquals(10L, hub.getBaselineMinRttFloorMs(isBinance = false))
+        assertEquals(10L, hub.serverTimeOffsetMs)
+
+        // (a) MEXC aggregated deals frame 250ms old passes FEED_AGE_MAX_MS_AGGRE (2500ms)
+        val mexcDealFresh = """{"channel":"spot@public.deals.v3.api.pb@ETHUSDT","s":"ETHUSDT","t":1700000000260,"d":{"deals":[{"p":"2000.0","v":"0.1","S":1,"t":1700000000260}]}}""".toByteArray()
+        val mexcDealFreshBuf = ByteBuffer.allocateDirect(mexcDealFresh.size).apply { put(mexcDealFresh); flip() }
+        assertTrue(hub.evaluateAndDispatchFrame(mexcDealFreshBuf, mexcDealFresh.size, fakeNowMs, isBinance = false))
+        assertEquals(1, dispatched.get())
+
+        // (b) Binance @aggTrade 350ms old passes FEED_AGE_MAX_MS_AGGRE (2500ms)
+        val bnAggFresh = """{"stream":"ethusdt@aggTrade","data":{"e":"aggTrade","E":1700000000150,"s":"ETHUSDT","p":"2000.0","q":"0.5","T":1700000000150,"m":false}}""".toByteArray()
+        val bnAggFreshBuf = ByteBuffer.allocateDirect(bnAggFresh.size).apply { put(bnAggFresh); flip() }
+        assertTrue(hub.evaluateAndDispatchFrame(bnAggFreshBuf, bnAggFresh.size, fakeNowMs, isBinance = true))
+        assertEquals(2, dispatched.get())
+
+        // (c) Negative/clock-skewed eventTs (-500ms ahead of device clock) clamps to min-RTT floor and MUST NOT drop
+        val skewedPbDeal = """{"channel":"spot@public.deals.v3.api.pb@ETHUSDT","s":"ETHUSDT","t":1700000001000,"d":{"deals":[{"p":"2000.0","v":"0.2","S":2,"t":1700000001000}]}}""".toByteArray()
+        val skewedBuf = ByteBuffer.allocateDirect(skewedPbDeal.size).apply { put(skewedPbDeal); flip() }
+        assertTrue(hub.evaluateAndDispatchFrame(skewedBuf, skewedPbDeal.size, fakeNowMs, isBinance = false))
+        assertEquals(3, dispatched.get())
+
+        // (d) Genuine stale aggregated frame (> 2500ms) is dropped
+        val staleMexcDeal = """{"channel":"spot@public.deals.v3.api.pb@ETHUSDT","s":"ETHUSDT","t":1699999997800,"d":{"deals":[{"p":"2000.0","v":"0.1","S":1,"t":1699999997800}]}}""".toByteArray()
+        val staleMexcBuf = ByteBuffer.allocateDirect(staleMexcDeal.size).apply { put(staleMexcDeal); flip() }
+        assertFalse(hub.evaluateAndDispatchFrame(staleMexcBuf, staleMexcDeal.size, fakeNowMs, isBinance = false))
         assertEquals(1L, hub.staleFeedTicksDropped.get())
 
-        val freshBytes = """{"stream":"btcusdt@bookTicker","data":{"u":2,"s":"BTCUSDT","b":"65000.0","B":"1.0","a":"65000.1","A":"1.0","E":1700000000080}}""".toByteArray()
-        val freshBuf = ByteBuffer.allocateDirect(freshBytes.size).apply { put(freshBytes); flip() }
-        // Event ts is 20ms old -> dispatches cleanly
-        assertTrue(hub.evaluateAndDispatchFrame(freshBuf, freshBytes.size, fakeNowMs, isBinance = true))
-        assertEquals(1, dispatched.get())
+        // (e) Raw bookTicker > 1000ms (FEED_AGE_MAX_MS_RAW) is dropped; 200ms passes
+        val bnBook200Ms = """{"stream":"btcusdt@bookTicker","data":{"u":1,"s":"BTCUSDT","b":"65000.0","B":"1.0","a":"65000.1","A":"1.0","E":1700000000300}}""".toByteArray()
+        val bnBook200Buf = ByteBuffer.allocateDirect(bnBook200Ms.size).apply { put(bnBook200Ms); flip() }
+        assertTrue(hub.evaluateAndDispatchFrame(bnBook200Buf, bnBook200Ms.size, fakeNowMs, isBinance = true))
+        assertEquals(4, dispatched.get())
 
-        // Queue delay > 50ms also rejected
-        fakeNowMs += 80L
-        assertFalse(hub.evaluateAndDispatchFrame(freshBuf, freshBytes.size, fakeNowMs - 80L, isBinance = true))
-        assertEquals(1, dispatched.get())
+        val bnBookStale = """{"stream":"btcusdt@bookTicker","data":{"u":2,"s":"BTCUSDT","b":"65000.0","B":"1.0","a":"65000.1","A":"1.0","E":1699999999300}}""".toByteArray()
+        val bnBookStaleBuf = ByteBuffer.allocateDirect(bnBookStale.size).apply { put(bnBookStale); flip() }
+        assertFalse(hub.evaluateAndDispatchFrame(bnBookStaleBuf, bnBookStale.size, fakeNowMs, isBinance = true))
         assertEquals(2L, hub.staleFeedTicksDropped.get())
+
+        // (f) Internal Android thread queue delay > 250ms (QUEUE_AGE_MAX_MS) is dropped
+        fakeNowMs += 280L
+        assertFalse(hub.evaluateAndDispatchFrame(bnBook200Buf, bnBook200Ms.size, fakeNowMs - 280L, isBinance = true))
+        assertEquals(3L, hub.staleFeedTicksDropped.get())
+
+        // (g) emitBookTickerJsonArray allows Tier-1 (BTC/ETH) locked b == a, blocks Tier-2 b == a and crossed b > a
+        lastRestMask = 0
+        hub.emitBookTickerJsonArray(
+            """[
+                {"symbol":"BTCUSDT","bidPrice":"65000.00","bidQty":"1.0","askPrice":"65000.00","askQty":"1.0"},
+                {"symbol":"ETHUSDT","bidPrice":"2000.00","bidQty":"1.0","askPrice":"2000.00","askQty":"1.0"},
+                {"symbol":"AVAXUSDT","bidPrice":"20.00","bidQty":"1.0","askPrice":"20.00","askQty":"1.0"}
+            ]""",
+            isBinance = false,
+        )
+        assertTrue("BTC locked must pass", (lastRestMask and (1 shl SovereignConfig.BTC_INDEX)) != 0)
+        assertTrue("ETH locked must pass", (lastRestMask and (1 shl SovereignConfig.ETH_INDEX)) != 0)
+        assertEquals(0, lastRestMask and (1 shl SovereignConfig.symbolIndexOf("AVAXUSDT")))
     }
 }

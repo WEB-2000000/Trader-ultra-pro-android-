@@ -133,7 +133,7 @@ object SovereignTelemetryConfig {
     const val MIN_ENTROPY_RELAX: Float = 0.55f
     const val RANGING_PHI_OU_MAX: Float = 0.992f
 
-    const val TIER1_SPREAD_FLOOR_BPS: Float = 0.01f
+    const val TIER1_SPREAD_FLOOR_BPS: Float = 0.0015f
     const val TIER2_SPREAD_FLOOR_MAX_BPS: Float = 3.00f
     const val QUARTER_KELLY_SHRINKAGE: Float = 0.25f
     const val KELLY_P_BAYES_CAP: Float = 0.50f
@@ -239,8 +239,8 @@ object SovereignTelemetryConfig {
     }
 
     fun assetBaseAsBps(symIdx: Int): Float = when (symIdx) {
-        0, 1 -> 0.005f // Tier-1 ultra-liquid majors (BTC, ETH): 0.01 bps floor
-        4 -> 0.080f    // Tier-1.5 major (BNB): tightened calm floor, capped <= 3.00 bps
+        0, 1 -> 0.0015f // Tier-1 ultra-liquid majors (BTC, ETH): 0.0015 bps floor
+        4 -> 0.080f     // Tier-1.5 major (BNB): tightened calm floor, capped <= 3.00 bps
         else -> BASE_AS_BPS
     }
 

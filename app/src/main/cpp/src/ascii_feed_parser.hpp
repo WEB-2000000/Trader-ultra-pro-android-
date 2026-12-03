@@ -544,6 +544,7 @@ private:
         if (deals_off >= 0) {
             int32_t p = deals_off;
             const int32_t end = deals_off + deals_len;
+            int64_t item_time = 0;
             while (p < end) {
                 uint64_t tag = 0;
                 if (!read_varint(data, end, p, tag)) break;
@@ -567,6 +568,7 @@ private:
                                 uint64_t iv = 0;
                                 if (!read_varint(data, dend, dp, iv)) break;
                                 if (df == 3U) trade_type = iv;
+                                else if (df == 4U && item_time == 0) item_time = static_cast<int64_t>(iv);
                             } else if (dw == 2U) {
                                 uint64_t dlen = 0;
                                 if (!read_varint(data, dend, dp, dlen) || dlen > static_cast<uint64_t>(dend - dp)) break;
@@ -608,6 +610,9 @@ private:
                     if (p + 4 > end) break;
                     p += 4;
                 } else break;
+            }
+            if (out.event_ts_ms <= 0 && item_time > 0) {
+                out.event_ts_ms = item_time;
             }
             out.type = MSG_MEXC_DEAL;
             return out.deal_count > 0;

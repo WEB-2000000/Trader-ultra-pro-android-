@@ -36,6 +36,7 @@ object SovereignConfig {
     const val SNAPSHOT_IDLE_REFRESH_MS: Long = 1_000L
     const val SNAPSHOT_BUDGET_US: Long = 1_000L
     const val HOT_PATH_TARGET_US: Double = 8.0
+    const val HOT_PATH_P99_TARGET_US: Double = 8.0
 
     // Curated 10 Liquid Halal Spot Pairs (indexed 0..9 for flat primitive arrays)
     const val PAIR_COUNT: Int = 10

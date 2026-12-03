@@ -267,14 +267,16 @@ static void test_anti_whipsaw_and_off_hot_path_snapshot_p99() {
     k.on_binance_book(2, 100.00, 20.0, 100.02, 20.0, t);
     assert(k.simulate_fill(2, true, 100.00, 0.08, t));
 
-    // Held < 3.5s (1.5s): even if toxic/underwater, Maker Sell must stay >= entry * (1 + 2.5e-4) (+2.5 bps floor)
-    k.mutable_state().p_hat_tox[2] = 0.90f;
+    // Held < 3.5s (1.5s): even under toxic sell flow (VPIN >= 0.70 + jitter spike -> AVALANCHE),
+    // Maker Sell must stay >= entry * (1 + 2.5e-4) (+2.5 bps floor)
+    k.on_trade(2, 99.95, 10.0, false, false, t + 1'400'000'000LL);
+    k.mutable_state().feed_jitter_s = 0.060f;
     const int32_t act_early = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 1'500'000'000LL, false);
     assert(act_early == ACTION_PLACE_MAKER_SELL || act_early == ACTION_MODIFY_MAKER_SELL);
     const double min_guard_ask = std::ceil((100.00 * (1.0 + EXIT_FEE_GUARD_RATIO)) / 0.01) * 0.01;
     assert(k.state().exec_ask_px[2] >= min_guard_ask - 1e-9);
 
-    // Held >= 3.5s (3.6s): p_hat_tox > p_cut may now ratchet down to maker_safe_ask
+    // Held >= 3.5s (3.6s): toxic regime / p_hat_tox > p_cut may now ratchet down to maker_safe_ask
     const int32_t act_after = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 3'600'000'000LL, false);
     assert(act_after == ACTION_MODIFY_MAKER_SELL);
     assert(k.state().exec_ask_px[2] < min_guard_ask - 1e-6);
@@ -288,6 +290,7 @@ static void test_anti_whipsaw_and_off_hot_path_snapshot_p99() {
     assert(k_cb.state().circuit_breaker_triggered == 1);
 
     // Off-hot-path snapshot cadence P99 benchmark (< 300 us P99)
+    k.mutable_state().feed_jitter_s = 0.0f;
     k.mutable_state().hot_hist.reset();
     k.mutable_state().snap_hist.reset();
     for (int i = 0; i < 20'000; ++i) {
@@ -403,7 +406,7 @@ static void test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers() {
 static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
     UnifiedKernel k(10.0);
     for (int32_t i = 0; i < N_ACTIVE; ++i) {
-        k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+        k.set_symbol_rules(i, 0.01, (i == 0) ? 0.00001 : 0.01, 5.0);
     }
     int64_t t = 1'700'000'000'000'000'000LL;
     k.set_engine_flags(false, false, false, false);
@@ -420,6 +423,7 @@ static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
     assert(k.state().regime[0] != REGIME_TOXIC_AVALANCHE);
 
     // 2. High VPIN (0.87) with calm jitter & calm entropy -> arms exponential VPIN Padé (2,2) backoff
+    k.on_external_order_cancel(0);
     const int64_t backoff_060 = compute_vpin_backoff_ns(0.60f);
     const int64_t backoff_085 = compute_vpin_backoff_ns(0.85f);
     assert(backoff_060 >= 175'000'000LL && backoff_060 <= 192'000'000LL); // ~183ms
@@ -477,7 +481,7 @@ static void test_eth_flow_contradiction_bypass_and_tpo_45bps_sl() {
     // Enforce <= 45 bps TPO stop-loss breach exit
     UnifiedKernel k_sl(10.0);
     k_sl.set_symbol_rules(2, 0.01, 0.01, 5.0);
-    assert(k_sl.simulate_fill(2, true, 100.00, 0.05, t));
+    assert(k_sl.simulate_fill(2, true, 100.00, 0.06, t));
     k_sl.mutable_state().p_hat_tox[2] = 0.20f;
     // Drop > 45 bps (100.00 -> 99.50) even within min hold triggers immediate maker escape (not HELD)
     const int32_t sl_act = k_sl.on_tick(2, 99.49, 20.0, 99.51, 20.0, t + 1'000'000'000LL, false);
@@ -491,7 +495,7 @@ static void test_production_rca_fixes() {
     // 1. ETH downward requote patience & never chase upward
     UnifiedKernel k(10.0);
     for (int32_t i = 0; i < N_ACTIVE; ++i) {
-        k.set_symbol_rules(i, 0.01, 0.001, 5.0);
+        k.set_symbol_rules(i, (i == 3) ? 0.0001 : 0.01, (i == 3) ? 0.1 : 0.001, 5.0);
     }
     k.set_engine_flags(false, true, false, false);
     k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
@@ -504,14 +508,14 @@ static void test_production_rca_fixes() {
     // 1-tick dip & < 3.0s dip must hold resting bid cleanly (ACTION_NONE)
     assert(k.on_tick(1, 1999.99, 20.0, 2000.01, 20.0, t + 500'000'000LL, false) == ACTION_NONE);
     assert(k.on_tick(1, 1999.95, 20.0, 1999.97, 20.0, t + 1'000'000'000LL, false) == ACTION_NONE);
-    // Upward move after 3.0s must never chase upward
-    k.on_binance_book(1, 2000.06, 20.0, 2000.08, 20.0, t + 3'999'000'000LL);
-    assert(k.on_tick(1, 2000.05, 20.0, 2000.07, 20.0, t + 4'000'000'000LL, false) == ACTION_NONE);
+    // Small upward move (1 tick < max(2*tick, 2 bps)) must never chase upward
+    k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t + 1'999'000'000LL);
+    assert(k.on_tick(1, 2000.01, 20.0, 2000.03, 20.0, t + 2'000'000'000LL, false) == ACTION_NONE);
     assert(std::fabs(k.state().active_bid_px[1] - 2000.00) < 1e-9);
 
     // Distinct REJECT_MAX_SLOTS_REACHED (22) when slot cap (1 below $11.40) is occupied by ETH
-    k.on_binance_book(3, 0.5502, 100.0, 0.5506, 100.0, t + 4'010'000'000LL);
-    k.on_tick(3, 0.5500, 100.0, 0.5504, 100.0, t + 4'011'000'000LL, false);
+    k.on_binance_book(3, 0.5502, 100.0, 0.5506, 100.0, t + 2'010'000'000LL);
+    k.on_tick(3, 0.5500, 100.0, 0.5504, 100.0, t + 2'011'000'000LL, false);
     assert(k.state().reject_code[3] == REJECT_MAX_SLOTS_REACHED);
 
     // External cancel frees ETH escrow cleanly; insufficient cash reports REJECT_ESCROW_INSUFFICIENT (19)
@@ -521,13 +525,13 @@ static void test_production_rca_fixes() {
     assert(k.state().conservation_delta() < 0.001);
 
     k.sync_account_balances(4.50, 0.0);
-    k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 4'020'000'000LL, false);
+    k.on_tick(1, 2000.01, 20.0, 2000.03, 20.0, t + 2'020'000'000LL, false);
     assert(k.state().reject_code[1] == REJECT_ESCROW_INSUFFICIENT);
 
     // Re-sync $10 free and verify adverse drop >= 3.5 bps + >= 3.0s allows downward reprice
     k.sync_account_balances(10.0, 0.0);
     k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t + 4'100'000'000LL);
-    assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 4'101'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+    assert(k.on_tick(1, 2000.01, 20.0, 2000.03, 20.0, t + 4'101'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
     k.on_binance_book(1, 1999.21, 20.0, 1999.23, 20.0, t + 7'500'000'000LL);
     const int32_t mod_eth = k.on_tick(1, 1999.20, 20.0, 1999.22, 20.0, t + 7'501'000'000LL, false);
     assert(mod_eth == ACTION_MODIFY_MAKER_BUY);
@@ -558,6 +562,85 @@ static void test_production_rca_fixes() {
     std::printf("[PASS] Production RCA Fixes (ETH Reprice Patience, Live VPIN, Escrow & Reject Codes, Lead Clear)\n");
 }
 
+static void test_zombie_bid_ttl_upward_runaway_and_pb_item_time() {
+    int64_t t = 1'700'000'000'000'000'000LL;
+    UnifiedKernel k(10.0);
+    for (int32_t i = 0; i < N_ACTIVE; ++i) {
+        k.set_symbol_rules(i, 0.01, 0.0001, 5.0);
+    }
+    k.set_engine_flags(false, true, false, false);
+
+    // 1. Place resting ETH bid @ 2000.00
+    k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
+    assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 1'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+    assert(k.state().locked_usdt >= 5.0);
+    assert(k.state().conservation_delta() < 0.001);
+
+    // 2. Before BUY_TTL_NS (at +3400ms), resting bid stays patient (ACTION_NONE)
+    assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 3'400'000'000LL, false) == ACTION_NONE);
+    assert(k.state().active_bid_px[1] > 0.0);
+
+    // 3. At BUY_TTL_NS (+3500ms -> age >= 3'500'000'000ns), deterministically cancels (REJECT_BUY_TTL_EXPIRED),
+    // refunds escrow cleanly (|Delta| < 0.001), increments stale cancels (not adverse), and re-enters on next tick
+    const int32_t ttl_act = k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 3'501'000'000LL, false);
+    assert(ttl_act == ACTION_CANCEL_BUY);
+    assert(k.state().reject_code[1] == REJECT_BUY_TTL_EXPIRED);
+    assert(std::fabs(k.state().active_bid_px[1]) < 1e-12);
+    assert(std::fabs(k.state().locked_usdt) < 1e-12);
+    assert(std::fabs(k.state().free_usdt - 10.0) < 1e-6);
+    assert(k.state().conservation_delta() < 0.001);
+    assert(k.state().total_stale_cancels >= 1ULL);
+    assert(k.state().total_adverse_cancels == 0ULL);
+
+    // Next tick re-enters cleanly at current best_bid without chasing upward
+    const int64_t t2 = t + 3'550'000'000LL;
+    k.on_binance_book(1, 2000.05, 20.0, 2000.07, 20.0, t2);
+    const int32_t reenter_act = k.on_tick(1, 2000.04, 20.0, 2000.06, 20.0, t2 + 1'000'000LL, false);
+    assert(reenter_act == ACTION_PLACE_MAKER_BUY);
+    assert(std::fabs(k.state().active_bid_px[1] - 2000.04) < 1e-9);
+
+    // 4. Upward Runaway Guard:
+    // Before 1200ms hold (+1100ms), even +3 bps runaway holds patiently (no premature cancel, no upward reprice)
+    k.on_binance_book(1, 2000.70, 20.0, 2000.72, 20.0, t2 + 1'100'000'000LL);
+    assert(k.on_tick(1, 2000.68, 20.0, 2000.70, 20.0, t2 + 1'101'000'000LL, false) == ACTION_NONE);
+    assert(std::fabs(k.state().active_bid_px[1] - 2000.04) < 1e-9);
+
+    // After >= 1200ms (+1250ms) with (best_bid - active_bid) >= max(2*tick, 2.0 bps = 0.400008),
+    // fires ACTION_CANCEL_BUY (REJECT_UPWARD_RUNAWAY), refunds escrow, and allows clean re-entry on next tick
+    k.on_binance_book(1, 2000.52, 20.0, 2000.54, 20.0, t2 + 1'250'000'000LL);
+    const int32_t runaway_act = k.on_tick(1, 2000.50, 20.0, 2000.52, 20.0, t2 + 1'251'000'000LL, false);
+    assert(runaway_act == ACTION_CANCEL_BUY);
+    assert(k.state().reject_code[1] == REJECT_UPWARD_RUNAWAY);
+    assert(std::fabs(k.state().locked_usdt) < 1e-12);
+    assert(std::fabs(k.state().free_usdt - 10.0) < 1e-6);
+    assert(k.state().conservation_delta() < 0.001);
+    assert(k.state().total_adverse_cancels == 0ULL);
+
+    k.on_binance_book(1, 2000.52, 20.0, 2000.54, 20.0, t2 + 1'260'000'000LL);
+    const int32_t runaway_reenter = k.on_tick(1, 2000.50, 20.0, 2000.52, 20.0, t2 + 1'261'000'000LL, false);
+    assert(runaway_reenter == ACTION_PLACE_MAKER_BUY);
+    assert(std::fabs(k.state().active_bid_px[1] - 2000.50) < 1e-9);
+
+    // 5. MEXC PublicDeals protobuf item_time (field 4) fallback when outer send/create ts omitted
+    const uint8_t pb_deal[] = {
+        0x1A, 0x07, 'E', 'T', 'H', 'U', 'S', 'D', 'T', // field 3 symbol = ETHUSDT
+        0xD2, 0x13, 0x1A, // field 314 publicAggreDeals ((314<<3)|2 = 0xD2,0x13)
+        0x0A, 0x18, // field 1 deals[0] (24 bytes)
+        0x0A, 0x07, '2', '0', '0', '0', '.', '5', '0', // f1 price
+        0x12, 0x04, '0', '.', '2', '5',                // f2 quantity
+        0x18, 0x02,                                    // f3 tradeType=2 (sell aggressor)
+        0x20, 0xB8, 0xD1, 0x95, 0xFF, 0xBC, 0x31       // f4 time = 1700000000184 varint
+    };
+    ParsedFrame pf{};
+    assert(AsciiFeedParser::scan(pb_deal, static_cast<int32_t>(sizeof(pb_deal)), pf));
+    assert(pf.type == MSG_MEXC_DEAL && pf.sym == 1);
+    assert(pf.event_ts_ms == 1'700'000'000'184LL);
+    k.on_trade(pf.sym, pf.trade_px, pf.trade_qty, pf.is_buy_aggressor, false, t2 + 1'270'000'000LL);
+    assert(k.state().vpin[1] > 0.0f);
+    assert(k.state().hot_hist.p99_us() < 8.0);
+    std::printf("[PASS] Zombie Bid 3.5s TTL, >=1.2s/+2bps Runaway Cancel, Escrow Refund & PB Deal item_time\n");
+}
+
 int main() {
     test_rg1_own_order_strip_and_crossed_book();
     test_bierman_udut_positivity_under_extreme_r_eff();
@@ -572,6 +655,7 @@ int main() {
     test_avalanche_auto_recovery_and_toxic_delay_requote();
     test_eth_flow_contradiction_bypass_and_tpo_45bps_sl();
     test_production_rca_fixes();
+    test_zombie_bid_ttl_upward_runaway_and_pb_item_time();
     std::printf("ALL SOVEREIGN C++20 KERNEL AUDIT TESTS PASSED.\n");
     return 0;
 }
