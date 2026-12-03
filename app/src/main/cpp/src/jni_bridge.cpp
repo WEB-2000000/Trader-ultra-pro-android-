@@ -31,8 +31,8 @@ constexpr int32_t HOT_OFFSET_STAGE_NS = 512;     // 5 x int64_t  (512..551)
 constexpr int32_t HOT_OFFSET_EXEC_METRICS = 560; // 3 x double   (560..583)
 constexpr int32_t HOT_OFFSET_EXTRA_STAGE_NS = 584; // 4 x int64_t (584..615)
 constexpr int32_t HOT_MIN_BYTES = 616;
-constexpr int32_t HOT_OFFSET_CTRL_IN = 768;      // 4 x int32 + 2 x float + 1 x uint32 (768..795)
-constexpr int32_t HOT_CTRL_MIN_BYTES = 796;
+constexpr int32_t HOT_OFFSET_CTRL_IN = 768;      // 4 x int32 + 2 x float + uint32 seq + float rls_edge + int32 brain_trending + int32 brain_toxic_halt (768..807)
+constexpr int32_t HOT_CTRL_MIN_BYTES = 808;
 
 constexpr int32_t SNAP_OFFSET_SCALAR_D = 0;    // 16 x double  (0..127)
 constexpr int32_t SNAP_OFFSET_SCALAR_L = 128;  // 12 x int64_t (128..223)
@@ -65,10 +65,12 @@ inline void apply_hot_ctrl_in(KernelHandle* h) noexcept {
     float fvals[2]{};
     float rls_edge = 0.0f;
     int32_t brain_trending = 0;
+    int32_t brain_toxic_halt = 0;
     std::memcpy(flags, h->hot_ptr + HOT_OFFSET_CTRL_IN, sizeof(flags));
     std::memcpy(fvals, h->hot_ptr + HOT_OFFSET_CTRL_IN + 16, sizeof(fvals));
     std::memcpy(&rls_edge, h->hot_ptr + HOT_OFFSET_CTRL_IN + 28, sizeof(rls_edge));
     std::memcpy(&brain_trending, h->hot_ptr + HOT_OFFSET_CTRL_IN + 32, sizeof(brain_trending));
+    std::memcpy(&brain_toxic_halt, h->hot_ptr + HOT_OFFSET_CTRL_IN + 36, sizeof(brain_toxic_halt));
 
     h->kernel.set_engine_flags(flags[0] != 0, flags[1] != 0, flags[2] != 0, flags[3] != 0);
     float jitter_ms = fvals[0];
@@ -77,6 +79,7 @@ inline void apply_hot_ctrl_in(KernelHandle* h) noexcept {
     h->kernel.mutable_state().feed_jitter_s = jitter_ms * 1e-3f;
     h->kernel.mutable_state().rls_edge = std::isfinite(rls_edge) ? rls_edge : 0.0f;
     h->kernel.mutable_state().brain_trending = (brain_trending != 0) ? 1 : 0;
+    h->kernel.mutable_state().brain_toxic_halt = (brain_toxic_halt != 0) ? 1 : 0;
 }
 
 inline KernelHandle* handle_struct(jlong handle) noexcept {
@@ -447,16 +450,16 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectBuffer(
             kernel->on_binance_book(frame.sym, frame.bid_px, frame.bid_qty, frame.ask_px, frame.ask_qty, nowNs);
             return 0;
         case sovereign::MSG_BINANCE_AGG_TRADE:
-            kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, true, nowNs);
+            kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, true, nowNs, frame.event_ts_ms);
             return 0;
         case sovereign::MSG_MEXC_BOOK_TICKER:
             return kernel->on_tick(frame.sym, frame.bid_px, frame.bid_qty, frame.ask_px, frame.ask_qty, nowNs, false);
         case sovereign::MSG_MEXC_DEAL:
             if (frame.deal_count <= 1) {
-                kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, false, nowNs);
+                kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, false, nowNs, frame.event_ts_ms);
             } else {
                 for (int32_t d = 0; d < frame.deal_count; ++d) {
-                    kernel->on_trade(frame.sym, frame.deal_px[d], frame.deal_qty[d], frame.deal_is_buy[d] != 0U, false, nowNs);
+                    kernel->on_trade(frame.sym, frame.deal_px[d], frame.deal_qty[d], frame.deal_is_buy[d] != 0U, false, nowNs, frame.event_ts_ms);
                 }
             }
             return 0;
@@ -507,17 +510,17 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectFrame(
             kernel->on_binance_book(frame.sym, frame.bid_px, frame.bid_qty, frame.ask_px, frame.ask_qty, nowNs);
             break;
         case sovereign::MSG_BINANCE_AGG_TRADE:
-            kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, true, nowNs);
+            kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, true, nowNs, frame.event_ts_ms);
             break;
         case sovereign::MSG_MEXC_BOOK_TICKER:
             action = kernel->on_tick(frame.sym, frame.bid_px, frame.bid_qty, frame.ask_px, frame.ask_qty, nowNs, false);
             break;
         case sovereign::MSG_MEXC_DEAL:
             if (frame.deal_count <= 1) {
-                kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, false, nowNs);
+                kernel->on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, false, nowNs, frame.event_ts_ms);
             } else {
                 for (int32_t d = 0; d < frame.deal_count; ++d) {
-                    kernel->on_trade(frame.sym, frame.deal_px[d], frame.deal_qty[d], frame.deal_is_buy[d] != 0U, false, nowNs);
+                    kernel->on_trade(frame.sym, frame.deal_px[d], frame.deal_qty[d], frame.deal_is_buy[d] != 0U, false, nowNs, frame.event_ts_ms);
                 }
             }
             break;
@@ -621,17 +624,17 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeProcessDirectFrameZe
             h->kernel.on_binance_book(frame.sym, frame.bid_px, frame.bid_qty, frame.ask_px, frame.ask_qty, nowNs);
             break;
         case sovereign::MSG_BINANCE_AGG_TRADE:
-            h->kernel.on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, true, nowNs);
+            h->kernel.on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, true, nowNs, frame.event_ts_ms);
             break;
         case sovereign::MSG_MEXC_BOOK_TICKER:
             action = h->kernel.on_tick(frame.sym, frame.bid_px, frame.bid_qty, frame.ask_px, frame.ask_qty, nowNs, false);
             break;
         case sovereign::MSG_MEXC_DEAL:
             if (frame.deal_count <= 1) {
-                h->kernel.on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, false, nowNs);
+                h->kernel.on_trade(frame.sym, frame.trade_px, frame.trade_qty, frame.is_buy_aggressor, false, nowNs, frame.event_ts_ms);
             } else {
                 for (int32_t d = 0; d < frame.deal_count; ++d) {
-                    h->kernel.on_trade(frame.sym, frame.deal_px[d], frame.deal_qty[d], frame.deal_is_buy[d] != 0U, false, nowNs);
+                    h->kernel.on_trade(frame.sym, frame.deal_px[d], frame.deal_qty[d], frame.deal_is_buy[d] != 0U, false, nowNs, frame.event_ts_ms);
                 }
             }
             break;
@@ -1086,6 +1089,25 @@ Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeSyncAccountBalances(
     if (kernel != nullptr) {
         kernel->sync_account_balances(freeUsdt, lockedUsdt);
     }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_sovereign_protocol_engine_NativeKernelBridge_nativeReconcilePositionSsot(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jlong handle,
+    jdouble freeUsdt,
+    jdouble lockedUsdt,
+    jint symIdx,
+    jdouble invQty,
+    jdouble invCostUsdt,
+    jlong nowNs
+) {
+    UnifiedKernel* kernel = from_handle(handle);
+    if (kernel == nullptr) return JNI_FALSE;
+    return kernel->reconcile_position_ssot(freeUsdt, lockedUsdt, symIdx, invQty, invCostUsdt, nowNs)
+        ? JNI_TRUE
+        : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

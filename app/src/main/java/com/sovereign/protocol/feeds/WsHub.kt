@@ -269,10 +269,10 @@ class WsHub(
 
     private val client: OkHttpClient = OkHttpClient.Builder()
         .dispatcher(wsDispatcher)
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .build()
 
     private val ioScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
@@ -1558,9 +1558,11 @@ class WsHub(
      */
     private fun connectMexcWebSocket() {
         if (!running.get()) return
+        mexcWs?.cancel()
         val req = Request.Builder().url(MEXC_WS_URL).build()
         mexcWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (mexcWs !== webSocket) return
                 mexcConnected = true
                 mexcReconnectAttempt = 0
                 val paramsList = buildString {
@@ -1592,11 +1594,13 @@ class WsHub(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (mexcWs !== webSocket) return
                 mexcConnected = false
                 sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC WS Closing ($code)")
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (mexcWs !== webSocket) return
                 mexcConnected = false
                 sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC Reconnecting...")
                 scheduleMexcReconnect()
@@ -1609,6 +1613,7 @@ class WsHub(
      */
     private fun connectBinanceWebSocket() {
         if (!running.get()) return
+        binanceWs?.cancel()
         val streamNames = SovereignConfig.BINANCE_STREAMS_LOWER.joinToString("/") { s ->
             "$s@bookTicker/$s@aggTrade"
         }
@@ -1617,9 +1622,13 @@ class WsHub(
         val req = Request.Builder().url(url).build()
         binanceWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (binanceWs !== webSocket) return
+                val wasConnected = binanceConnected
                 binanceConnected = true
                 binanceReconnectAttempt = 0
-                sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "Binance Lead Active")
+                if (!wasConnected) {
+                    sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "Binance Lead Active")
+                }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -1633,13 +1642,21 @@ class WsHub(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (binanceWs !== webSocket) return
+                val wasConnected = binanceConnected
                 binanceConnected = false
-                sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "Binance Lead Offline")
+                if (wasConnected) {
+                    sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "Binance Lead Offline")
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (binanceWs !== webSocket) return
+                val wasConnected = binanceConnected
                 binanceConnected = false
-                sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC Standalone Mode")
+                if (wasConnected) {
+                    sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC Standalone Mode")
+                }
                 scheduleBinanceReconnect()
             }
         })

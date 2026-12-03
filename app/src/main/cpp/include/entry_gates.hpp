@@ -330,8 +330,13 @@ inline double compute_clamped_kelly_notional(
     double free_usdt,
     double min_notional_usdt = GATE_MIN_ORDER_NOTIONAL_USDT,
     double step_size = 0.0,
-    double exec_bid_px = 0.0
+    double exec_bid_px = 0.0,
+    float rls_edge = 0.0f
 ) noexcept {
+    if (!std::isfinite(rls_edge) || rls_edge <= 0.0f ||
+        !std::isfinite(p_bayes) || p_bayes <= 0.50f) {
+        return 0.0;
+    }
     const double eff_min = (std::isfinite(min_notional_usdt) && min_notional_usdt > GATE_MIN_ORDER_NOTIONAL_USDT)
         ? min_notional_usdt
         : GATE_MIN_ORDER_NOTIONAL_USDT;
@@ -341,7 +346,10 @@ inline double compute_clamped_kelly_notional(
     }
 
     (void)compute_max_slots_for_equity(equity_usdt);
-    (void)compute_capped_kelly_fraction_f32(raw_kelly, p_bayes);
+    const float capped_kelly = compute_capped_kelly_fraction_f32(raw_kelly, p_bayes);
+    if (!std::isfinite(capped_kelly) || capped_kelly <= 0.0f) {
+        return 0.0;
+    }
     (void)slot_fraction_hint;
 
     const double target_notional = std::fmax(eff_min, GATE_HARDCODED_SLOT_NOTIONAL_USDT);

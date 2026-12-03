@@ -274,6 +274,15 @@ class FastBrainActor(
     private val REJECT_MIN_NOTIONAL = 23
     private val REJECT_BUY_TTL_EXPIRED = 24
     private val REJECT_UPWARD_RUNAWAY = 25
+    private val REJECT_NEGATIVE_ALPHA_OR_TOXIC = NativeKernelBridge.REJECT_NEGATIVE_ALPHA_OR_TOXIC
+
+    private val lastAskRepriceMs = LongArray(N)
+    private var lastFeedEventNote: String? = null
+    private var lastFeedEventMs: Long = 0L
+    private var kotlinCbBreachCount: Int = 0
+    private var kotlinCbFirstBreachMs: Long = 0L
+    private var lastKellySmoothedWinProb: Double = 0.50
+    private var lastKellySampleSize: Int = 0
 
     // Pre-allocated scratch buffers (zero allocation on hot ticks)
     private val continuumScratch = MutableContinuumResult()
@@ -542,10 +551,14 @@ class FastBrainActor(
                     ) {
                         shadowBridge.onExternalOrderCancel(idx)
                     }
-                    shadowBridge.syncAccountBalances(
-                        makerExecutor.getFreeUsdt(),
-                        makerExecutor.getLockedOrderUsdt(),
-                    )
+                    // Patch 1: NEVER syncAccountBalances on FILLED / PARTIALLY_FILLED inside notifyOrderLifecycle
+                    // BEFORE simulateFill() executes, otherwise C++ sees free_usdt drop while inv_qty == 0 (phantom -50.5% DD).
+                    if (state != OrderLifecycleState.FILLED && state != OrderLifecycleState.PARTIALLY_FILLED) {
+                        shadowBridge.syncAccountBalances(
+                            makerExecutor.getFreeUsdt(),
+                            makerExecutor.getLockedOrderUsdt(),
+                        )
+                    }
                     if (state.isTerminal) {
                         if (side == OrderSide.BUY) {
                             shadowLastBidPx[idx] = 0.0
@@ -933,6 +946,11 @@ class FastBrainActor(
             pyramidsCount = 0
             maxWaveCapturePct = 0.0
             ewmaRealizedEdgeBps = 0.0
+            lastAskRepriceMs.fill(0L)
+            kotlinCbBreachCount = 0
+            kotlinCbFirstBreachMs = 0L
+            lastKellySmoothedWinProb = 0.50
+            lastKellySampleSize = 0
             hasEntryContext.fill(false)
             toxicDelayStartMs.fill(0L)
             toxicVetoUntilMs.fill(0L)
@@ -1227,9 +1245,17 @@ class FastBrainActor(
 
     override fun onFeedConnectionChanged(mexcConnected: Boolean, binanceConnected: Boolean, note: String?) {
         postControl(Runnable {
+            val changed = this.mexcConnected != mexcConnected || this.binanceConnected != binanceConnected
             this.mexcConnected = mexcConnected
             this.binanceConnected = binanceConnected
-            if (!note.isNullOrBlank()) addEvent(note)
+            if (!note.isNullOrBlank()) {
+                val nowMs = nowMsFn()
+                if (changed || note != lastFeedEventNote || (nowMs - lastFeedEventMs) >= 15_000L) {
+                    addEvent(note)
+                    lastFeedEventNote = note
+                    lastFeedEventMs = nowMs
+                }
+            }
             snapshotDirty = true
         })
     }
@@ -1496,6 +1522,7 @@ class FastBrainActor(
                 hotP99Us = hotP99,
                 rlsEdge = diagNow.edgeScore.toFloat(),
                 brainTrending = (diagNow.regime == SupervisorRegime.TRENDING),
+                brainToxicHalt = (diagNow.regime == SupervisorRegime.TOXIC_HALT),
             )
             lastCtrlPushMs = nowMs
         }
@@ -1808,47 +1835,6 @@ class FastBrainActor(
                             aQty = aq,
                             nowMs = receivedAtMs,
                         )
-                    } else if (makerExecutor.hasActiveOrdersForSymbol(sym)) {
-                        val pos = makerExecutor.getPosition(sym)
-                        val activeSell = if (pos != null) makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.SELL) else null
-                        if (pos != null && activeSell != null && activeSell.state == OrderLifecycleState.OPEN) {
-                            val heldMs = max(0L, receivedAtMs - pos.openedAtMs)
-                            val makerSafeAsk = com.sovereign.protocol.core.MathUtils.roundToTick(
-                                bp + rules.tickSize,
-                                rules.tickSize,
-                                com.sovereign.protocol.core.MathUtils.TickRoundMode.CEIL,
-                            )
-                            val aboveBe = ap >= pos.avgEntryPrice * (1.0 + SpoofProofConstants.EXIT_FEE_GUARD_RATIO)
-                            if (heldMs >= 26_000L && !aboveBe && activeSell.orderPrice > makerSafeAsk + rules.tickSize * 0.5) {
-                                makerExecutor.cancelRestingOrder(sym, "STALE_SELL_RATCHET_GUARD", isAdverse = false, nowMs = receivedAtMs, isBenignRequote = true)
-                                val replaced = makerExecutor.placeMakerSell(
-                                    symbol = sym,
-                                    bestBid = bp,
-                                    bestAsk = ap,
-                                    rules = rules,
-                                    bookQtyAtOrderPrice = aq,
-                                    nowMs = receivedAtMs,
-                                    reason = "STALE_SELL_RATCHET_GUARD",
-                                    explicitOrderPrice = makerSafeAsk,
-                                    microPrice = ap,
-                                    quoteTtlMs = 3_500L,
-                                )
-                                if (replaced != null) {
-                                    shadowLastAskPx[idx] = replaced.orderPrice
-                                    shadowBridge.setOwnOrder(idx, 0.0, 0.0, replaced.orderPrice, replaced.amount)
-                                    recordHotAndNdjson(
-                                        nowMs = receivedAtMs,
-                                        idx = idx,
-                                        side = ExecutionLogRingBuffer.SIDE_SELL,
-                                        orderType = ExecutionLogRingBuffer.ORDER_LIMIT_MAKER,
-                                        actionCode = ExecutionLogRingBuffer.ACTION_EXIT_REQUOTE,
-                                        price = replaced.orderPrice,
-                                        qty = replaced.amount,
-                                    )
-                                    emitImmediateQuotesAndPositions(receivedAtMs)
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2103,9 +2089,27 @@ class FastBrainActor(
                 }
                 val activeSell = makerExecutor.getActiveOrderForSymbolSide(sym, OrderSide.SELL)
                 val nativeAskNonce = shadowBridge.hotAskNonce().takeIf { it > 0L }
+                val maxSlBreached = pos.avgEntryPrice > 0.0 &&
+                    bPrice <= pos.avgEntryPrice * (1.0 - SpoofProofConstants.MAX_STOP_LOSS_RATIO) + 1e-12
+                val askCooldownElapsed = maxSlBreached ||
+                    lastAskRepriceMs[idx] <= 0L ||
+                    (nowMs - lastAskRepriceMs[idx]) >= 1_500L
+                val steppedExecPx = if (activeSell != null && !maxSlBreached && rules.tickSize > 0.0) {
+                    max(
+                        guardedExecPx,
+                        com.sovereign.protocol.core.MathUtils.roundToTick(
+                            max(bPrice + rules.tickSize, activeSell.orderPrice - rules.tickSize),
+                            rules.tickSize,
+                            com.sovereign.protocol.core.MathUtils.TickRoundMode.CEIL,
+                        ),
+                    )
+                } else {
+                    guardedExecPx
+                }
                 if (action == NativeKernelBridge.ACTION_MODIFY_MAKER_SELL && activeSell != null &&
-                    guardedExecPx > bPrice + rules.tickSize * 0.5 &&
-                    activeSell.orderPrice > guardedExecPx + rules.tickSize * 0.5
+                    askCooldownElapsed &&
+                    steppedExecPx > bPrice + rules.tickSize * 0.5 &&
+                    activeSell.orderPrice > steppedExecPx + rules.tickSize * 0.5
                 ) {
                     makerExecutor.cancelRestingOrder(sym, "NEON_EXIT_RATCHET", isAdverse = false, nowMs = nowMs, isBenignRequote = true)
                     val replaced = makerExecutor.placeMakerSell(
@@ -2116,12 +2120,13 @@ class FastBrainActor(
                         bookQtyAtOrderPrice = aQty,
                         nowMs = nowMs,
                         reason = "NEON_OU_PULSE_RATCHET",
-                        explicitOrderPrice = guardedExecPx,
+                        explicitOrderPrice = steppedExecPx,
                         microPrice = aPrice,
                         quoteTtlMs = 3_500L,
                         overrideNonce = nativeAskNonce,
                     )
                     if (replaced != null) {
+                        lastAskRepriceMs[idx] = nowMs
                         shadowLastAskPx[idx] = replaced.orderPrice
                         shadowBridge.setOwnOrder(idx, 0.0, 0.0, replaced.orderPrice, replaced.amount)
                         recordHotAndNdjson(
@@ -2150,6 +2155,7 @@ class FastBrainActor(
                         overrideNonce = nativeAskNonce,
                     )
                     if (sold != null) {
+                        lastAskRepriceMs[idx] = nowMs
                         shadowLastAskPx[idx] = sold.orderPrice
                         shadowBridge.setOwnOrder(idx, 0.0, 0.0, sold.orderPrice, sold.amount)
                         recordHotAndNdjson(
@@ -2183,14 +2189,24 @@ class FastBrainActor(
     }
 
     private fun handleNativeExecutedTradeEvent(ev: ExecutedTradeEvent, idx: Int, nowMs: Long) {
-        shadowBridge.simulateFill(idx, ev.side == OrderSide.BUY, ev.price, ev.amount, nowMs * 1_000_000L)
+        val nowNs = nowMs * 1_000_000L
+        shadowBridge.simulateFill(idx, ev.side == OrderSide.BUY, ev.price, ev.amount, nowNs)
         handleExecutedTradeEvent(ev, idx, nowMs)
-        if (ev.side == OrderSide.SELL && makerExecutor.getPosition(ev.symbol) == null &&
+        val postPos = makerExecutor.getPosition(ev.symbol)
+        if (ev.side == OrderSide.SELL && postPos == null &&
             makerExecutor.getActiveOrderForSymbolSide(ev.symbol, OrderSide.SELL) == null
         ) {
+            lastAskRepriceMs[idx] = 0L
             shadowBridge.setOwnOrder(idx, 0.0, 0.0, 0.0, 0.0)
         }
-        shadowBridge.syncAccountBalances(makerExecutor.getFreeUsdt(), makerExecutor.getLockedOrderUsdt())
+        shadowBridge.reconcilePositionSsot(
+            freeUsdt = makerExecutor.getFreeUsdt(),
+            lockedUsdt = makerExecutor.getLockedOrderUsdt(),
+            symIdx = idx,
+            invQty = postPos?.quantity ?: 0.0,
+            invCostUsdt = postPos?.totalCostUsdt ?: 0.0,
+            nowNs = nowNs,
+        )
     }
 
     fun applyDepthResyncSync(
@@ -2682,6 +2698,18 @@ class FastBrainActor(
                     }
                 }
             }
+            if (fill != null) {
+                val symStr = SovereignConfig.TRADING_PAIRS[idx]
+                val postPos = makerExecutor.getPosition(symStr)
+                shadowBridge.reconcilePositionSsot(
+                    freeUsdt = makerExecutor.getFreeUsdt(),
+                    lockedUsdt = makerExecutor.getLockedOrderUsdt(),
+                    symIdx = idx,
+                    invQty = postPos?.quantity ?: 0.0,
+                    invCostUsdt = postPos?.totalCostUsdt ?: 0.0,
+                    nowNs = nowNs,
+                )
+            }
         }
 
         val tMicroNs = System.nanoTime()
@@ -2815,19 +2843,31 @@ class FastBrainActor(
         accountScalarsScratch.maxSlots = min(3, max(1, cachedEffectiveMaxSlots))
         updateSessionHarvestRatchet(equityNow, nowMs)
 
-        if (!makerExecutor.isCircuitBreakerTriggered() &&
-            kellyHarness.isDrawdownBreached(equityNow, accountScalarsScratch.peakEquityUsdt)
-        ) {
-            val cbEvents = makerExecutor.triggerCircuitBreaker(
-                latestPrices = latestMidPrices,
-                nowMs = nowMs,
-                reason = String.format(Locale.US, "DD_CIRCUIT_BREAKER_%.2f%%", accountScalarsScratch.drawdownPct),
-            )
-            for (ev in cbEvents) {
-                val eIdx = SovereignConfig.symbolIndexOf(ev.symbol)
-                if (eIdx >= 0) handleExecutedTradeEvent(ev, eIdx, nowMs)
+        if (!makerExecutor.isCircuitBreakerTriggered()) {
+            val ddBreachedNow = equityNow > 0.0 &&
+                kellyHarness.isDrawdownBreached(equityNow, accountScalarsScratch.peakEquityUsdt)
+            if (ddBreachedNow) {
+                if (kotlinCbBreachCount == 0) kotlinCbFirstBreachMs = nowMs
+                kotlinCbBreachCount++
+                val spanMs = max(0L, nowMs - kotlinCbFirstBreachMs)
+                if (kotlinCbBreachCount >= 3 && spanMs >= 250L) {
+                    kotlinCbBreachCount = 0
+                    kotlinCbFirstBreachMs = 0L
+                    val cbEvents = makerExecutor.triggerCircuitBreaker(
+                        latestPrices = latestMidPrices,
+                        nowMs = nowMs,
+                        reason = String.format(Locale.US, "DD_CIRCUIT_BREAKER_%.2f%%", accountScalarsScratch.drawdownPct),
+                    )
+                    for (ev in cbEvents) {
+                        val eIdx = SovereignConfig.symbolIndexOf(ev.symbol)
+                        if (eIdx >= 0) handleExecutedTradeEvent(ev, eIdx, nowMs)
+                    }
+                    addEvent(String.format(Locale.US, "CIRCUIT BREAKER TRIGGERED: DD=%.2f%%", accountScalarsScratch.drawdownPct))
+                }
+            } else {
+                kotlinCbBreachCount = 0
+                kotlinCbFirstBreachMs = 0L
             }
-            addEvent(String.format(Locale.US, "CIRCUIT BREAKER TRIGGERED: DD=%.2f%%", accountScalarsScratch.drawdownPct))
         }
         return supParams
     }
@@ -3097,6 +3137,7 @@ class FastBrainActor(
                     minLockRatio = updatedPos.waveHighProfitFloorRatio,
                 )
                 if (sold != null) {
+                    lastAskRepriceMs[idx] = nowMs
                     val actCode = if ((eval.reason ?: "").contains("DWARF_PARTIAL_FAST_RECYCLE")) {
                         ExecutionLogRingBuffer.ACTION_DWARF_RECYCLE
                     } else {
@@ -3120,6 +3161,8 @@ class FastBrainActor(
                     minLockRatio = updatedPos.waveHighProfitFloorRatio,
                     holdDurationMs = max(0L, nowMs - updatedPos.openedAtMs),
                     out = req,
+                    lastAskRepriceMs = lastAskRepriceMs[idx],
+                    nowMs = nowMs,
                 )
                 if (req.shouldRequote) {
                     makerExecutor.cancelRestingOrder(sym, req.reason ?: "EXIT_REQUOTE", false, nowMs, isBenignRequote = true)
@@ -3140,6 +3183,7 @@ class FastBrainActor(
                         minLockRatio = updatedPos.waveHighProfitFloorRatio,
                     )
                     if (replaced != null) {
+                        lastAskRepriceMs[idx] = nowMs
                         recordHotAndNdjson(nowMs, idx, ExecutionLogRingBuffer.SIDE_SELL, ExecutionLogRingBuffer.ORDER_LIMIT_MAKER, ExecutionLogRingBuffer.ACTION_EXIT_REQUOTE, replaced.orderPrice, replaced.amount)
                         emitImmediateQuotesAndPositions(nowMs)
                     }
@@ -3284,8 +3328,16 @@ class FastBrainActor(
             lastRejectVal1[idx] = warmupRemSec.toDouble()
             return
         }
-        if ((supParams.pairBlacklistMask and (1 shl idx)) != 0 || supParams.regime == SupervisorRegime.TOXIC_HALT) {
-            lastRejectCode[idx] = REJECT_SUPERVISOR_TOXIC
+        val diagRoot = slowSupervisor.getDiagnostics()
+        if ((supParams.pairBlacklistMask and (1 shl idx)) != 0 ||
+            supParams.regime == SupervisorRegime.TOXIC_HALT ||
+            diagRoot.edgeScore <= 0.0
+        ) {
+            lastRejectCode[idx] = if (diagRoot.edgeScore <= 0.0 && supParams.regime != SupervisorRegime.TOXIC_HALT) {
+                REJECT_NEGATIVE_ALPHA_OR_TOXIC
+            } else {
+                REJECT_SUPERVISOR_TOXIC
+            }
             return
         }
         if (makerExecutor.isInPostExitCooldown(sym, nowMs) ||
@@ -3516,12 +3568,16 @@ class FastBrainActor(
             )
             if (!sizing.approved) {
                 lastCappedKellyFraction = sizing.cappedKellyFraction
+                lastKellySmoothedWinProb = sizing.smoothedWinProb
+                lastKellySampleSize = sizing.sampleSize
                 lastClampedKellyNotional[idx] = 0.0
                 lastRejectCode[idx] = REJECT_KELLY_SIZING
                 lastRejectReason[idx] = sizing.rejectReason?.name
                 return
             }
             lastCappedKellyFraction = sizing.cappedKellyFraction
+            lastKellySmoothedWinProb = sizing.smoothedWinProb
+            lastKellySampleSize = sizing.sampleSize
             notionalUsdt = sizing.notionalUsdt
         }
 
@@ -3529,15 +3585,21 @@ class FastBrainActor(
         val throttledNotional = if (!isTopUp) {
             val rawHint = if (effectiveMaxSlots >= 2) (0.95f / effectiveMaxSlots.toFloat()) else 0.95f
             val slotHint = rawHint * symThrottle.toFloat()
+            val pBayesEff = if (lastKellySampleSize > 0) {
+                lastKellySmoothedWinProb.toFloat()
+            } else {
+                (1.0 - max(diag.compositeToxicity, lastVpinProxy[idx].toDouble())).coerceIn(0.05, 0.95).toFloat()
+            }
             val kellyFloorMapped = SovereignTelemetryConfig.computeClampedKellyNotional(
                 equityUsdt = accountScalarsScratch.totalEquityUsdt,
                 rawKelly = lastCappedKellyFraction.toFloat(),
-                pBayes = if (lastCappedKellyFraction > 0.0) (lastCappedKellyFraction / 0.50).coerceIn(0.05, 0.95).toFloat() else 0.50f,
+                pBayes = pBayesEff,
                 slotFractionHint = slotHint,
                 freeUsdt = accountScalarsScratch.freeUsdt,
                 minNotionalUsdt = rules.minNotional,
                 stepSize = rules.stepSize,
                 execBidPx = bPrice,
+                rlsEdge = diag.edgeScore.toFloat(),
             )
             val scaled = if (symThrottle < 0.999) max(rules.minNotional, notionalUsdt * symThrottle) else notionalUsdt
             val cappedTarget = if (kellyFloorMapped >= rules.minNotional - 1e-9) {
@@ -3702,6 +3764,9 @@ class FastBrainActor(
             )
         )
         if (ev.orderComplete) {
+            if (makerExecutor.getPosition(ev.symbol) == null) {
+                lastAskRepriceMs[idx] = 0L
+            }
             sessionTradesCount++
             if (ev.profitUsdt >= 0.0) waveWins++ else waveLosses++
             maxWaveCapturePct = max(maxWaveCapturePct, ev.profitPct)
@@ -3867,15 +3932,23 @@ class FastBrainActor(
                 val dBase = i * 30
                 val iBase = i * 10
                 val pWhale = fullSymDoubleOut[dBase + 1]
+                val rawVpin = fullSymDoubleOut[dBase + 2]
                 val pTox = fullSymDoubleOut[dBase + 3]
                 val cGraph = fullSymDoubleOut[dBase + 4]
                 val sprBps = fullSymDoubleOut[dBase + 14]
                 val ofiNorm = fullSymDoubleOut[dBase + 15]
                 val kfVelBps = fullSymDoubleOut[dBase + 16]
                 val regimeCode = fullSymIntOut[iBase + 0]
-                if (fullSymIntOut[iBase + 4] != 0) activeCount++
+                val isBookActive = fullSymIntOut[iBase + 4] != 0
+                if (isBookActive) activeCount++
                 if (regimeCode == NativeKernelBridge.REGIME_TOXIC_AVALANCHE) toxicCount++
                 totalHawkes += pWhale
+                val mappedSpoofScore = ((pTox - 0.55) / 0.45).coerceIn(0.0, 1.0)
+                val mappedLiquidityVacuum = if (!isBookActive) {
+                    0.50
+                } else {
+                    ((rawVpin - 0.72) / 0.28).coerceIn(0.0, 1.0)
+                }
                 pairStats.add(
                     SupervisorPairStat(
                         symbol = SovereignConfig.TRADING_PAIRS[i],
@@ -3885,13 +3958,13 @@ class FastBrainActor(
                         adverseCancelRatePct = advPct,
                         fillCount = sectorEngine.fillCount[i],
                         quarantined = sectorEngine.isQuarantined(i, nowMs),
-                        rhoSigma = 1.0 + pTox,
+                        rhoSigma = 1.0 + max(0.0, pTox - 0.50) * 2.0,
                         regimeScore = fullSymDoubleOut[dBase + 5],
                         spreadBps = sprBps,
-                        spoofScore = pTox,
+                        spoofScore = mappedSpoofScore,
                         kalmanInnovation = kfVelBps,
                         sigmaBaseBps = fullSymDoubleOut[dBase + 20],
-                        liquidityVacuumRatio = fullSymDoubleOut[dBase + 2],
+                        liquidityVacuumRatio = mappedLiquidityVacuum,
                         orderflowEntropy = nativeFlowEntropy,
                         adverseProb = pTox,
                     )
@@ -3933,7 +4006,12 @@ class FastBrainActor(
         }
         val btcVelZ = if (useNative) fullSymDoubleOut[btcIdx * 30 + 16] else kalmanBank.getVelocityZScore(btcIdx)
         val breadth = if (useNative && activeCount > 0) (activeCount - toxicCount).toDouble() / activeCount.toDouble() else sectorEngine.marketBreadth
-        val riskOff = if (useNative && activeCount > 0) toxicCount > activeCount / 2 else sectorEngine.riskOffActive
+        val riskOff = if (useNative && activeCount > 0) {
+            (toxicCount > (activeCount * 2) / 3) ||
+                (toxicCount > activeCount / 2 && accountScalarsScratch.drawdownPct >= 0.50)
+        } else {
+            sectorEngine.riskOffActive
+        }
 
         return SupervisorTelemetrySummary(
             fillRate = fillRate,
@@ -4796,15 +4874,21 @@ class FastBrainActor(
                     uiStageClampedKelly[i]
                 } else {
                     val slotHint = if (metrics.totalEquityUsdt >= SovereignTelemetryConfig.TWO_SLOT_EQUITY_USDT) 0.48f else 0.95f
+                    val previewPBayes = if (lastKellySampleSize > 0) {
+                        lastKellySmoothedWinProb.toFloat()
+                    } else {
+                        (1.0 - diag.compositeToxicity).coerceIn(0.05, 0.95).toFloat()
+                    }
                     SovereignTelemetryConfig.computeClampedKellyNotional(
                         equityUsdt = metrics.totalEquityUsdt,
                         rawKelly = cappedKellyFracNow.toFloat(),
-                        pBayes = 0.50f,
+                        pBayes = previewPBayes,
                         slotFractionHint = slotHint,
                         freeUsdt = metrics.freeUsdt,
                         minNotionalUsdt = symbolRules[i].minNotional,
                         stepSize = symbolRules[i].stepSize,
                         execBidPx = bPrice ?: 0.0,
+                        rlsEdge = diag.edgeScore.toFloat(),
                     )
                 }
 
@@ -5506,6 +5590,7 @@ class FastBrainActor(
             REJECT_MIN_NOTIONAL -> "MIN_NOTIONAL_GUARD"
             REJECT_BUY_TTL_EXPIRED -> "BUY_TTL_EXPIRED"
             REJECT_UPWARD_RUNAWAY -> "UPWARD_RUNAWAY"
+            REJECT_NEGATIVE_ALPHA_OR_TOXIC -> "NEGATIVE_ALPHA_OR_TOXIC"
             else -> uiStageRejectReason[idx]
         }
         cachedFmtCode[idx] = code

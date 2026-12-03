@@ -416,15 +416,19 @@ object SovereignTelemetryConfig {
         minNotionalUsdt: Double = MIN_ORDER_NOTIONAL_USDT,
         stepSize: Double = 0.0,
         execBidPx: Double = 0.0,
+        rlsEdge: Float = 0.0f,
     ): Double {
         val effMin = max(MIN_ORDER_NOTIONAL_USDT, if (minNotionalUsdt.isFinite()) minNotionalUsdt else MIN_ORDER_NOTIONAL_USDT)
         if (!equityUsdt.isFinite() || !freeUsdt.isFinite() ||
+            !rlsEdge.isFinite() || rlsEdge <= 0.0f ||
+            !pBayes.isFinite() || pBayes <= 0.50f ||
             equityUsdt < MIN_ELIGIBLE_EQUITY_USDT - 1e-9 || freeUsdt < effMin - 1e-9
         ) {
             return 0.0
         }
         computeMaxSlotsForEquity(equityUsdt)
-        computeCappedKellyFraction(rawKelly, pBayes)
+        val capped = computeCappedKellyFraction(rawKelly, pBayes)
+        if (capped <= 0.0f) return 0.0
 
         val targetNotional = max(effMin, HARDCODED_SLOT_NOTIONAL_USDT)
         var bounded = min(freeUsdt, targetNotional)

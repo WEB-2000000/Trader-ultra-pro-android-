@@ -72,10 +72,11 @@ public:
     // Single-writer hot-path entry points (ZERO heap allocations)
     void on_binance_book(int32_t sym, double bid_px, double bid_qty, double ask_px, double ask_qty, int64_t now_ns) noexcept;
     int32_t on_tick(int32_t sym, double raw_bid_px, double raw_bid_qty, double raw_ask_px, double raw_ask_qty, int64_t now_ns, bool allow_inline_snapshot = true) noexcept;
-    void on_trade(int32_t sym, double price, double qty, bool is_buy_aggressor, bool is_binance, int64_t now_ns) noexcept;
+    void on_trade(int32_t sym, double price, double qty, bool is_buy_aggressor, bool is_binance, int64_t now_ns, int64_t event_ts_ms = 0) noexcept;
 
     // Paper/Live reconciliation & 4-bucket accounting
     void sync_account_balances(double free_usdt, double locked_usdt) noexcept;
+    bool reconcile_position_ssot(double free_usdt, double locked_usdt, int32_t sym, double inv_qty, double inv_cost_usdt, int64_t now_ns) noexcept;
     void on_external_order_cancel(int32_t sym) noexcept;
     bool simulate_fill(int32_t sym, bool is_buy, double fill_px, double fill_qty, int64_t now_ns) noexcept;
     bool reconcile_order_state(

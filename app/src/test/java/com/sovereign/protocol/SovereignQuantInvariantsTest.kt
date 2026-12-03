@@ -720,14 +720,24 @@ class SovereignQuantInvariantsTest {
         assertEquals("Lock 80%", rallied.exitStageLabel)
         assertTrue((rallied.updatedPosition.waveHighProfitFloorRatio ?: 0.0) > 0.004)
 
-        // 10s Max Hold Time-Stop triggers STAGE_1_MAKER_ESCAPE (0% Maker)
-        val timeStopped = SpoofProofExit.evaluateSpoofProofStop(
+        // 20s Max Hold Time-Stop triggers STAGE_1_MAKER_ESCAPE (0% Maker)
+        val stillHeldAt10s = SpoofProofExit.evaluateSpoofProofStop(
             position = pos,
             fairPrice = 100.01,
             atr1m = 0.25,
             atrTrailMult = 2.0,
             hRatio = 0.0,
             nowMs = 11_500L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals(ExitAction.HOLD, stillHeldAt10s.action)
+        val timeStopped = SpoofProofExit.evaluateSpoofProofStop(
+            position = pos,
+            fairPrice = 100.01,
+            atr1m = 0.25,
+            atrTrailMult = 2.0,
+            hRatio = 0.0,
+            nowMs = 21_500L,
             circuitBreakerTriggered = false,
         )
         assertEquals(ExitAction.STAGE_1_MAKER_ESCAPE, timeStopped.action)
@@ -1990,10 +2000,12 @@ class SovereignQuantInvariantsTest {
         // 3. Quarter-Kelly cap <= 0.25 * raw && <= 0.50 * p_bayes, maxSlots=1 < $11.40, $4.99->0.0, ADA $5.01 passes, $5.05 slot cap
         assertEquals(1, SovereignTelemetryConfig.computeMaxSlotsForEquity(11.39))
         assertEquals(2, SovereignTelemetryConfig.computeMaxSlotsForEquity(11.40))
-        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 0.40), 1e-12)
-        val ada501Notional = SovereignTelemetryConfig.computeClampedKellyNotional(5.01, 0.25f, 0.60f, 0.95f, 5.01, 5.00, 0.01, 0.501)
+        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 0.40, rlsEdge = 0.15f), 1e-12)
+        val ada501Notional = SovereignTelemetryConfig.computeClampedKellyNotional(5.01, 0.25f, 0.60f, 0.95f, 5.01, 5.00, 0.01, 0.501, rlsEdge = 0.15f)
         assertTrue("ADA $5.01 free cash must pass after $0.05 cushion reduction, got $ada501Notional", ada501Notional >= 5.00 - 1e-9 && ada501Notional <= 5.01 + 1e-9)
-        assertEquals(5.05, SovereignTelemetryConfig.computeClampedKellyNotional(25.0, 0.40f, 0.60f, 0.95f, 25.0, 5.00, 0.0001, 100.0), 1e-6)
+        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(25.0, 0.40f, 0.60f, 0.95f, 25.0, 5.00, 0.0001, 100.0, rlsEdge = -0.44f), 1e-12)
+        assertEquals(0.0, SovereignTelemetryConfig.computeClampedKellyNotional(25.0, 0.40f, 0.50f, 0.95f, 25.0, 5.00, 0.0001, 100.0, rlsEdge = 0.15f), 1e-12)
+        assertEquals(5.05, SovereignTelemetryConfig.computeClampedKellyNotional(25.0, 0.40f, 0.60f, 0.95f, 25.0, 5.00, 0.0001, 100.0, rlsEdge = 0.15f), 1e-6)
 
         val eqSweep = doubleArrayOf(0.0, 4.99, 5.01, 5.05, 8.0, 10.0, 11.39, 11.40, 25.0, 100.0)
         val pxSweep = doubleArrayOf(0.1453, 0.9430, 79.0, 182.45, 2000.0)
@@ -2004,12 +2016,13 @@ class SovereignQuantInvariantsTest {
                 val clamped = SovereignTelemetryConfig.computeClampedKellyNotional(
                     equityUsdt = eq,
                     rawKelly = 0.40f,
-                    pBayes = 0.50f,
+                    pBayes = 0.55f,
                     slotFractionHint = if (eq < 11.40) 0.95f else 0.48f,
                     freeUsdt = eq,
                     minNotionalUsdt = 5.00,
                     stepSize = stepSweep[idx],
                     execBidPx = pxSweep[idx],
+                    rlsEdge = 0.15f,
                 )
                 assertTrue("Clamped notional $clamped must NEVER fall in (0.0, 5.00)", clamped == 0.0 || clamped >= 5.00 - 1e-9)
                 assertTrue("Slot notional $clamped must respect $5.05 slot target + 1 step", clamped <= 5.05 + stepSweep[idx] * pxSweep[idx] + 1e-6)
@@ -2224,12 +2237,12 @@ class SovereignQuantInvariantsTest {
             avgEntryPrice = 100.0,
             totalCostUsdt = 10.0,
             openedAtMs = 10_000L,
-            highestPrice = 100.08,
+            highestPrice = 100.05,
             breakevenLocked = false,
             slPctAtEntry = 0.0024,
         )
 
-        // 1. < 3.5s normal stop must HOLD (no whipsaw loss dump)
+        // 1. < 12.0s normal stop must HOLD (no whipsaw loss dump)
         val earlyStopBlocked = SpoofProofExit.evaluateSpoofProofStop(
             position = pos,
             fairPrice = 99.60,
@@ -2239,34 +2252,44 @@ class SovereignQuantInvariantsTest {
             nowMs = 12_000L,
             circuitBreakerTriggered = false,
         )
-        assertEquals("Normal stop at 2.0s (< 3.5s min hold) must HOLD", ExitAction.HOLD, earlyStopBlocked.action)
-        assertNull("SL breach timer must stay null before 3.5s hold elapses", earlyStopBlocked.updatedPosition.slBreachStartedAtMs)
+        assertEquals("Normal stop at 2.0s (< 12.0s min hold) must HOLD", ExitAction.HOLD, earlyStopBlocked.action)
+        assertNull("SL breach timer must stay null before 12.0s hold elapses", earlyStopBlocked.updatedPosition.slBreachStartedAtMs)
 
-        // 2. < 3.5s peak pullback below +2.5 bps floor must HOLD
+        // 2. < 12.0s peak pullback below +2.5 bps floor must HOLD
         val earlyPullbackBlocked = SpoofProofExit.evaluateSpoofProofStop(
             position = pos,
             fairPrice = 100.01,
             atr1m = 0.20,
             atrTrailMult = 2.0,
             hRatio = 0.0,
-            nowMs = 12_500L,
+            nowMs = 13_600L,
             circuitBreakerTriggered = false,
         )
-        assertEquals("Peak pullback below +2.5 bps before 3.5s must HOLD", ExitAction.HOLD, earlyPullbackBlocked.action)
+        assertEquals("Peak pullback below +2.5 bps before 12.0s must HOLD", ExitAction.HOLD, earlyPullbackBlocked.action)
 
-        // 3. >= 3.5s normal stop is unlocked
-        val afterMinHoldStop = SpoofProofExit.evaluateSpoofProofStop(
+        // 3. >= 12.0s normal stop arms 750ms persistence timer then escapes
+        val slArm = SpoofProofExit.evaluateSpoofProofStop(
             position = pos,
             fairPrice = 99.60,
             atr1m = 0.20,
             atrTrailMult = 2.0,
             hRatio = -0.35,
-            nowMs = 13_600L,
+            nowMs = 22_200L,
             circuitBreakerTriggered = false,
         )
-        assertEquals("Stop after 3.6s (>= 3.5s min hold) must allow STAGE_1_MAKER_ESCAPE", ExitAction.STAGE_1_MAKER_ESCAPE, afterMinHoldStop.action)
+        assertEquals("Initial SL breach after 12.0s must arm 750ms persistence timer", ExitAction.HOLD, slArm.action)
+        val afterMinHoldStop = SpoofProofExit.evaluateSpoofProofStop(
+            position = slArm.updatedPosition,
+            fairPrice = 99.60,
+            atr1m = 0.20,
+            atrTrailMult = 2.0,
+            hRatio = -0.35,
+            nowMs = 23_000L,
+            circuitBreakerTriggered = false,
+        )
+        assertEquals("Sustained stop >= 750ms after 12.0s min hold must allow STAGE_1_MAKER_ESCAPE", ExitAction.STAGE_1_MAKER_ESCAPE, afterMinHoldStop.action)
 
-        // 4. 3% CB bypasses < 3.5s min hold immediately
+        // 4. 3% CB bypasses < 12.0s min hold immediately
         val cbBypass = SpoofProofExit.evaluateSpoofProofStop(
             position = pos,
             fairPrice = 96.50,
@@ -2276,9 +2299,9 @@ class SovereignQuantInvariantsTest {
             nowMs = 11_000L,
             circuitBreakerTriggered = true,
         )
-        assertEquals("3% CB must bypass 3.5s min hold immediately", ExitAction.STAGE_2_COLLAR_IOC, cbBypass.action)
+        assertEquals("3% CB must bypass 12.0s min hold immediately", ExitAction.STAGE_2_COLLAR_IOC, cbBypass.action)
 
-        // 5. MakerPricing +2.5 bps floor during < 3.5s hold window
+        // 5. MakerPricing +2.5 bps floor during < 12.0s hold window
         val makerSellEarly = MakerPricing.computeProactiveMakerSellPrice(
             bestBid = 99.95,
             bestAsk = 99.98,
@@ -2286,9 +2309,9 @@ class SovereignQuantInvariantsTest {
             avgEntryPrice = 100.00,
             exitUrgency = ExitUrgency.NORMAL_STOP,
             exitStageElapsedMs = 3_500L,
-            holdDurationMs = 1_500L,
+            holdDurationMs = 5_500L,
         )
-        assertTrue("Early hold (<3.5s) Maker Sell $makerSellEarly must respect +2.5 bps floor (>= 100.03)", makerSellEarly >= 100.03 - 1e-9)
+        assertTrue("Early hold (<12.0s) Maker Sell $makerSellEarly must respect +2.5 bps floor (>= 100.03)", makerSellEarly >= 100.03 - 1e-9)
 
         // 6. Hot-path P99 latency across SECTOR_ROTATION, RISK_KELLY, and TICK_TOTAL must stay < 300 us
         var fakeNow = 1_700_005_000_000L

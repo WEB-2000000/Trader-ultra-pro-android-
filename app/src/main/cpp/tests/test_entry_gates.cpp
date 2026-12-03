@@ -231,15 +231,17 @@ static void test_kelly_cap_and_min_notional_invariant() {
     assert(compute_max_slots_for_equity(11.40) == 2);
 
     // 3. ADA Guard: $0.05 cushion reduction lets $5.01 pass while $4.99 returns 0.0; hardcoded slot target is $5.05
-    assert(compute_clamped_kelly_notional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 0.40) == 0.0);
-    const double ada_501 = compute_clamped_kelly_notional(5.01, 0.25f, 0.60f, 0.95f, 5.01, 5.00, 0.01, 0.501);
+    assert(compute_clamped_kelly_notional(4.99, 0.25f, 0.60f, 0.95f, 4.99, 5.00, 0.01, 0.40, 0.15f) == 0.0);
+    const double ada_501 = compute_clamped_kelly_notional(5.01, 0.25f, 0.60f, 0.95f, 5.01, 5.00, 0.01, 0.501, 0.15f);
     assert(ada_501 >= 5.00 - 1e-9 && ada_501 <= 5.01 + 1e-9);
 
-    // 4. Hardcoded $5.05 slot notional at larger equity
-    const double sol_micro = compute_clamped_kelly_notional(20.00, 0.25f, 0.50f, 0.95f, 20.00, 5.00, 0.0001, 100.0);
+    // 4. Hardcoded $5.05 slot notional at larger equity (requires p_bayes > 0.50 and rls_edge > 0.0)
+    assert(compute_clamped_kelly_notional(20.00, 0.25f, 0.50f, 0.95f, 20.00, 5.00, 0.0001, 100.0, 0.15f) == 0.0);
+    assert(compute_clamped_kelly_notional(20.00, 0.25f, 0.65f, 0.95f, 20.00, 5.00, 0.0001, 100.0, -0.44f) == 0.0);
+    const double sol_micro = compute_clamped_kelly_notional(20.00, 0.25f, 0.55f, 0.95f, 20.00, 5.00, 0.0001, 100.0, 0.15f);
     assert(std::fabs(sol_micro - 5.05) < 1e-6);
 
-    // 5. Exhaustive sweep asserting notional NEVER falls in (0.0, 5.00)
+    // 5. Exhaustive sweep asserting notional NEVER falls in (0.0, 5.00) and strictly enforces p_bayes > 0.50 & rls_edge > 0
     const double eq_cases[] = {0.0, 2.5, 4.99, 5.00, 5.01, 5.05, 5.10, 7.50, 10.0, 11.39, 11.40, 15.0, 25.0, 60.0, 120.0};
     const double px_cases[] = {0.1453, 0.9430, 1.50, 79.00, 182.45, 2000.0};
     const double step_cases[] = {0.1, 0.01, 0.01, 0.01, 0.01, 0.0001};
@@ -253,11 +255,11 @@ static void test_kelly_cap_and_min_notional_invariant() {
                     const double n = compute_clamped_kelly_notional(
                         eq, raw_k, p_b,
                         compute_max_slots_for_equity(eq) >= 2 ? 0.48f : 0.95f,
-                        free_usdt, 5.00, step_cases[s], px_cases[s]
+                        free_usdt, 5.00, step_cases[s], px_cases[s], 0.15f
                     );
                     assert(n == 0.0 || n >= 5.00 - 1e-9);
                     assert(n == 0.0 || n <= 5.05 + step_cases[s] * px_cases[s] + 1e-6);
-                    if (eq < 5.00 - 1e-9) {
+                    if (eq < 5.00 - 1e-9 || p_b <= 0.50f) {
                         assert(n == 0.0);
                     }
                 }
@@ -265,12 +267,13 @@ static void test_kelly_cap_and_min_notional_invariant() {
         }
     }
 
-    std::printf("[PASS] Quarter-Kelly Cap, $5.01 ADA Guard, $5.05 Slot & Zero (0.0, 5.00) Invariant\n");
+    std::printf("[PASS] Quarter-Kelly Cap, Negative-Edge Root Gate, $5.01 ADA Guard, $5.05 Slot & Zero (0.0, 5.00) Invariant\n");
 }
 
 static void test_zero_heap_allocations_hot_path() {
     UnifiedKernel kernel(10.0);
     kernel.set_engine_flags(false, true, false, false);
+    kernel.mutable_state().rls_edge = 0.15f;
     for (int32_t i = 0; i < N_ACTIVE; ++i) {
         kernel.set_symbol_rules(i, 0.01, 0.01, 5.0);
     }
@@ -295,7 +298,7 @@ static void test_zero_heap_allocations_hot_path() {
         t += 5'000'000LL;
         const bool s_ok = evaluate_spread_entry_gate_f32(160.00f, 160.02f, 0.01f, 0.25f, 0.90f, 0.80f, &dyn_min, &spr_bps);
         const bool l_ok = evaluate_lead_entry_gate_f32(ENTRY_REGIME_RANGING, -0.50f, 0.25f, &lead_flr);
-        const double k_n = compute_clamped_kelly_notional(10.0, 0.25f, 0.60f, 0.95f, 10.0, 5.00, 0.01, 160.00);
+        const double k_n = compute_clamped_kelly_notional(10.0, 0.25f, 0.60f, 0.95f, 10.0, 5.00, 0.01, 160.00, 0.15f);
         assert(s_ok && l_ok && k_n >= 5.00);
 
         kernel.on_binance_book(2, 160.00, 20.0, 160.02, 20.0, t);

@@ -479,9 +479,11 @@ object ContinuumConvictionEngine {
         val unc = clip(if (uncertainty.isFinite()) uncertainty else 0.0, 0.0, 1.0)
         val edge = clip(if (edgeScore.isFinite()) edgeScore else 0.0, -1.0, 1.0)
         val forceMult = if (paperTrading && forceTradeMode) 0.65 else 1.0
-        val baseThreshold = clip(0.22 + 0.08 * max(0.0, unc - 0.30) - 0.04 * max(0.0, edge), 0.22, 0.32) * forceMult
+        val negEdgePenalty = 0.12 * min(1.0, max(0.0, -edge))
+        val baseThreshold = clip(0.22 + 0.08 * max(0.0, unc - 0.30) - 0.04 * max(0.0, edge) + negEdgePenalty, 0.22, 0.44) * forceMult
         val threshold = if (harvestModeActive) max(baseThreshold, 0.43) else baseThreshold
 
+        val positiveAlphaOk = edge > 0.0
         val squeezeActive = sqz >= 0.45 && oEma > 0.0 && spScore <= 0.35 && liqVac <= 0.45
         val toxicVeto = spScore > 0.35 || hb >= hbCancel || liqVac > 0.60
         val compTox = clip(if (compositeToxicity.isFinite()) compositeToxicity else 0.0, 0.0, 1.0)
@@ -490,7 +492,7 @@ object ContinuumConvictionEngine {
         val harvestQualityOk = !harvestModeActive || spScore <= 0.15
         val floorPassed = score > 0.0 && (oEma > 0.0 || hRatio > 0.0 || squeezeActive)
         val ethRlsTrendBypass = (symbolIndex == SovereignConfig.ETH_INDEX) &&
-            (edgeScore > 0.0) &&
+            positiveAlphaOk &&
             trendingRegime
         val nonContradicting = ethRlsTrendBypass || (
             min(oEma, hRatio) >= -0.08 &&
@@ -516,7 +518,8 @@ object ContinuumConvictionEngine {
         val btcDriftOk = if (hasBtcLeadDrift && btcLeadDriftBps.isFinite()) btcLeadDriftBps >= -8.0 else true
         val btcShieldOk = symbolIndex == SovereignConfig.BTC_INDEX || (btcVelOk && btcDriftOk)
 
-        val approved = !toxicVeto &&
+        val approved = positiveAlphaOk &&
+            !toxicVeto &&
             harvestQualityOk &&
             toxicityGuardOk &&
             floorPassed &&

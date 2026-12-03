@@ -243,6 +243,7 @@ class OfiAndSpoofBank(
     private val l2WallQty = DoubleArray(count)
     private val l2WallAppearedAtMs = LongArray(count)
     private val shortDwellSpoofUntilMs = LongArray(count)
+    private val lastUpdateMs = LongArray(count)
 
     // Outputs
     val rawOfi = DoubleArray(count)
@@ -447,7 +448,14 @@ class OfiAndSpoofBank(
         val rawNorm = rOfi / (nextAvgDepth + EPS)
         val rx = rawNorm / 3.0
         val normOfi = 3.0 * fastTanhMicro(rx)
-        val nextEmaRaw = lambdaOfi * normOfi + (1.0 - lambdaOfi) * ofiEmaRaw[idx]
+        val dtSec = if (lastUpdateMs[idx] > 0L && nowMs > lastUpdateMs[idx]) {
+            ((nowMs - lastUpdateMs[idx]).toDouble() * 1e-3).coerceIn(1e-4, 5.0)
+        } else {
+            0.05
+        }
+        lastUpdateMs[idx] = nowMs
+        val alphaDt = (1.0 - exp(-dtSec / 0.40)).coerceIn(1e-5, 1.0)
+        val nextEmaRaw = alphaDt * normOfi + (1.0 - alphaDt) * ofiEmaRaw[idx]
 
         var spScore = 0.0
         if (highChurnVsDepth && fastCancelWindowActive && addedBid > EPS) {
@@ -500,6 +508,7 @@ class OfiAndSpoofBank(
         l2WallQty[idx] = 0.0
         l2WallAppearedAtMs[idx] = 0L
         shortDwellSpoofUntilMs[idx] = 0L
+        lastUpdateMs[idx] = 0L
     }
 
     private fun fastTanhMicro(x: Double): Double {

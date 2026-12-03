@@ -34,6 +34,8 @@ class NativeKernelBridge(
         const val ORDER_FILLED = 5
         const val ORDER_EVICTED = 6
 
+        const val REJECT_NEGATIVE_ALPHA_OR_TOXIC = 26
+
         private const val DIRECT_BUF_CAP = 8192
         private const val HOT_SHARED_CAP = 1024
         private const val SNAP_SHARED_CAP = 4096
@@ -182,6 +184,7 @@ class NativeKernelBridge(
         hotP99Us: Float,
         rlsEdge: Float = 0f,
         brainTrending: Boolean = false,
+        brainToxicHalt: Boolean = false,
     ) {
         if (!sharedBuffersBound) return
         val nextSeq = hotCtrlSeq + 1
@@ -194,6 +197,7 @@ class NativeKernelBridge(
         hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 20, if (hotP99Us.isFinite() && hotP99Us > 0f) hotP99Us else 0f)
         hotActionSharedBuf.putFloat(HOT_OFFSET_CTRL_IN + 28, if (rlsEdge.isFinite()) rlsEdge else 0f)
         hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 32, if (brainTrending) 1 else 0)
+        hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 36, if (brainToxicHalt) 1 else 0)
         hotActionSharedBuf.putInt(HOT_OFFSET_CTRL_IN + 24, hotCtrlSeq)
     }
 
@@ -229,6 +233,19 @@ class NativeKernelBridge(
     fun syncAccountBalances(freeUsdt: Double, lockedUsdt: Double) {
         val h = nativeHandle
         if (h != 0L) nativeSyncAccountBalances(h, freeUsdt, lockedUsdt)
+    }
+
+    fun reconcilePositionSsot(
+        freeUsdt: Double,
+        lockedUsdt: Double,
+        symIdx: Int,
+        invQty: Double,
+        invCostUsdt: Double,
+        nowNs: Long,
+    ): Boolean {
+        val h = nativeHandle
+        if (h == 0L || symIdx !in 0 until N) return false
+        return nativeReconcilePositionSsot(h, freeUsdt, lockedUsdt, symIdx, invQty, invCostUsdt, nowNs)
     }
 
     fun onExternalOrderCancel(symIdx: Int) {
@@ -501,7 +518,8 @@ class NativeKernelBridge(
         }
         val intStride = if (fullSymIntOut.size >= N * 10) 10 else 8
 
-        var worstRegime = REGIME_BENIGN
+        var avalancheCount = 0
+        var exploitCount = 0
         var maxVpin = 0.0
         var maxPTox = 0.0
         val symMetrics = ArrayList<ShadowSymbolTelemetry>(N)
@@ -511,7 +529,11 @@ class NativeKernelBridge(
             val iBase = i * intStride
             val lBase = i * 4
             val reg = fullSymIntOut[iBase + 0]
-            if (reg > worstRegime) worstRegime = reg
+            if (reg == REGIME_TOXIC_AVALANCHE) {
+                avalancheCount++
+            } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
+                exploitCount++
+            }
 
             val vpin = fullSymDoubleOut[dBase + 2]
             val pTox = fullSymDoubleOut[dBase + 3]
@@ -550,11 +572,17 @@ class NativeKernelBridge(
             )
         }
 
+        val summaryRegime = when {
+            avalancheCount >= 3 -> REGIME_TOXIC_AVALANCHE
+            exploitCount >= 3 || avalancheCount >= 1 -> REGIME_TRANSIENT_EXPLOIT
+            else -> REGIME_BENIGN
+        }
+
         return ShadowKernelUiSnapshot(
             nativeLoaded = true,
             shadowEnabled = true,
-            regimeCode = worstRegime,
-            regimeLabel = regimeName(worstRegime),
+            regimeCode = summaryRegime,
+            regimeLabel = regimeName(summaryRegime),
             hotMeanUs = fullScalarOut[7],
             hotP99Us = fullScalarOut[8],
             hotP99Ns = fullLongOut[0],
@@ -734,5 +762,14 @@ class NativeKernelBridge(
     private external fun nativeGetTelemetryInto(handle: Long, scalarOut: DoubleArray, longOut: LongArray, symDoubleOut: DoubleArray, symIntOut: IntArray)
     private external fun nativeGetFullTelemetryInto(handle: Long, scalarOut: DoubleArray, longOut: LongArray, symDoubleOut: DoubleArray, symIntOut: IntArray)
     private external fun nativeSyncAccountBalances(handle: Long, freeUsdt: Double, lockedUsdt: Double)
+    private external fun nativeReconcilePositionSsot(
+        handle: Long,
+        freeUsdt: Double,
+        lockedUsdt: Double,
+        symIdx: Int,
+        invQty: Double,
+        invCostUsdt: Double,
+        nowNs: Long,
+    ): Boolean
     private external fun nativeOnExternalOrderCancel(handle: Long, symIdx: Int)
 }

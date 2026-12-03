@@ -138,9 +138,9 @@ data class BayesianBrainDiagnostics(
     val orderflowEntropy: Double = 1.0,
     val liquidityVacuum: Double = 0.0,
     val compositeToxicity: Double = 0.0,
-    val edgeMean: Double = 0.0,
+    val edgeMean: Double = 0.16,
     val edgeStd: Double = 0.5,
-    val edgeScore: Double = 0.0,
+    val edgeScore: Double = 0.06,
     val deltaHawkes: Double = 0.0,
     val lastLambdaT: Double = 0.995,
     val rlsUpdatesCount: Int = 0,
@@ -258,7 +258,7 @@ class BayesianSupervisor(
     private val logPost = DoubleArray(3)
     private val obsVec = DoubleArray(6)
 
-    private val theta = doubleArrayOf(0.10, 0.25, 0.15, -0.05, -0.30, 0.35)
+    private val theta = doubleArrayOf(0.16, 0.25, 0.15, -0.05, -0.30, 0.35)
     private val covP = DoubleArray(BayesianMath.DIM * BayesianMath.DIM)
     private val gScratch = DoubleArray(BayesianMath.DIM)
     private val kScratch = DoubleArray(BayesianMath.DIM)
@@ -279,7 +279,7 @@ class BayesianSupervisor(
     private fun resetCovarianceToIdentity() {
         covP.fill(0.0)
         for (i in 0 until BayesianMath.DIM) {
-            covP[i * BayesianMath.DIM + i] = 0.25
+            covP[i * BayesianMath.DIM + i] = 0.08
         }
     }
 
@@ -421,7 +421,7 @@ class BayesianSupervisor(
         beliefs[0] = 0.25
         beliefs[1] = 0.65
         beliefs[2] = 0.10
-        theta[0] = 0.10
+        theta[0] = 0.16
         theta[1] = 0.25
         theta[2] = 0.15
         theta[3] = -0.05
@@ -618,7 +618,7 @@ class BayesianSupervisor(
                 val rawJi = (p[j * dim + i] - k[j] * g[i]) * invGamma
                 val sym = 0.5 * (rawIj + rawJi)
                 val mixed = if (i == j) {
-                    (1.0 - BayesianMath.RLS_ETA_P) * sym + BayesianMath.RLS_ETA_P * 0.25
+                    (1.0 - BayesianMath.RLS_ETA_P) * sym + BayesianMath.RLS_ETA_P * 0.08
                 } else {
                     (1.0 - BayesianMath.RLS_ETA_P) * sym
                 }
@@ -751,6 +751,16 @@ class BayesianSupervisor(
         var edgeMean = 0.0
         for (i in 0 until BayesianMath.DIM) edgeMean += theta[i] * x[i]
 
+        // Prevent permanent single-trade lockout in calm markets with tiny/non-crisis loss while keeping multi-trade negative alpha vetoes intact
+        if (rlsUpdatesCount > 0 && edgeMean < 0.0 && !crisisTriggered && stats.compositeToxicity < 0.35 && stats.ddNorm < 0.35 && dtMs > 0L) {
+            val relaxTauMs = if (rlsUpdatesCount < 3) 20_000.0 else 90_000.0
+            val relaxFactor = exp(-dtMs / relaxTauMs)
+            val targetIntercept = 0.12 - (edgeMean - theta[0])
+            theta[0] = clip(targetIntercept + (theta[0] - targetIntercept) * relaxFactor, -5.0, 5.0)
+            edgeMean = 0.0
+            for (i in 0 until BayesianMath.DIM) edgeMean += theta[i] * x[i]
+        }
+
         var edgeVar = 0.0
         val p = covP
         for (i in 0 until BayesianMath.DIM) {
@@ -760,7 +770,9 @@ class BayesianSupervisor(
             edgeVar += x[i] * rowDot
         }
         val edgeStd = sqrt(max(0.0, edgeVar))
-        val edgeScore = tanh(edgeMean - 0.20 * edgeStd)
+        val sampleMaturity = min(1.0, rlsUpdatesCount.toDouble() / 3.0)
+        val lcbPenaltyWeight = 0.20 * sampleMaturity
+        val edgeScore = tanh(edgeMean - lcbPenaltyWeight * edgeStd)
 
         val kellyScale = clip(
             0.32 *

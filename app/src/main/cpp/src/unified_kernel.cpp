@@ -69,8 +69,9 @@ void UnifiedKernel::reset(double initial_capital_usdt) noexcept {
         state_.ew_var_d[i] = 0.01f;
         state_.ew_var_s[i] = 0.50f;
         state_.phi_ou[i] = 0.85f;
-        state_.t_exit_s[i] = 10.0f;
+        state_.t_exit_s[i] = 15.0f;
         state_.p_hat_tox[i] = 0.15f;
+        state_.atr_bps[i] = 1.5f;
 
         // Deterministic Rademacher sketch Omega in {-1, +1}
         uint32_t rng = 0x9E3779B9U ^ static_cast<uint32_t>(i * 2654435761U + 17U);
@@ -147,6 +148,8 @@ void UnifiedKernel::set_engine_flags(bool halted, bool paper_trading, bool force
 
 void UnifiedKernel::reset_circuit_breaker() noexcept {
     state_.circuit_breaker_triggered = 0;
+    state_.cb_breach_count = 0;
+    state_.cb_first_breach_ns = 0;
     const double eq = state_.equity_usdt();
     if (std::isfinite(eq) && eq > 0.0) state_.peak_equity_usdt = eq;
 }
@@ -179,6 +182,7 @@ void UnifiedKernel::set_own_order(int32_t sym, double bid_px, double bid_qty, do
             state_.bid_order_state[sym] = ORDER_OPEN;
             state_.bid_order_nonce[sym] = state_.next_order_nonce++;
             state_.bid_order_filled[sym] = 0.0;
+            state_.total_orders_placed += 1ULL;
         }
         state_.bid_order_qty[sym] = safe_bqty;
         state_.bid_state_tick_id[sym] = state_.state_tick_seq++;
@@ -216,6 +220,7 @@ void UnifiedKernel::set_own_order(int32_t sym, double bid_px, double bid_qty, do
             state_.ask_order_state[sym] = ORDER_OPEN;
             state_.ask_order_nonce[sym] = state_.next_order_nonce++;
             state_.ask_order_filled[sym] = 0.0;
+            state_.total_orders_placed += 1ULL;
         }
         state_.ask_order_qty[sym] = safe_aqty;
         state_.ask_state_tick_id[sym] = state_.state_tick_seq++;
@@ -234,6 +239,61 @@ void UnifiedKernel::sync_account_balances(double free_usdt, double locked_usdt) 
     }
     state_.free_usdt = free_usdt;
     state_.locked_usdt = locked_usdt;
+}
+
+bool UnifiedKernel::reconcile_position_ssot(
+    double free_usdt,
+    double locked_usdt,
+    int32_t sym,
+    double inv_qty,
+    double inv_cost_usdt,
+    int64_t now_ns
+) noexcept {
+    if (sym < 0 || sym >= N_ACTIVE ||
+        !std::isfinite(free_usdt) || !std::isfinite(locked_usdt) ||
+        !std::isfinite(inv_qty) || !std::isfinite(inv_cost_usdt) ||
+        free_usdt < 0.0 || locked_usdt < 0.0 || inv_qty < 0.0 || inv_cost_usdt < 0.0) {
+        return false;
+    }
+    state_.free_usdt = free_usdt;
+    state_.locked_usdt = locked_usdt;
+
+    if (inv_qty > 1e-12) {
+        const double prev_qty = state_.inv_qty[sym];
+        const double entry_px = (inv_cost_usdt > 0.0)
+            ? (inv_cost_usdt / inv_qty)
+            : (state_.inv_entry_px[sym] > 0.0 ? state_.inv_entry_px[sym] : state_.best_bid[sym]);
+        state_.inv_qty[sym] = inv_qty;
+        state_.inv_cost_usdt[sym] = inv_cost_usdt;
+        if (std::isfinite(entry_px) && entry_px > 0.0) {
+            state_.inv_entry_px[sym] = entry_px;
+            state_.peak_since_fill_px[sym] = std::fmax(state_.peak_since_fill_px[sym], entry_px);
+        }
+        if (prev_qty <= 1e-12 || state_.inv_opened_ns[sym] <= 0) {
+            state_.inv_opened_ns[sym] = now_ns;
+        }
+    } else {
+        state_.inv_qty[sym] = 0.0;
+        state_.inv_cost_usdt[sym] = 0.0;
+        state_.inv_entry_px[sym] = 0.0;
+        state_.inv_opened_ns[sym] = 0;
+        state_.peak_since_fill_px[sym] = 0.0;
+        state_.reprice_ask_ns[sym] = 0;
+    }
+
+    const double eq = state_.equity_usdt();
+    if (eq > state_.peak_equity_usdt) {
+        state_.peak_equity_usdt = eq;
+    }
+    state_.max_slots = (eq >= TWO_SLOT_EQUITY_USDT) ? 2 : 1;
+    if (state_.circuit_breaker_triggered == 0 && state_.peak_equity_usdt > 0.0 && eq > 0.0) {
+        const double dd = (state_.peak_equity_usdt - eq) / state_.peak_equity_usdt;
+        if (dd < CIRCUIT_BREAKER_DD_RATIO) {
+            state_.cb_breach_count = 0;
+            state_.cb_first_breach_ns = 0;
+        }
+    }
+    return true;
 }
 
 void UnifiedKernel::on_external_order_cancel(int32_t sym) noexcept {
@@ -437,7 +497,34 @@ void UnifiedKernel::stage0_rg1_prefilter(
     // Continuous hybrid volume clock target ($50 sub-buckets x 20 = $1,000 window)
     state_.vpin_bucket_target[sym] = VPIN_SUB_BUCKET_USDT;
 
-    // External Cont-OFI & Book Erosion
+    // External Cont-OFI & Book Erosion (Wall-clock dt-EMA: alpha = 1 - exp(-dt_s / 0.40s))
+    const int64_t prev_ofi_t = state_.prev_ofi_ns[sym];
+    const float dt_ofi_s = (prev_ofi_t > 0 && now_ns > prev_ofi_t)
+        ? simd::clampf(static_cast<float>(now_ns - prev_ofi_t) * 1e-9f, 1e-4f, 5.0f)
+        : dt_s;
+    state_.prev_ofi_ns[sym] = now_ns;
+    const float alpha_ofi = simd::clampf(1.0f - simd::exp_pade_neg(dt_ofi_s / 0.40f), 1e-5f, 1.0f);
+
+    const double cur_fair_px = (std::isfinite(micro_px) && micro_px > 0.0) ? micro_px : mid;
+    if (state_.prev_fair_px[sym] > 0.0 && cur_fair_px > 0.0) {
+        const float move_bps = static_cast<float>(
+            (std::fabs(cur_fair_px - state_.prev_fair_px[sym]) / state_.prev_fair_px[sym]) * 1e4
+        );
+        const int64_t prev_atr_t = state_.last_atr_ns[sym];
+        const float dt_atr_s = (prev_atr_t > 0 && now_ns > prev_atr_t)
+            ? simd::clampf(static_cast<float>(now_ns - prev_atr_t) * 1e-9f, 1e-4f, 5.0f)
+            : dt_s;
+        state_.last_atr_ns[sym] = now_ns;
+        const float alpha_atr = simd::clampf(1.0f - simd::exp_pade_neg(dt_atr_s / 15.0f), 1e-5f, 1.0f);
+        const float raw_atr = (state_.atr_bps[sym] > 0.0f)
+            ? (alpha_atr * move_bps + (1.0f - alpha_atr) * state_.atr_bps[sym])
+            : std::fmax(1.5f, move_bps);
+        state_.atr_bps[sym] = simd::clampf(raw_atr, 0.5f, 150.0f);
+    } else if (state_.atr_bps[sym] <= 0.0f) {
+        state_.atr_bps[sym] = 1.5f;
+    }
+    state_.prev_fair_px[sym] = cur_fair_px;
+
     const float db = (raw_bid_px > prev_bid_px) ? ext_bid_qty
                    : (raw_bid_px < prev_bid_px) ? -prev_b
                                                 : (ext_bid_qty - prev_b);
@@ -447,7 +534,7 @@ void UnifiedKernel::stage0_rg1_prefilter(
     const float ofi_raw = db - da;
     const float norm_denom = state_.ema_qty_bid[sym] + state_.ema_qty_ask[sym] + 1e-4f;
     const float instant_ofi = simd::clampf(ofi_raw / norm_denom, -2.0f, 2.0f);
-    state_.ofi_norm[sym] = simd::flush_subnormal_f32(0.25f * instant_ofi + 0.75f * state_.ofi_norm[sym]);
+    state_.ofi_norm[sym] = simd::flush_subnormal_f32(alpha_ofi * instant_ofi + (1.0f - alpha_ofi) * state_.ofi_norm[sym]);
     state_.queue_imb[sym] = simd::clampf((q_clean_bid - q_clean_ask) / (q_clean_bid + q_clean_ask + 1e-4f), -1.0f, 1.0f);
     state_.d_erode[sym] = simd::flush_subnormal_f32(std::fmax(0.0f, -db / (state_.ema_qty_bid[sym] + 1e-4f)));
 
@@ -839,11 +926,30 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
     );
     state_.p_whale[sym] = simd::clampf(1.0f - simd::exp_pade_neg(lambda_tox), 0.0f, 1.0f);
 
-    // Combine Hawkes p_whale with O(1) VPIN
-    const float t_raw = simd::clampf(cfg_.omega_h * state_.p_whale[sym] + (1.0f - cfg_.omega_h) * state_.vpin[sym], 0.0f, 1.0f);
+    // Quiet-period VPIN relaxation when no MEXC trades arrive for > 2s (preserves explicit test states with last_vpin_ns == 0)
+    if (state_.last_vpin_ns[sym] > 0LL && now_ns > state_.last_vpin_ns[sym] &&
+        (now_ns - state_.last_vpin_ns[sym]) > 2'000'000'000LL) {
+        const float quiet_target = std::fmin(state_.vpin[sym], 0.35f);
+        const float a_q = simd::clampf(1.0f - simd::exp_pade_neg(dt_s / 6.0f), 0.0f, 0.25f);
+        state_.vpin_smooth[sym] = simd::flush_subnormal_f32(
+            state_.vpin_smooth[sym] + a_q * (quiet_target - state_.vpin_smooth[sym])
+        );
+        state_.vpin[sym] = simd::flush_subnormal_f32(
+            state_.vpin[sym] + a_q * (quiet_target - state_.vpin[sym])
+        );
+    }
 
-    // RG-3 Exponentially-weighted Welford mean/variance with variance floor
-    const float a = cfg_.ew_alpha;
+    // Combine Hawkes p_whale with smoothed VPIN
+    const float vpin_eff = state_.vpin_smooth[sym];
+    const float t_raw = simd::clampf(cfg_.omega_h * state_.p_whale[sym] + (1.0f - cfg_.omega_h) * vpin_eff, 0.0f, 1.0f);
+
+    // RG-3 Time-Normalized Exponentially-Weighted Welford variance (tau = 2.0s)
+    const int64_t prev_w_ns = state_.last_welford_ns[sym];
+    const float dt_w_s = (prev_w_ns > 0 && now_ns > prev_w_ns)
+        ? simd::clampf(static_cast<float>(now_ns - prev_w_ns) * 1e-9f, 1e-4f, 5.0f)
+        : dt_s;
+    state_.last_welford_ns[sym] = now_ns;
+    const float a = simd::clampf(1.0f - simd::exp_pade_neg(dt_w_s / 2.0f), 1e-4f, 0.25f);
     const float delta_t = t_raw - state_.ew_mu_t[sym];
     state_.ew_mu_t[sym] = std::isfinite(delta_t) ? (state_.ew_mu_t[sym] + a * delta_t) : state_.ew_mu_t[sym];
     state_.ew_var_t[sym] = std::isfinite(delta_t)
@@ -878,6 +984,18 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
         : 0.0f;
     state_.pi_real[sym] = pi_real;
 
+    // Maintain 300ms dwell timer on smoothed VPIN >= 0.65
+    if (vpin_eff >= 0.65f) {
+        if (state_.vpin_high_since_ns[sym] == 0LL) {
+            state_.vpin_high_since_ns[sym] = now_ns;
+        }
+    } else {
+        state_.vpin_high_since_ns[sym] = 0LL;
+    }
+    const bool vpin_dwell_met = (vpin_eff >= 0.65f) &&
+                                (state_.vpin_high_since_ns[sym] > 0LL) &&
+                                ((now_ns - state_.vpin_high_since_ns[sym]) >= VPIN_DWELL_NS);
+
     // RG-3 Schmitt-Trigger Hysteresis + Automatic AVALANCHE Recovery
     const float delta_hys = cfg_.delta_hys_k * sig_s;
     const bool jitter_calm = std::isfinite(state_.feed_jitter_s) && state_.feed_jitter_s < 0.050f;
@@ -889,7 +1007,7 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
         reg = REGIME_TOXIC_AVALANCHE;
     } else if (reg == REGIME_TOXIC_AVALANCHE) {
         if (jitter_calm && entropy_stable && state_.ofi_norm[sym] >= -0.15f && state_.kf_vel_bps[sym] >= -1.50f) {
-            if (s_now <= cfg_.theta_warn && state_.vpin[sym] < 0.56f && kappa_crit > 0.10f) {
+            if (s_now <= cfg_.theta_warn && vpin_eff < 0.56f && kappa_crit > 0.10f) {
                 reg = REGIME_BENIGN;
             } else {
                 reg = REGIME_TRANSIENT_EXPLOIT;
@@ -904,18 +1022,19 @@ void UnifiedKernel::stage3_hawkes_vpin_schmitt(int32_t sym, int64_t now_ns) noex
             reg = REGIME_TRANSIENT_EXPLOIT;
         }
     } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
-        if (s_now < cfg_.theta_warn - delta_hys && state_.vpin[sym] < 0.50f) {
+        if (s_now < cfg_.theta_warn - delta_hys && vpin_eff < 0.50f) {
             reg = REGIME_BENIGN;
         }
     }
-    // VPIN toxicity floor: escalate to AVALANCHE only on confirmed jitter/entropy degradation or toxic directional dump;
-    // when jitter < 50ms and flow entropy has stabilized, hold at EXPLOIT so Delay & Re-quote governs without trapping the kernel.
-    if ((state_.vpin[sym] >= 0.70f && (!jitter_calm || !entropy_stable || (state_.ofi_norm[sym] < -0.15f && state_.kf_vel_bps[sym] < -0.50f))) ||
-        (state_.vpin[sym] >= 0.62f && state_.ofi_norm[sym] < -0.15f && state_.kf_vel_bps[sym] < -0.75f)) {
+    // VPIN toxicity floor: require >= 300ms dwell at vpin_smooth >= 0.65 plus rising-edge/graph/flow confirmation
+    // to prevent network bursts from falsely saturating into REGIME_TOXIC_AVALANCHE.
+    if ((vpin_dwell_met && (!jitter_calm || !entropy_stable ||
+                            (state_.c_graph[sym] >= 0.50f && state_.ofi_norm[sym] < -0.15f && state_.kf_vel_bps[sym] < -0.50f))) ||
+        (vpin_dwell_met && s_now > prev_s && state_.ofi_norm[sym] < -0.25f && state_.kf_vel_bps[sym] < -0.75f)) {
         reg = REGIME_TOXIC_AVALANCHE;
     } else if (reg == REGIME_BENIGN &&
-               (state_.vpin[sym] >= 0.56f ||
-                (state_.vpin[sym] >= 0.48f && (state_.ofi_norm[sym] < -0.10f || state_.kf_vel_bps[sym] < -0.75f)))) {
+               (vpin_eff >= 0.56f ||
+                (vpin_eff >= 0.48f && (state_.ofi_norm[sym] < -0.10f || state_.kf_vel_bps[sym] < -0.75f)))) {
         reg = REGIME_TRANSIENT_EXPLOIT;
     }
     state_.regime[sym] = reg;
@@ -1056,7 +1175,7 @@ void UnifiedKernel::update_ou_persistence(int32_t sym) noexcept {
     if (state_.s_xx_ou[sym] < 0.25f) {
         state_.phi_ou[sym] = 0.72f;
         state_.trending_defense[sym] = 0;
-        state_.t_exit_s[sym] = 10.0f;
+        state_.t_exit_s[sym] = 15.0f;
         return;
     }
 
@@ -1065,12 +1184,12 @@ void UnifiedKernel::update_ou_persistence(int32_t sym) noexcept {
 
     if (state_.phi_ou[sym] >= 0.994f && std::fabs(state_.kf_vel_bps[sym]) >= 3.0f) {
         state_.trending_defense[sym] = 1;
-        state_.t_exit_s[sym] = 3.5f;
+        state_.t_exit_s[sym] = 12.0f;
     } else {
         state_.trending_defense[sym] = 0;
         const float safe_phi = simd::clampf(state_.phi_ou[sym], 0.15f, 0.993f);
         const float t_half_s = -0.25f * std::log(2.0f) / std::log(safe_phi);
-        state_.t_exit_s[sym] = simd::clampf(2.5f * t_half_s * (1.0f - 0.75f * state_.p_hat_tox[sym]), 3.5f, 25.0f);
+        state_.t_exit_s[sym] = simd::clampf(2.5f * t_half_s * (1.0f - 0.75f * state_.p_hat_tox[sym]), 12.0f, 30.0f);
     }
 }
 
@@ -1106,10 +1225,22 @@ void UnifiedKernel::run_snapshot_slice(int64_t now_ns) noexcept {
     if (eq > state_.peak_equity_usdt) state_.peak_equity_usdt = eq;
     state_.max_slots = (eq >= TWO_SLOT_EQUITY_USDT) ? 2 : 1;
 
-    if (!state_.circuit_breaker_triggered && state_.peak_equity_usdt > 0.0) {
+    if (!state_.circuit_breaker_triggered && state_.peak_equity_usdt > 0.0 && eq > 0.0) {
         const double dd = (state_.peak_equity_usdt - eq) / state_.peak_equity_usdt;
         if (dd >= CIRCUIT_BREAKER_DD_RATIO) {
-            trigger_emergency_circuit_breaker(now_ns);
+            if (state_.cb_breach_count <= 0) {
+                state_.cb_first_breach_ns = now_ns;
+                state_.cb_breach_count = 1;
+            } else {
+                state_.cb_breach_count += 1;
+            }
+            if (state_.cb_breach_count >= CB_CONFIRM_MIN_SAMPLES &&
+                (now_ns - state_.cb_first_breach_ns) >= CB_CONFIRM_MIN_SPAN_NS) {
+                trigger_emergency_circuit_breaker(now_ns);
+            }
+        } else {
+            state_.cb_breach_count = 0;
+            state_.cb_first_breach_ns = 0;
         }
     }
 
@@ -1126,10 +1257,22 @@ void UnifiedKernel::check_circuit_breaker_fast(int64_t now_ns) noexcept {
         state_.peak_equity_usdt = eq;
     }
     state_.max_slots = (eq >= TWO_SLOT_EQUITY_USDT) ? 2 : 1;
-    if (state_.peak_equity_usdt > 0.0) {
+    if (state_.peak_equity_usdt > 0.0 && eq > 0.0) {
         const double dd = (state_.peak_equity_usdt - eq) / state_.peak_equity_usdt;
         if (dd >= CIRCUIT_BREAKER_DD_RATIO) {
-            trigger_emergency_circuit_breaker(now_ns);
+            if (state_.cb_breach_count <= 0) {
+                state_.cb_first_breach_ns = now_ns;
+                state_.cb_breach_count = 1;
+            } else {
+                state_.cb_breach_count += 1;
+            }
+            if (state_.cb_breach_count >= CB_CONFIRM_MIN_SAMPLES &&
+                (now_ns - state_.cb_first_breach_ns) >= CB_CONFIRM_MIN_SPAN_NS) {
+                trigger_emergency_circuit_breaker(now_ns);
+            }
+        } else {
+            state_.cb_breach_count = 0;
+            state_.cb_first_breach_ns = 0;
         }
     }
 }
@@ -1152,6 +1295,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     // Circuit Breaker check -> exclusive COLLAR_IOC permission
     if (state_.circuit_breaker_triggered) {
         state_.exec_bid_px[sym] = 0.0;
+        state_.clamped_kelly_notional[sym] = 0.0;
         state_.reject_code[sym] = 2;
         if (state_.inv_qty[sym] > 0.0) {
             state_.exec_ask_px[sym] = b_bid;
@@ -1199,6 +1343,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
     const double p_fair = (std::isfinite(p_fair_raw) && p_fair_raw > 0.0) ? p_fair_raw : 0.5 * (b_bid + b_ask);
     if (state_.inv_qty[sym] * p_fair >= state_.min_notional[sym] - 1e-6) {
         state_.exec_bid_px[sym] = 0.0;
+        state_.clamped_kelly_notional[sym] = 0.0;
         state_.reject_code[sym] = 0;
 
         if (state_.ask_order_state[sym] == ORDER_PENDING_CANCEL) {
@@ -1212,10 +1357,38 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         const float held_s = static_cast<float>(held_ns) * 1e-9f;
         const bool min_hold_elapsed = (held_ns >= MIN_HOLD_EXIT_NS);
         const bool above_be = p_fair >= state_.inv_entry_px[sym] * (1.0 + EXIT_FEE_GUARD_RATIO);
-        const float eff_exit_s = above_be ? std::fmax(state_.t_exit_s[sym], 25.0f) : state_.t_exit_s[sym];
+        const float eff_exit_s = above_be
+            ? std::fmax(state_.t_exit_s[sym], 25.0f)
+            : simd::clampf(state_.t_exit_s[sym], 12.0f, 30.0f);
         const float decay_frac = min_hold_elapsed
             ? simd::clampf(held_s / std::fmax(1.0f, eff_exit_s), 0.0f, 1.0f)
             : 0.0f;
+
+        if (state_.peak_since_fill_px[sym] <= 0.0) {
+            state_.peak_since_fill_px[sym] = std::fmax(state_.inv_entry_px[sym], p_fair);
+        } else {
+            state_.peak_since_fill_px[sym] = std::fmax(state_.peak_since_fill_px[sym], p_fair);
+        }
+
+        const double tick_bps = (p_fair > 0.0) ? (tick / p_fair) * 1e4 : 1.0;
+        const double atr_b = std::fmax(1.0, static_cast<double>(state_.atr_bps[sym]));
+        const double delta_trail_bps = std::fmax(
+            3.5 * tick_bps,
+            3.0 * atr_b * (1.0 - 0.50 * static_cast<double>(state_.p_hat_tox[sym]))
+        );
+        const bool peak_reached_be = (state_.inv_entry_px[sym] > 0.0) &&
+            (state_.peak_since_fill_px[sym] >= state_.inv_entry_px[sym] * (1.0 + 7.0e-4));
+        const bool trail_breached = peak_reached_be &&
+            (p_fair <= state_.peak_since_fill_px[sym] * (1.0 - delta_trail_bps * 1e-4)) &&
+            (held_ns >= TRAIL_MIN_HOLD_NS);
+        const bool confirmed_down_flow = (held_s >= eff_exit_s) &&
+            (state_.ofi_norm[sym] < -0.20f) &&
+            (state_.kf_vel_bps[sym] < -0.50f);
+        const bool confirmed_toxic_unwind = min_hold_elapsed &&
+            (state_.ofi_norm[sym] < -0.15f) &&
+            (state_.p_hat_tox[sym] > cfg_.p_cut ||
+             state_.regime[sym] == REGIME_TOXIC_AVALANCHE ||
+             (state_.vpin_smooth[sym] >= 0.65f && state_.kf_vel_bps[sym] < -0.50f));
 
         const double tp0_bps = std::fmax(12.0, std::fmin(22.0, static_cast<double>(state_.spread_bps[sym]) * 1.15 + 8.0));
         const double target_bps = tp0_bps * (1.0 - static_cast<double>(decay_frac));
@@ -1226,20 +1399,26 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         const bool max_sl_breached = (state_.inv_entry_px[sym] > 0.0) &&
             (p_fair <= state_.inv_entry_px[sym] * (1.0 - MAX_STOP_LOSS_RATIO));
 
-        if (max_sl_breached ||
-            (min_hold_elapsed &&
-             (held_s >= eff_exit_s ||
-              state_.p_hat_tox[sym] > cfg_.p_cut ||
-              state_.regime[sym] == REGIME_TOXIC_AVALANCHE))) {
+        if (max_sl_breached || (min_hold_elapsed && (confirmed_down_flow || trail_breached || confirmed_toxic_unwind))) {
             exec_ask = maker_safe_ask;
         } else {
             exec_ask = std::fmax(exec_ask, std::fmax(maker_safe_ask, min_guard_ask));
         }
         if (state_.active_ask_px[sym] > 0.0) {
-            // Monotonic maker exit ratchet (only step down toward fill, respecting 3.5s / +2.5 bps floor unless <= 45 bps SL triggers)
+            // Monotonic maker exit ratchet (respects 12s / +2.5 bps floor, 1.5s reprice cooldown, and 1-tick step cap)
             exec_ask = std::fmin(state_.active_ask_px[sym], exec_ask);
             if (!min_hold_elapsed && !max_sl_breached) {
                 exec_ask = std::fmax(exec_ask, std::fmax(min_guard_ask, maker_safe_ask));
+            }
+            if (!max_sl_breached && exec_ask < state_.active_ask_px[sym] - tick * 0.5) {
+                const bool cooldown_active = (state_.reprice_ask_ns[sym] > 0) &&
+                    ((now_ns - state_.reprice_ask_ns[sym]) < REPRICE_ASK_COOLDOWN_NS);
+                if (cooldown_active) {
+                    exec_ask = state_.active_ask_px[sym];
+                } else {
+                    const double one_tick_down = std::fmax(maker_safe_ask, state_.active_ask_px[sym] - tick);
+                    exec_ask = std::fmax(exec_ask, one_tick_down);
+                }
             }
         }
         if (!std::isfinite(exec_ask) || exec_ask <= 0.0) {
@@ -1259,8 +1438,12 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
             state_.active_ask_px[sym] = exec_ask;
             state_.own_ask_px[sym] = exec_ask;
             state_.own_ask_qty[sym] = state_.inv_qty[sym];
+            state_.reprice_ask_ns[sym] = now_ns;
+            state_.total_orders_placed += 1ULL;
         } else if (act == ACTION_MODIFY_MAKER_SELL) {
             state_.ask_state_tick_id[sym] = state_.state_tick_seq++;
+            state_.reprice_ask_ns[sym] = now_ns;
+            state_.total_orders_placed += 1ULL;
             if (state_.paper_trading != 0) {
                 state_.ask_order_nonce[sym] = state_.next_order_nonce++;
                 state_.ask_order_qty[sym] = state_.inv_qty[sym];
@@ -1307,6 +1490,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
 
     auto cancel_or_reject = [&](int32_t rej_code, bool is_adverse_cxl) noexcept -> int32_t {
         state_.reject_code[sym] = rej_code;
+        state_.clamped_kelly_notional[sym] = 0.0;
         if (state_.active_bid_px[sym] > 0.0) {
             state_.bid_state_tick_id[sym] = state_.state_tick_seq++;
             if (state_.paper_trading != 0) {
@@ -1342,16 +1526,51 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         return ACTION_NONE;
     };
 
-    const int64_t vpin_backoff_ns = compute_vpin_backoff_ns(state_.vpin[sym]);
+    const int64_t vpin_backoff_ns = compute_vpin_backoff_ns(state_.vpin_smooth[sym]);
     if (state_.engine_halted != 0) {
-        return cancel_or_reject(1, false); // OPERATOR_HALT
+        return cancel_or_reject(REJECT_OPERATOR_HALT, false); // OPERATOR_HALT
     }
+
+    // PATCH 2: Mathematical Decision Tree Root Gate (executed BEFORE any quoting or bypass)
+    const bool root_alpha_valid = (state_.rls_edge > 0.0f) &&
+                                  (state_.brain_toxic_halt == 0) &&
+                                  (state_.circuit_breaker_triggered == 0);
+    const bool smoothed_vpin_safe = (state_.vpin_smooth[sym] < 0.65f) ||
+                                    (state_.vpin_high_since_ns[sym] == 0LL) ||
+                                    ((now_ns - state_.vpin_high_since_ns[sym]) < VPIN_DWELL_NS);
+    const bool filtered_ofi_safe = (state_.ofi_norm[sym] >= -0.55f) || (state_.kf_vel_bps[sym] >= -0.50f);
+    const bool allow_new_maker_entry = root_alpha_valid && smoothed_vpin_safe && filtered_ofi_safe;
+
+    if (!root_alpha_valid && state_.force_trade_mode == 0) {
+        state_.clamped_kelly_notional[sym] = 0.0;
+        if (state_.active_bid_px[sym] > 0.0 &&
+            (state_.brain_toxic_halt != 0 || state_.rls_edge <= 0.0f)) {
+            return cancel_or_reject(REJECT_NEGATIVE_ALPHA_OR_TOXIC, true);
+        }
+        state_.reject_code[sym] = REJECT_NEGATIVE_ALPHA_OR_TOXIC;
+        state_.last_action[sym] = ACTION_NONE;
+        return ACTION_NONE;
+    }
+    if (!smoothed_vpin_safe && state_.force_trade_mode == 0) {
+        if (state_.active_bid_px[sym] > 0.0) {
+            state_.toxic_delay_start_ns[sym] = now_ns;
+            state_.toxic_veto_until_ns[sym] = now_ns + vpin_backoff_ns;
+        }
+        return cancel_or_reject(REJECT_TOXIC_VETO, true);
+    }
+    if (!filtered_ofi_safe && state_.force_trade_mode == 0 && state_.active_bid_px[sym] <= 0.0) {
+        state_.clamped_kelly_notional[sym] = 0.0;
+        state_.reject_code[sym] = REJECT_FLOW_CONTRADICTION;
+        state_.last_action[sym] = ACTION_NONE;
+        return ACTION_NONE;
+    }
+
     if (state_.regime[sym] == REGIME_TOXIC_AVALANCHE) {
         if (state_.active_bid_px[sym] > 0.0) {
             state_.toxic_delay_start_ns[sym] = now_ns;
             state_.toxic_veto_until_ns[sym] = now_ns + vpin_backoff_ns;
         }
-        return cancel_or_reject(10, true); // TOXIC_VETO
+        return cancel_or_reject(REJECT_TOXIC_VETO, true); // TOXIC_VETO
     }
     const bool has_bn_fresh = state_.lead_valid[sym] != 0 && (now_ns - state_.last_bn_ns[sym]) <= 1'500'000'000LL;
     if ((state_.vpin[sym] >= 0.62f && (state_.ofi_norm[sym] < -0.15f || state_.kf_vel_bps[sym] < -0.75f)) ||
@@ -1435,7 +1654,8 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         available_usdt_for_order,
         state_.min_notional[sym],
         step,
-        state_.exec_bid_px[sym]
+        state_.exec_bid_px[sym],
+        state_.rls_edge
     );
     state_.clamped_kelly_notional[sym] = raw_clamped_notional;
     const uint64_t t_kelly1 = monotonic_now_ns();
@@ -1443,17 +1663,20 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
 
     if (!has_resting_buy) {
         if (state_.warmup_active != 0 && state_.force_trade_mode == 0) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.reject_code[sym] = 3; // GENESIS_WARMUP
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }
         if ((state_.last_exit_ns[sym] > 0 && (now_ns - state_.last_exit_ns[sym]) < 2'000'000'000LL) ||
             (state_.sym_loss_cooldown_until_ns[sym] > now_ns)) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.reject_code[sym] = 6; // COOLDOWN
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }
         if (!spread_gate_ok) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.reject_code[sym] = 7; // SPREAD_TOO_TIGHT
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
@@ -1465,6 +1688,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
             if (severe_dump) {
                 state_.toxic_delay_start_ns[sym] = now_ns;
                 state_.toxic_veto_until_ns[sym] = now_ns + vpin_backoff_ns;
+                state_.clamped_kelly_notional[sym] = 0.0;
                 state_.reject_code[sym] = 10; // TOXIC_VETO (dump active -> exponential VPIN backoff)
                 state_.last_action[sym] = ACTION_NONE;
                 return ACTION_NONE;
@@ -1473,6 +1697,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
                     state_.toxic_delay_start_ns[sym] = now_ns;
                     state_.toxic_veto_until_ns[sym] = now_ns + vpin_backoff_ns;
                 }
+                state_.clamped_kelly_notional[sym] = 0.0;
                 state_.reject_code[sym] = 10; // TOXIC_VETO (Exponential VPIN Backoff waiting)
                 state_.last_action[sym] = ACTION_NONE;
                 return ACTION_NONE;
@@ -1486,6 +1711,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
                     state_.toxic_veto_until_ns[sym] = 0LL;
                 } else {
                     state_.toxic_veto_until_ns[sym] = now_ns + vpin_backoff_ns;
+                    state_.clamped_kelly_notional[sym] = 0.0;
                     state_.reject_code[sym] = 10;
                     state_.last_action[sym] = ACTION_NONE;
                     return ACTION_NONE;
@@ -1495,14 +1721,24 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
             state_.toxic_delay_start_ns[sym] = 0LL;
             state_.toxic_veto_until_ns[sym] = 0LL;
         }
+        if (!allow_new_maker_entry && state_.force_trade_mode == 0) {
+            state_.clamped_kelly_notional[sym] = 0.0;
+            state_.reject_code[sym] = !root_alpha_valid
+                ? REJECT_NEGATIVE_ALPHA_OR_TOXIC
+                : (!smoothed_vpin_safe ? REJECT_TOXIC_VETO : REJECT_FLOW_CONTRADICTION);
+            state_.last_action[sym] = ACTION_NONE;
+            return ACTION_NONE;
+        }
         const bool eth_rls_trend_bypass = (sym == 1) &&
             (state_.rls_edge > 0.0f) &&
+            (state_.brain_toxic_halt == 0) &&
             (entry_reg == ENTRY_REGIME_TRENDING_UP || state_.brain_trending != 0);
         if (state_.force_trade_mode == 0 &&
             !eth_rls_trend_bypass &&
             state_.ofi_norm[sym] < -0.55f &&
             state_.kf_vel_bps[sym] < -1.50f &&
             (!has_bn_fresh || state_.lead_delta_bps[sym] < -2.0f)) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.reject_code[sym] = REJECT_FLOW_CONTRADICTION; // FLOW_CONTRADICTION (falling-knife veto)
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
@@ -1510,18 +1746,21 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
         if (state_.force_trade_mode == 0 &&
             state_.s_t[sym] > 1.35f &&
             state_.ofi_norm[sym] < -0.05f) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.reject_code[sym] = REJECT_SCORE_LOW; // SCORE_LOW / ELEVATED_RESIDUAL_SURPRISE
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }
         const bool btc_fresh = state_.book_valid[0] != 0;
         if (btc_fresh && (state_.kf_vel_bps[0] < -3.0f || state_.lead_delta_bps[0] < -8.0f) && state_.force_trade_mode == 0) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.reject_code[sym] = REJECT_BTC_SHIELD; // BTC_SHIELD
             state_.last_action[sym] = ACTION_NONE;
             return ACTION_NONE;
         }
         const bool has_bn = state_.lead_valid[sym] != 0 && (now_ns - state_.last_bn_ns[sym]) <= 1'500'000'000LL;
         if (has_bn && state_.force_trade_mode == 0 && !lead_gate_ok) {
+            state_.clamped_kelly_notional[sym] = 0.0;
             state_.last_eval_lead_delta_bps[sym] = state_.lead_delta_bps[sym];
             state_.last_eval_lead_floor_bps[sym] = eff_lead_floor_bps;
             state_.reject_code[sym] = REJECT_LEAD_NOT_POSITIVE; // LEAD_NOT_POSITIVE
@@ -1572,6 +1811,7 @@ int32_t UnifiedKernel::stage5_rg4_spot_quote_and_exit(int32_t sym, int64_t now_n
             });
             return ACTION_PLACE_MAKER_BUY;
         }
+        state_.clamped_kelly_notional[sym] = 0.0;
         if (!slot_permitted) {
             state_.reject_code[sym] = REJECT_MAX_SLOTS_REACHED;
         } else if (state_.free_usdt + 1e-9 < state_.min_notional[sym]) {
@@ -1733,12 +1973,25 @@ void UnifiedKernel::on_trade(
     double qty,
     bool is_buy_aggressor,
     bool is_binance,
-    int64_t /*now_ns*/
+    int64_t now_ns,
+    int64_t event_ts_ms
 ) noexcept {
     if (sym < 0 || sym >= N_ACTIVE || !std::isfinite(price) || !std::isfinite(qty) || qty <= 0.0 || price <= 0.0) return;
     const uint64_t t0 = monotonic_now_ns();
 
+    const int64_t ex_ms = (event_ts_ms > 0) ? event_ts_ms : (now_ns / 1'000'000LL);
+    const int64_t prev_ex_ms = state_.last_hawkes_ex_ms[sym];
+    const float dt_ex_s = (prev_ex_ms > 0 && ex_ms >= prev_ex_ms)
+        ? simd::clampf(static_cast<float>(ex_ms - prev_ex_ms) * 1e-3f, 0.0f, 5.0f)
+        : 0.0f;
+    if (ex_ms > prev_ex_ms) {
+        state_.last_hawkes_ex_ms[sym] = ex_ms;
+    }
+
     if (is_binance) {
+        if (dt_ex_s > 0.0f) {
+            state_.e_bn[sym] = simd::flush_subnormal_f32(state_.e_bn[sym] * simd::exp_pade_neg(cfg_.beta_bn * dt_ex_s));
+        }
         if (!is_buy_aggressor) {
             state_.e_bn[sym] = std::fmin(50.0f, state_.e_bn[sym] + cfg_.alpha_bn * simd::clampf(static_cast<float>(qty * price) / 1000.0f, 0.05f, 3.0f));
         }
@@ -1751,49 +2004,83 @@ void UnifiedKernel::on_trade(
         return;
     }
 
-    // Continuous trade-by-trade hybrid volume-synchronized VPIN ($50 x 20 ring + $300 Bayesian volume prior)
+    // Continuous trade-by-trade hybrid volume-synchronized VPIN ($50 virtual sub-buckets x 20 ring + $300 prior)
     const double raw_vol = price * qty;
     if (!std::isfinite(raw_vol) || raw_vol <= 0.0) return;
     const float vol_usdt = simd::clampf(static_cast<float>(raw_vol), 0.0f, 1e8f);
     state_.vpin_ema_vol[sym] = 0.05f * vol_usdt + 0.95f * state_.vpin_ema_vol[sym];
-    if (is_buy_aggressor) {
-        state_.vpin_bucket_buy[sym] += vol_usdt;
-    } else {
-        state_.vpin_bucket_sell[sym] += vol_usdt;
-    }
 
-    const float v_bar = VPIN_SUB_BUCKET_USDT;
-    const float cur_vol = state_.vpin_bucket_buy[sym] + state_.vpin_bucket_sell[sym];
-    if (cur_vol >= v_bar) {
-        const float raw_imb = std::fabs(state_.vpin_bucket_buy[sym] - state_.vpin_bucket_sell[sym]);
-        const int32_t ridx = state_.vpin_ring_idx[sym];
-        const float prev_imb = state_.vpin_imb_ring[sym][ridx];
-        const float prev_vol = state_.vpin_vol_ring[sym][ridx];
-        state_.vpin_imb_ring[sym][ridx] = raw_imb;
-        state_.vpin_vol_ring[sym][ridx] = cur_vol;
-        if (ridx == 0) {
-            float sum_imb = 0.0f;
-            float sum_vol = 0.0f;
-            for (int32_t k = 0; k < VPIN_BUCKETS; ++k) {
-                sum_imb += std::fmax(0.0f, state_.vpin_imb_ring[sym][k]);
-                sum_vol += std::fmax(0.0f, state_.vpin_vol_ring[sym][k]);
-            }
-            state_.vpin_running_sum[sym] = sum_imb;
-            state_.vpin_running_vol_sum[sym] = sum_vol;
+    const float v_bar = simd::clampf(
+        std::fmax(VPIN_SUB_BUCKET_USDT, 0.25f * state_.vpin_ema_vol[sym]),
+        VPIN_SUB_BUCKET_USDT,
+        500.0f
+    );
+    float rem_split = std::fmin(vol_usdt, 1.5f * v_bar);
+    int32_t split_iter = 0;
+    while (rem_split > 1e-6f && split_iter++ <= VPIN_BUCKETS) {
+        const float filled_cur = state_.vpin_bucket_buy[sym] + state_.vpin_bucket_sell[sym];
+        const float space = std::fmax(0.0f, v_bar - filled_cur);
+        const float chunk = (space > 1e-6f) ? std::fmin(rem_split, space) : rem_split;
+        if (is_buy_aggressor) {
+            state_.vpin_bucket_buy[sym] += chunk;
         } else {
-            state_.vpin_running_sum[sym] = std::fmax(0.0f, state_.vpin_running_sum[sym] - prev_imb + raw_imb);
-            state_.vpin_running_vol_sum[sym] = std::fmax(0.0f, state_.vpin_running_vol_sum[sym] - prev_vol + cur_vol);
+            state_.vpin_bucket_sell[sym] += chunk;
         }
-        state_.vpin_ring_idx[sym] = (ridx + 1) % VPIN_BUCKETS;
-        state_.vpin_bucket_buy[sym] = 0.0f;
-        state_.vpin_bucket_sell[sym] = 0.0f;
+        rem_split -= chunk;
+
+        const float cur_vol = state_.vpin_bucket_buy[sym] + state_.vpin_bucket_sell[sym];
+        if (cur_vol >= v_bar - 1e-4f) {
+            const float raw_imb = std::fabs(state_.vpin_bucket_buy[sym] - state_.vpin_bucket_sell[sym]);
+            const int32_t ridx = state_.vpin_ring_idx[sym];
+            const float prev_imb = state_.vpin_imb_ring[sym][ridx];
+            const float prev_vol = state_.vpin_vol_ring[sym][ridx];
+            state_.vpin_imb_ring[sym][ridx] = raw_imb;
+            state_.vpin_vol_ring[sym][ridx] = cur_vol;
+            if (ridx == 0) {
+                float sum_imb = 0.0f;
+                float sum_vol = 0.0f;
+                for (int32_t k = 0; k < VPIN_BUCKETS; ++k) {
+                    sum_imb += std::fmax(0.0f, state_.vpin_imb_ring[sym][k]);
+                    sum_vol += std::fmax(0.0f, state_.vpin_vol_ring[sym][k]);
+                }
+                state_.vpin_running_sum[sym] = sum_imb;
+                state_.vpin_running_vol_sum[sym] = sum_vol;
+            } else {
+                state_.vpin_running_sum[sym] = std::fmax(0.0f, state_.vpin_running_sum[sym] - prev_imb + raw_imb);
+                state_.vpin_running_vol_sum[sym] = std::fmax(0.0f, state_.vpin_running_vol_sum[sym] - prev_vol + cur_vol);
+            }
+            state_.vpin_ring_idx[sym] = (ridx + 1) % VPIN_BUCKETS;
+            state_.vpin_bucket_buy[sym] = 0.0f;
+            state_.vpin_bucket_sell[sym] = 0.0f;
+        }
     }
     const float rem_vol = state_.vpin_bucket_buy[sym] + state_.vpin_bucket_sell[sym];
     const float rem_imb = std::fabs(state_.vpin_bucket_buy[sym] - state_.vpin_bucket_sell[sym]);
     const float denom_vpin = state_.vpin_running_vol_sum[sym] + rem_vol + VPIN_PRIOR_VOL_USDT;
-    state_.vpin[sym] = simd::clampf((state_.vpin_running_sum[sym] + rem_imb) / denom_vpin, 0.0f, 1.0f);
+    const float inst_vpin = simd::clampf((state_.vpin_running_sum[sym] + rem_imb) / denom_vpin, 0.0f, 1.0f);
+    state_.vpin[sym] = inst_vpin;
 
-    // Update Hawkes sell shock if aggressive sell print
+    const int64_t prev_vp_ns = state_.last_vpin_ns[sym];
+    const float dt_vp_s = (prev_vp_ns > 0 && now_ns > prev_vp_ns)
+        ? simd::clampf(static_cast<float>(now_ns - prev_vp_ns) * 1e-9f, 1e-4f, 5.0f)
+        : 0.05f;
+    state_.last_vpin_ns[sym] = now_ns;
+    const float alpha_vpin = simd::clampf(1.0f - simd::exp_pade_neg(dt_vp_s / 1.5f), 1e-5f, 1.0f);
+    state_.vpin_smooth[sym] = simd::flush_subnormal_f32(
+        alpha_vpin * inst_vpin + (1.0f - alpha_vpin) * state_.vpin_smooth[sym]
+    );
+    if (state_.vpin_smooth[sym] >= 0.65f) {
+        if (state_.vpin_high_since_ns[sym] == 0LL) {
+            state_.vpin_high_since_ns[sym] = now_ns;
+        }
+    } else {
+        state_.vpin_high_since_ns[sym] = 0LL;
+    }
+
+    // Update Hawkes sell shock using exchange event_ts_ms decay (immune to network-burst stalling)
+    if (dt_ex_s > 0.0f) {
+        state_.e_mx[sym] = simd::flush_subnormal_f32(state_.e_mx[sym] * simd::exp_pade_neg(cfg_.beta_mx * dt_ex_s));
+    }
     if (!is_buy_aggressor) {
         state_.e_mx[sym] = std::fmin(50.0f, state_.e_mx[sym] + cfg_.alpha_mx * simd::clampf(vol_usdt / 500.0f, 0.05f, 2.5f));
     }
@@ -1813,10 +2100,11 @@ bool UnifiedKernel::simulate_fill(int32_t sym, bool is_buy, double fill_px, doub
 
     if (is_buy) {
         const double cost = fill_px * fill_qty;
+        if (!std::isfinite(cost) || cost <= 0.0) return false;
+        // Idempotent SSOT reconciliation: update inv_qty/inv_cost even if Kotlin already updated locked/free balances
         const double avail_locked = std::fmin(state_.locked_usdt, state_.active_bid_reserved_usdt[sym]);
-        if (!std::isfinite(cost) || cost > state_.free_usdt + avail_locked + 1e-9) return false;
         const double from_locked = std::fmin(avail_locked, cost);
-        const double from_free = cost - from_locked;
+        const double from_free = std::fmin(state_.free_usdt, std::fmax(0.0, cost - from_locked));
         state_.locked_usdt = std::fmax(0.0, state_.locked_usdt - from_locked);
         state_.active_bid_reserved_usdt[sym] = std::fmax(0.0, state_.active_bid_reserved_usdt[sym] - from_locked);
         state_.free_usdt = std::fmax(0.0, state_.free_usdt - from_free);
@@ -1827,7 +2115,13 @@ bool UnifiedKernel::simulate_fill(int32_t sym, bool is_buy, double fill_px, doub
         state_.inv_qty[sym] = new_qty;
         state_.inv_cost_usdt[sym] = new_cost;
         state_.inv_entry_px[sym] = (new_qty > 0.0) ? (new_cost / new_qty) : fill_px;
-        if (prev_qty <= 0.0) state_.inv_opened_ns[sym] = now_ns;
+        if (prev_qty <= 1e-12) {
+            state_.inv_opened_ns[sym] = now_ns;
+            state_.peak_since_fill_px[sym] = fill_px;
+            state_.reprice_ask_ns[sym] = now_ns;
+        } else {
+            state_.peak_since_fill_px[sym] = std::fmax(state_.peak_since_fill_px[sym], fill_px);
+        }
 
         state_.bid_order_filled[sym] += fill_qty;
         state_.bid_state_tick_id[sym] = state_.state_tick_seq++;
@@ -1853,6 +2147,15 @@ bool UnifiedKernel::simulate_fill(int32_t sym, bool is_buy, double fill_px, doub
             state_.bid_pending_cancel_ns[sym] = 0;
         }
         state_.total_orders_filled += 1ULL;
+
+        const double eq_after = state_.equity_usdt();
+        if (state_.circuit_breaker_triggered == 0 && state_.peak_equity_usdt > 0.0 && eq_after > 0.0) {
+            const double dd = (state_.peak_equity_usdt - eq_after) / state_.peak_equity_usdt;
+            if (dd < CIRCUIT_BREAKER_DD_RATIO) {
+                state_.cb_breach_count = 0;
+                state_.cb_first_breach_ns = 0;
+            }
+        }
 
         // RG-5 Enqueue delayed markout context into RingBuffer256 (0 allocation)
         PulsePendingLabel lbl{};
@@ -1886,6 +2189,8 @@ bool UnifiedKernel::simulate_fill(int32_t sym, bool is_buy, double fill_px, doub
         state_.inv_qty[sym] = 0.0;
         state_.inv_cost_usdt[sym] = 0.0;
         state_.inv_entry_px[sym] = 0.0;
+        state_.peak_since_fill_px[sym] = 0.0;
+        state_.reprice_ask_ns[sym] = 0;
         state_.active_ask_px[sym] = 0.0;
         state_.own_ask_px[sym] = 0.0;
         state_.own_ask_qty[sym] = 0.0;

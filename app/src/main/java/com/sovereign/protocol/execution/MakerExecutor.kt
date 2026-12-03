@@ -605,6 +605,8 @@ object MakerPricing {
         dwarfRecycle: Boolean = false,
         holdDurationMs: Long = Long.MAX_VALUE,
         out: MutableSellRequoteDecision,
+        lastAskRepriceMs: Long = 0L,
+        nowMs: Long = 0L,
     ) {
         val hasEntry = avgEntryPrice.isFinite() && avgEntryPrice > 0.0
         val earlyHoldActive = hasEntry && holdDurationMs < SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS
@@ -612,6 +614,7 @@ object MakerPricing {
         val isOppRotate = order.reason.contains("OPPORTUNITY_COST_ROTATION")
         val hasMinRecycleFloor = isDwarfRecycle || isOppRotate
         val isUrgentExit = exitUrgency == ExitUrgency.TIME_STOP || exitUrgency == ExitUrgency.NORMAL_STOP
+        val maxSlUrgency = hasEntry && bestBid <= avgEntryPrice * (1.0 - SpoofProofConstants.MAX_STOP_LOSS_RATIO) + 1e-12
         val lockRatio = when {
             hasMinRecycleFloor -> SpoofProofConstants.EXIT_FEE_GUARD_RATIO
             breakevenLocked && minLockRatio != null && minLockRatio.isFinite() -> max(0.0004, minLockRatio)
@@ -620,7 +623,7 @@ object MakerPricing {
             minLockRatio != null && minLockRatio.isFinite() -> max(0.0004, minLockRatio)
             else -> 0.0004
         }
-        val newSellPrice = computeProactiveMakerSellPrice(
+        val rawNewSellPrice = computeProactiveMakerSellPrice(
             bestBid = bestBid,
             bestAsk = bestAsk,
             tickSize = tickSize,
@@ -633,6 +636,13 @@ object MakerPricing {
             dwarfRecycle = hasMinRecycleFloor,
             holdDurationMs = holdDurationMs,
         )
+        val rawStrictDownward = rawNewSellPrice < order.orderPrice - tickSize * 0.5 && rawNewSellPrice > bestBid + EPS
+        val newSellPrice = if (rawStrictDownward && !maxSlUrgency && tickSize > 0.0) {
+            val oneTickStep = roundToTick(max(bestBid + tickSize, order.orderPrice - tickSize), tickSize, TickRoundMode.CEIL)
+            max(rawNewSellPrice, oneTickStep)
+        } else {
+            rawNewSellPrice
+        }
         out.newSellPrice = newSellPrice
         if (order.side != OrderSide.SELL) {
             out.shouldRequote = false
@@ -642,10 +652,11 @@ object MakerPricing {
 
         val priceDiff = abs(newSellPrice - order.orderPrice)
         val strictDownward = newSellPrice < order.orderPrice - tickSize * 0.5 && newSellPrice > bestBid + EPS
+        val askCooldownBlocked = nowMs > 0L && lastAskRepriceMs > 0L && (nowMs - lastAskRepriceMs) < 1_500L && !maxSlUrgency
 
         if (hasEntry && (earlyHoldActive || (!isUrgentExit && (breakevenLocked || hasMinRecycleFloor)))) {
             val beFloor = roundToTick(avgEntryPrice * (1.0 + lockRatio), tickSize, TickRoundMode.CEIL)
-            val canTightenDown = strictDownward && newSellPrice >= beFloor - EPS
+            val canTightenDown = strictDownward && !askCooldownBlocked && newSellPrice >= beFloor - EPS
             val mustRestoreFloor = order.orderPrice < beFloor - tickSize * 0.5 && newSellPrice > bestBid + EPS
             if (priceDiff >= tickSize * 0.5 && (canTightenDown || mustRestoreFloor)) {
                 out.shouldRequote = true
@@ -657,7 +668,7 @@ object MakerPricing {
             return
         }
 
-        if (priceDiff >= tickSize * 0.5 && strictDownward) {
+        if (priceDiff >= tickSize * 0.5 && strictDownward && !askCooldownBlocked) {
             out.shouldRequote = true
             out.reason = "Monotonic Exit Ratchet"
             return
@@ -680,11 +691,14 @@ object MakerPricing {
         minLockRatio: Double? = null,
         dwarfRecycle: Boolean = false,
         holdDurationMs: Long = Long.MAX_VALUE,
+        lastAskRepriceMs: Long = 0L,
+        nowMs: Long = 0L,
     ): SellRequoteDecision {
         val tmp = MutableSellRequoteDecision()
         evaluateMakerSellRequoteInto(
             order, bestBid, bestAsk, fairPrice, tickSize, exitUrgency,
             exitStageElapsedMs, avgEntryPrice, breakevenLocked, minLockRatio, dwarfRecycle, holdDurationMs, tmp,
+            lastAskRepriceMs, nowMs,
         )
         return SellRequoteDecision(tmp.shouldRequote, tmp.newSellPrice, tmp.reason)
     }
@@ -744,6 +758,7 @@ class MakerExecutor(
     private val rulesBySymbol = HashMap<String, SymbolRules>(16)
     private val lastBestBidBySymbol = HashMap<String, Double>(16)
     private val lastBestAskBySymbol = HashMap<String, Double>(16)
+    private val lastAskRepriceMsBySymbol = HashMap<String, Long>(16)
     private val positions = HashMap<String, ExitPositionState>(8)
     private val flatPositions = ArrayList<ExitPositionState>(8)
     private val flatPosSymIdx = IntArray(16)
@@ -883,6 +898,7 @@ class MakerExecutor(
         positions.clear()
         assetBalances.clear()
         lockedAssetBalances.clear()
+        lastAskRepriceMsBySymbol.clear()
 
         for (pos in parsed.positions) {
             if (isUnexecutableDust(pos.symbol, pos.quantity, pos.avgEntryPrice)) {
@@ -952,6 +968,7 @@ class MakerExecutor(
         flatPosDirty = true
         assetBalances.clear()
         lockedAssetBalances.clear()
+        lastAskRepriceMsBySymbol.clear()
         closedTrades.clear()
         closedTradesSnapshot = emptyList()
         symbolLossPenalties.clear()
@@ -2051,6 +2068,7 @@ class MakerExecutor(
             stateTickId = stateTickId,
         )
         putOrder(order)
+        lastAskRepriceMsBySymbol[symbol] = nowMs
         totalOrdersPlaced++
         notifyOrderLifecycle(order, nowMs)
 
@@ -2641,6 +2659,7 @@ class MakerExecutor(
                 if (dustCost > 0.0) realizedPnlUsdt -= dustCost
             }
             positions.remove(symbol)
+            lastAskRepriceMsBySymbol.remove(symbol)
             flatPosDirty = true
             assetBalances.remove(symbol)
             lockedAssetBalances.remove(symbol)
@@ -2711,6 +2730,7 @@ class MakerExecutor(
         realizedPnlUsdt += profitUsdt
         tradeCount++
         positions.remove(symbol)
+        lastAskRepriceMsBySymbol.remove(symbol)
         flatPosDirty = true
         assetBalances.remove(symbol)
         lockedAssetBalances.remove(symbol)
@@ -2925,6 +2945,7 @@ class MakerExecutor(
                 if (dustCost > 0.0) realizedPnlUsdt -= dustCost
             }
             positions.remove(order.symbol)
+            lastAskRepriceMsBySymbol.remove(order.symbol)
             flatPosDirty = true
             assetBalances.remove(order.symbol)
             lockedAssetBalances.remove(order.symbol)

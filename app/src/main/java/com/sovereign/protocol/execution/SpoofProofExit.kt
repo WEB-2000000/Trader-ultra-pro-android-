@@ -15,14 +15,14 @@ import kotlin.math.tanh
  * 1:1 port of src/execution/spoof-proof-exit.ts.
  */
 object SpoofProofConstants {
-    const val SL_PERSISTENCE_MS: Long = 150L
-    const val MAX_HOLD_HORIZON_MS: Long = 10_000L
+    const val SL_PERSISTENCE_MS: Long = 750L
+    const val MAX_HOLD_HORIZON_MS: Long = 20_000L
     const val EXTENDED_HOLD_ABOVE_BE_MS: Long = 25_000L
     const val STAGE_1_MAKER_GRACE_MS: Long = 10_000L
     const val WIDE_SPREAD_MAKER_ONLY_BPS: Double = 8.0
     const val COLLAR_REPLENISH_PAUSE_MS: Long = 150L
     const val EMERGENCY_TAKER_FEE_RATE: Double = 0.0005
-    const val MIN_HOLD_BEFORE_EXIT_MS: Long = 3_500L
+    const val MIN_HOLD_BEFORE_EXIT_MS: Long = 12_000L
     const val EXIT_FEE_GUARD_RATIO: Double = 0.00025
     const val MAX_STOP_LOSS_RATIO: Double = 0.0045
 }
@@ -403,7 +403,7 @@ object SpoofProofExit {
             return
         }
 
-        // 3. Max Hold Horizon Time-Stop (10s underwater, extended to 25s when above breakeven; 0% Fee LIMIT_MAKER)
+        // 3. Max Hold Horizon Time-Stop (20s underwater, extended to 25s when above breakeven; 0% Fee LIMIT_MAKER)
         val holdLimitMs = if (aboveBreakeven) {
             SpoofProofConstants.EXTENDED_HOLD_ABOVE_BE_MS
         } else {
@@ -412,7 +412,7 @@ object SpoofProofExit {
         if (holdDurationMs >= holdLimitMs && (!isDwarfStub || holdDurationMs >= 20_000L)) {
             val breachAt = position.slBreachStartedAtMs ?: nowMs
             val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
-            val timeStopLabel = if (aboveBreakeven) "Time-Stop 25s" else "Time-Stop 10s"
+            val timeStopLabel = if (aboveBreakeven) "Time-Stop 25s" else "Time-Stop 20s"
             val updatedTimeStopPos = if (
                 highestPrice == position.highestPrice &&
                 breakevenLocked == position.breakevenLocked &&
@@ -477,9 +477,9 @@ object SpoofProofExit {
             return
         }
 
-        // 5. Microprice Flip Exit
+        // 5. Microprice Flip Exit (requires >= 12s min hold and corroborated sell pressure)
         if (!aboveBreakeven &&
-            holdDurationMs >= 4_000L &&
+            holdDurationMs >= SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS &&
             microPrice.isFinite() &&
             midPrice.isFinite() &&
             midPrice > 0.0 &&
@@ -558,8 +558,7 @@ object SpoofProofExit {
             val breachStartedAt = position.slBreachStartedAtMs ?: nowMs
             val breachDurationMs = max(0L, nowMs - breachStartedAt)
             val persistentOrInstant = breakevenLocked ||
-                breachDurationMs >= SpoofProofConstants.SL_PERSISTENCE_MS ||
-                hRatio < -0.25
+                breachDurationMs >= SpoofProofConstants.SL_PERSISTENCE_MS
 
             if (!persistentOrInstant) {
                 out.action = ExitAction.HOLD
@@ -852,7 +851,7 @@ object SpoofProofExit {
             )
         }
 
-        // 3. Max Hold Horizon Time-Stop (10s underwater, extended to 25s when above breakeven; 0% Fee LIMIT_MAKER)
+        // 3. Max Hold Horizon Time-Stop (20s underwater, extended to 25s when above breakeven; 0% Fee LIMIT_MAKER)
         val holdLimitMs = if (aboveBreakeven) {
             SpoofProofConstants.EXTENDED_HOLD_ABOVE_BE_MS
         } else {
@@ -861,7 +860,7 @@ object SpoofProofExit {
         if (holdDurationMs >= holdLimitMs && (!isDwarfStub || holdDurationMs >= 20_000L)) {
             val breachAt = position.slBreachStartedAtMs ?: nowMs
             val stageStartedAt = position.exitStageStartedAtMs ?: nowMs
-            val timeStopLabel = if (aboveBreakeven) "Time-Stop 25s" else "Time-Stop 10s"
+            val timeStopLabel = if (aboveBreakeven) "Time-Stop 25s" else "Time-Stop 20s"
             val updatedTimeStopPos = if (
                 highestPrice == position.highestPrice &&
                 breakevenLocked == position.breakevenLocked &&
@@ -928,9 +927,9 @@ object SpoofProofExit {
             )
         }
 
-        // 5. Microprice Flip Exit (dual-confirmed on underwater positions after >= 4s; never dumps profitable trades)
+        // 5. Microprice Flip Exit (dual-confirmed on underwater positions after >= 12s; never dumps profitable trades)
         if (!aboveBreakeven &&
-            holdDurationMs >= 4_000L &&
+            holdDurationMs >= SpoofProofConstants.MIN_HOLD_BEFORE_EXIT_MS &&
             microPrice.isFinite() &&
             midPrice.isFinite() &&
             midPrice > 0.0 &&
@@ -1010,8 +1009,7 @@ object SpoofProofExit {
             val breachStartedAt = position.slBreachStartedAtMs ?: nowMs
             val breachDurationMs = max(0L, nowMs - breachStartedAt)
             val persistentOrInstant = breakevenLocked ||
-                breachDurationMs >= SpoofProofConstants.SL_PERSISTENCE_MS ||
-                hRatio < -0.25
+                breachDurationMs >= SpoofProofConstants.SL_PERSISTENCE_MS
 
             if (!persistentOrInstant) {
                 return SpoofProofStopEvaluation(

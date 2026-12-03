@@ -69,10 +69,20 @@ class StageProfiler {
         var acc = 0L
         val base = stageIndex * BUCKET_COUNT
         for (b in 0 until BUCKET_COUNT) {
-            acc += histograms[base + b]
+            val prevAcc = acc
+            val countInBucket = histograms[base + b]
+            acc += countInBucket
             if (acc >= target) {
-                val upperNs = if (b >= 62) maxNs[stageIndex] else (1L shl (b + 1)).coerceAtMost(maxNs[stageIndex].coerceAtLeast(1L))
-                return upperNs.toDouble() / 1_000.0
+                val maxObserved = maxNs[stageIndex].coerceAtLeast(1L)
+                if (b == 0) return 0.0
+                val lowerNs = 1L shl b
+                val upperNs = if (b >= 62) maxObserved else (1L shl (b + 1)).coerceAtMost(maxObserved)
+                val clampedLow = lowerNs.coerceAtMost(upperNs)
+                val frac = if (countInBucket > 0L) {
+                    ((target - prevAcc).toDouble() / countInBucket.toDouble()).coerceIn(0.0, 1.0)
+                } else 0.5
+                val interpNs = clampedLow.toDouble() + frac * (upperNs - clampedLow).toDouble()
+                return interpNs / 1_000.0
             }
         }
         return maxNs[stageIndex].toDouble() / 1_000.0

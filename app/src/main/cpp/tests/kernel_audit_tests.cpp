@@ -20,7 +20,7 @@ static void check_no_nan_inf(const KernelState& st) {
         assert(std::isfinite(st.p_whale[i]) && st.p_whale[i] >= 0.0f && st.p_whale[i] <= 1.0f);
         assert(std::isfinite(st.vpin[i]) && st.vpin[i] >= 0.0f && st.vpin[i] <= 1.0f);
         assert(std::isfinite(st.p_hat_tox[i]) && st.p_hat_tox[i] >= 0.0f && st.p_hat_tox[i] <= 1.0f);
-        assert(std::isfinite(st.t_exit_s[i]) && st.t_exit_s[i] >= 1.5f && st.t_exit_s[i] <= 25.0f);
+        assert(std::isfinite(st.t_exit_s[i]) && st.t_exit_s[i] >= 12.0f && st.t_exit_s[i] <= 30.0f);
         assert(st.inv_qty[i] >= 0.0); // Invariant 1: Spot-only, no negative inventory
     }
     assert(std::isfinite(st.conservation_delta()));
@@ -100,6 +100,7 @@ static void test_rg4_rg5_spot_accounting_and_pulse_rvga() {
     UnifiedKernel k(10.0);
     int64_t t = 1'700'000'000'000'000'000LL;
     k.set_symbol_rules(2, 0.01, 0.01, 5.0);
+    k.mutable_state().rls_edge = 0.15f;
     k.on_binance_book(2, 100.02, 50.0, 100.04, 15.0, t);
     k.on_tick(2, 100.00, 15.0, 100.02, 15.0, t + 5'000'000LL);
 
@@ -123,9 +124,13 @@ static void test_rg4_rg5_spot_accounting_and_pulse_rvga() {
     assert(k.state().conservation_delta() < 0.001);
     assert(k.state().inv_qty[2] == 0.0);
 
-    // Verify 3.00% Emergency Circuit Breaker -> COLLAR_IOC liquidation
+    // Verify 3.00% Emergency Circuit Breaker -> requires 3 consecutive samples over >= 250ms before COLLAR_IOC liquidation
     assert(k.simulate_fill(2, true, 100.00, 0.08, t + 30'000'000LL));
-    k.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 300'000'000LL); // equity drops > 3% -> auto CB
+    k.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 300'000'000LL); // Sample 1
+    assert(k.state().circuit_breaker_triggered == 0);
+    k.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 450'000'000LL); // Sample 2 (150ms span < 250ms)
+    assert(k.state().circuit_breaker_triggered == 0);
+    k.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 560'000'000LL); // Sample 3 (260ms span >= 250ms -> latch CB)
     assert(k.state().circuit_breaker_triggered == 1);
     assert(k.state().inv_qty[2] == 0.0);
     assert(k.state().conservation_delta() < 0.001);
@@ -263,12 +268,12 @@ static void test_anti_whipsaw_and_off_hot_path_snapshot_p99() {
     for (int i = 0; i < N_ACTIVE; ++i) {
         k.set_symbol_rules(i, 0.01, 0.01, 5.0);
     }
+    k.mutable_state().rls_edge = 0.15f;
     int64_t t = 1'700'000'000'000'000'000LL;
     k.on_binance_book(2, 100.00, 20.0, 100.02, 20.0, t);
     assert(k.simulate_fill(2, true, 100.00, 0.08, t));
 
-    // Held < 3.5s (1.5s): even under toxic sell flow (VPIN >= 0.70 + jitter spike -> AVALANCHE),
-    // Maker Sell must stay >= entry * (1 + 2.5e-4) (+2.5 bps floor)
+    // Held < 12.0s (1.5s & 3.6s): even under elevated toxicity, Maker Sell must stay >= entry * (1 + 2.5e-4) (+2.5 bps floor)
     k.on_trade(2, 99.95, 10.0, false, false, t + 1'400'000'000LL);
     k.mutable_state().feed_jitter_s = 0.060f;
     const int32_t act_early = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 1'500'000'000LL, false);
@@ -276,16 +281,24 @@ static void test_anti_whipsaw_and_off_hot_path_snapshot_p99() {
     const double min_guard_ask = std::ceil((100.00 * (1.0 + EXIT_FEE_GUARD_RATIO)) / 0.01) * 0.01;
     assert(k.state().exec_ask_px[2] >= min_guard_ask - 1e-9);
 
-    // Held >= 3.5s (3.6s): toxic regime / p_hat_tox > p_cut may now ratchet down to maker_safe_ask
-    const int32_t act_after = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 3'600'000'000LL, false);
+    const int32_t act_mid_hold = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 3'600'000'000LL, false);
+    assert(act_mid_hold == ACTION_NONE || k.state().exec_ask_px[2] >= min_guard_ask - 1e-9);
+
+    // Held >= 12.0s (12.2s) and >= 1.5s since last ask quote: toxic/downward flow may ratchet down by 1 tick per cooldown
+    k.mutable_state().vpin_smooth[2] = 0.72f;
+    k.mutable_state().ofi_norm[2] = -0.35f;
+    k.mutable_state().kf_vel_bps[2] = -0.80f;
+    const int32_t act_after = k.on_tick(2, 99.95, 20.0, 99.97, 20.0, t + 12'200'000'000LL, false);
     assert(act_after == ACTION_MODIFY_MAKER_SELL);
     assert(k.state().exec_ask_px[2] < min_guard_ask - 1e-6);
 
-    // 3% CB bypasses < 3.5s min hold immediately
+    // 3% CB requires 3 confirmed samples spanning >= 250ms, then bypasses < 12.0s min hold immediately
     UnifiedKernel k_cb(10.0);
     k_cb.set_symbol_rules(2, 0.01, 0.01, 5.0);
     assert(k_cb.simulate_fill(2, true, 100.00, 0.08, t));
-    const int32_t cb_act = k_cb.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 500'000'000LL, false);
+    assert(k_cb.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 500'000'000LL, false) != ACTION_COLLAR_IOC_EXIT);
+    assert(k_cb.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 650'000'000LL, false) != ACTION_COLLAR_IOC_EXIT);
+    const int32_t cb_act = k_cb.on_tick(2, 95.00, 20.0, 95.05, 20.0, t + 760'000'000LL, false);
     assert(cb_act == ACTION_COLLAR_IOC_EXIT);
     assert(k_cb.state().circuit_breaker_triggered == 1);
 
@@ -306,7 +319,7 @@ static void test_anti_whipsaw_and_off_hot_path_snapshot_p99() {
     std::printf("[BENCH] Anti-whipsaw & Off-Hot-Path: hot_p99=%.3f us, snap_p99=%.3f us\n", hot_p99, snap_p99);
     assert(hot_p99 < 8.0);
     assert(snap_p99 < 300.0);
-    std::printf("[PASS] Anti-Whipsaw 3.5s/+2.5bps Guard, 3%% CB Bypass & <300us P99\n");
+    std::printf("[PASS] Anti-Whipsaw 12.0s/+2.5bps Guard, 3%% CB 250ms Dwell & <300us P99\n");
 }
 
 static void test_parser_nan_inf_and_decimal_overflow_shield() {
@@ -376,6 +389,7 @@ static void test_single_pass_parser_bbo_quoting_min_hold_and_stage_timers() {
     for (int32_t i = 0; i < N_ACTIVE; ++i) {
         k.set_symbol_rules(i, 0.01, 0.01, 5.0);
     }
+    k.mutable_state().rls_edge = 0.15f;
     int64_t t = 1'700'000'000'000'000'000LL;
     k.on_binance_book(2, 100.01, 20.0, 100.03, 20.0, t);
     const int32_t place_act = k.on_tick(2, 100.00, 20.0, 100.04, 20.0, t + 1'000'000LL, false);
@@ -410,12 +424,14 @@ static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
     }
     int64_t t = 1'700'000'000'000'000'000LL;
     k.set_engine_flags(false, false, false, false);
+    k.mutable_state().rls_edge = 0.15f;
 
     // 1. Force AVALANCHE with 197ms jitter, then restore jitter < 50ms & calm entropy -> must auto-recover
     k.mutable_state().regime[0] = REGIME_TOXIC_AVALANCHE;
     k.mutable_state().feed_jitter_s = 0.020f;
     k.mutable_state().h_flow_global = 0.85f;
     k.mutable_state().vpin[0] = 0.30f;
+    k.mutable_state().vpin_smooth[0] = 0.30f;
     k.mutable_state().ofi_norm[0] = 0.05f;
     k.mutable_state().kf_vel_bps[0] = 0.10f;
     k.on_binance_book(0, 65000.00, 10.0, 65000.50, 10.0, t);
@@ -430,6 +446,7 @@ static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
     assert(backoff_085 >= 690'000'000LL && backoff_085 <= 750'000'000LL); // ~722ms
 
     k.mutable_state().vpin[0] = 0.87f;
+    k.mutable_state().vpin_smooth[0] = 0.87f;
     k.mutable_state().feed_jitter_s = 0.015f;
     k.mutable_state().h_flow_global = 0.85f;
     k.mutable_state().ofi_norm[0] = 0.04f;
@@ -447,6 +464,8 @@ static void test_avalanche_auto_recovery_and_toxic_delay_requote() {
 
     // After exponential backoff elapses with calm jitter/entropy/flow, approves defensive maker quote
     k.mutable_state().vpin[0] = 0.61f;
+    k.mutable_state().vpin_smooth[0] = 0.61f;
+    k.mutable_state().vpin_high_since_ns[0] = 0LL;
     k.mutable_state().p_hat_tox[0] = 0.45f;
     k.mutable_state().ofi_norm[0] = 0.05f;
     k.mutable_state().kf_vel_bps[0] = 0.10f;
@@ -498,6 +517,7 @@ static void test_production_rca_fixes() {
         k.set_symbol_rules(i, (i == 3) ? 0.0001 : 0.01, (i == 3) ? 0.1 : 0.001, 5.0);
     }
     k.set_engine_flags(false, true, false, false);
+    k.mutable_state().rls_edge = 0.15f;
     k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
     const int32_t place_eth = k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 1'000'000LL, false);
     assert(place_eth == ACTION_PLACE_MAKER_BUY);
@@ -548,6 +568,7 @@ static void test_production_rca_fixes() {
     UnifiedKernel k_lead(10.0);
     k_lead.set_symbol_rules(6, 0.0001, 0.1, 5.0);
     k_lead.set_engine_flags(false, true, false, false);
+    k_lead.mutable_state().rls_edge = 0.15f;
     k_lead.mutable_state().phi_ou[6] = 0.995f; // strict > 0 lead floor in TRENDING
     k_lead.on_binance_book(6, 3.3200, 100.0, 3.3210, 100.0, t);
     k_lead.on_tick(6, 3.3258, 100.0, 3.3273, 100.0, t + 1'000'000LL, false);
@@ -569,6 +590,7 @@ static void test_zombie_bid_ttl_upward_runaway_and_pb_item_time() {
         k.set_symbol_rules(i, 0.01, 0.0001, 5.0);
     }
     k.set_engine_flags(false, true, false, false);
+    k.mutable_state().rls_edge = 0.15f;
 
     // 1. Place resting ETH bid @ 2000.00
     k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
@@ -641,6 +663,196 @@ static void test_zombie_bid_ttl_upward_runaway_and_pb_item_time() {
     std::printf("[PASS] Zombie Bid 3.5s TTL, >=1.2s/+2bps Runaway Cancel, Escrow Refund & PB Deal item_time\n");
 }
 
+static void test_sovereign_stabilization_patches_1_to_4() {
+    int64_t t = 1'700'000'000'000'000'000LL;
+
+    // PATCH 1: Split-brain fill reconciliation & 3-sample / 250ms CB dwell
+    {
+        UnifiedKernel k(10.0);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            k.set_symbol_rules(i, 0.0001, 0.1, 5.0);
+        }
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_binance_book(5, 0.5001, 100.0, 0.5003, 100.0, t);
+        assert(k.on_tick(5, 0.5000, 100.0, 0.5002, 100.0, t + 1'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+        // Simulate Kotlin balance sync happening AFTER order lock (leaving 4.95 free + 5.05 locked) and confirming BUY fill
+        k.sync_account_balances(4.95, 0.0);
+        assert(k.simulate_fill(5, true, 0.5000, 10.1, t + 10'000'000LL));
+        assert(std::fabs(k.state().inv_qty[5] - 10.1) < 1e-6);
+        assert(k.state().circuit_breaker_triggered == 0);
+        // Atomic SSOT reconciliation restores exact 4 buckets without phantom DD
+        k.reconcile_position_ssot(4.95, 0.0, 5, 10.1, 5.05, t + 12'000'000LL);
+        assert(k.state().equity_usdt() >= 9.95);
+        assert(k.state().circuit_breaker_triggered == 0);
+        assert(k.state().conservation_delta() < 0.001);
+
+        // Transient single -4% tick followed by recovery must NOT trigger CB
+        k.on_tick(5, 0.4600, 100.0, 0.4602, 100.0, t + 300'000'000LL, false);
+        assert(k.state().cb_breach_count == 1 && k.state().circuit_breaker_triggered == 0);
+        k.on_tick(5, 0.5000, 100.0, 0.5002, 100.0, t + 450'000'000LL, false);
+        assert(k.state().cb_breach_count == 0 && k.state().circuit_breaker_triggered == 0);
+    }
+
+    // PATCH 2: Negative/zero RLS Edge (-0.44) & TOXIC_HALT Root Gate + ETH trend bypass veto
+    {
+        UnifiedKernel k(10.0);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            k.set_symbol_rules(i, 0.01, 0.001, 5.0);
+        }
+        k.set_engine_flags(false, true, false, false);
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
+        assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 1'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+
+        // Transition RLS edge to -0.44 -> cancels resting bid cleanly with REJECT_NEGATIVE_ALPHA_OR_TOXIC
+        k.mutable_state().rls_edge = -0.44f;
+        assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 2'000'000LL, false) == ACTION_CANCEL_BUY);
+        assert(k.state().reject_code[1] == REJECT_NEGATIVE_ALPHA_OR_TOXIC);
+        assert(std::fabs(k.state().locked_usdt) < 1e-12);
+        assert(k.state().conservation_delta() < 0.001);
+
+        // Even with brain_trending=1 and ETH trend bypass preconditions, rls_edge <= 0 must veto new entry
+        k.mutable_state().brain_trending = 1;
+        assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 3'000'000LL, false) == ACTION_NONE);
+        assert(k.state().reject_code[1] == REJECT_NEGATIVE_ALPHA_OR_TOXIC);
+
+        // Restore RLS edge > 0 but assert brain_toxic_halt = 1 still hard-vetoes
+        k.mutable_state().rls_edge = 0.18f;
+        k.set_engine_flags(false, true, false, true); // brain_toxic_halt = true
+        assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 4'000'000LL, false) == ACTION_NONE);
+        assert(k.state().reject_code[1] == REJECT_NEGATIVE_ALPHA_OR_TOXIC);
+    }
+
+    // PATCH 3: Continuous dt-EMA OFI (tau=0.40s) & burst-resilient smoothed VPIN with 300ms dwell
+    {
+        UnifiedKernel k(10.0);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            k.set_symbol_rules(i, 0.0001, 0.1, 5.0);
+        }
+        k.mutable_state().rls_edge = 0.15f;
+        int64_t ts = t;
+        // Flood 50 micro-burst ticks spaced 6us apart -> dt-EMA OFI and smoothed VPIN must remain finite and non-saturated
+        for (int i = 0; i < 50; ++i) {
+            ts += 6'000LL; // 6 us burst spacing
+            k.on_trade(5, 0.5000, 10.0, false, false, ts);
+            k.on_tick(5, 0.5000, (i % 2 == 0) ? 100.0 : 80.0, 0.5002, 90.0, ts + 2'000LL, false);
+        }
+        assert(std::isfinite(k.state().ofi_norm[5]) && std::fabs(k.state().ofi_norm[5]) < 0.85f);
+        assert(std::isfinite(k.state().vpin_smooth[5]) && k.state().vpin_smooth[5] < 0.65f);
+        assert(k.state().regime[5] != REGIME_TOXIC_AVALANCHE);
+    }
+
+    // PATCH 4: SUI anti-whipsaw 12s hold, 1.5s ask cooldown, 1-tick step cap & gated 20s unwind
+    {
+        UnifiedKernel k(10.0);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            k.set_symbol_rules(i, 0.0001, 0.1, 5.0);
+        }
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_binance_book(5, 1.0000, 50.0, 1.0002, 50.0, t);
+        assert(k.simulate_fill(5, true, 1.0000, 6.0, t));
+
+        // Mild -0.20% dip at 3.6s (well within 45bps SL) -> must keep maker ask >= +2.5 bps floor
+        k.on_tick(5, 0.9980, 50.0, 0.9982, 50.0, t + 3'600'000'000LL, false);
+        const double min_guard = std::ceil((1.0000 * (1.0 + EXIT_FEE_GUARD_RATIO)) / 0.0001) * 0.0001;
+        assert(k.state().exec_ask_px[5] >= min_guard - 1e-9);
+
+        // Cooldown: consecutive ticks < 1.5s apart after 12s hold only step down at most 1 tick per 1.5s
+        k.mutable_state().ofi_norm[5] = -0.35f;
+        k.mutable_state().kf_vel_bps[5] = -0.90f;
+        k.mutable_state().vpin_smooth[5] = 0.70f;
+        const int32_t mod1 = k.on_tick(5, 0.9980, 50.0, 0.9982, 50.0, t + 12'500'000'000LL, false);
+        const double ask1 = k.state().exec_ask_px[5];
+        assert(mod1 == ACTION_MODIFY_MAKER_SELL);
+        assert(ask1 >= min_guard - 0.0001 - 1e-9); // Capped to 1 tick step down!
+        // Within 1.5s cooldown (+500ms) -> blocked from rapid ratcheting down
+        const int32_t mod_blocked = k.on_tick(5, 0.9980, 50.0, 0.9982, 50.0, t + 13'000'000'000LL, false);
+        assert(mod_blocked == ACTION_NONE);
+        assert(std::fabs(k.state().exec_ask_px[5] - ask1) < 1e-9);
+        assert(k.state().conservation_delta() < 0.001);
+        assert(k.state().hot_hist.p99_us() < 8.0);
+    }
+
+    std::printf("[PASS] Sovereign Protocol Stabilization Patches 1..4 Verified (< 8us Hot Path & 4-Bucket Conservation)\n");
+}
+
+static void test_live_runtime_bug_fixes() {
+    int64_t t = 1'700'000'000'000'000'000LL;
+
+    // 1. Single $1,000 whale print must NOT saturate VPIN >= 0.70 into phantom avalanche; quiet period decays VPIN
+    {
+        UnifiedKernel k(10.0);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            k.set_symbol_rules(i, 0.0001, 0.1, 5.0);
+        }
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_trade(2, 100.00, 10.0, false, false, t); // $1,000 single print
+        assert(k.state().vpin[2] > 0.0f && k.state().vpin[2] < 0.40f);
+        k.on_tick(2, 100.00, 20.0, 100.02, 20.0, t + 5'000'000LL, false);
+        assert(k.state().regime[2] != REGIME_TOXIC_AVALANCHE);
+
+        // Quiet period > 2s relaxes elevated vpin_smooth calmly
+        k.mutable_state().vpin[2] = 0.72f;
+        k.mutable_state().vpin_smooth[2] = 0.72f;
+        k.mutable_state().last_vpin_ns[2] = t;
+        for (int s = 1; s <= 10; ++s) {
+            k.on_tick(2, 100.00, 20.0, 100.02, 20.0, t + 2'500'000'000LL + s * 500'000'000LL, false);
+        }
+        assert(k.state().vpin_smooth[2] < 0.65f);
+    }
+
+    // 2. Flat-trade SOL/USDT at 12.5s without +7 bps peak excursion or downward flow must NOT dump below +2.5 bps floor
+    {
+        UnifiedKernel k(10.0);
+        for (int32_t i = 0; i < N_ACTIVE; ++i) {
+            k.set_symbol_rules(i, 0.01, 0.01, 5.0);
+        }
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_binance_book(2, 67.32, 20.0, 67.34, 20.0, t);
+        assert(k.simulate_fill(2, true, 67.32, 0.09, t));
+        // Small 3-tick wiggle (-4 bps) with zero profit excursion at 12.5s
+        k.mutable_state().ofi_norm[2] = 0.0f;
+        k.mutable_state().kf_vel_bps[2] = 0.0f;
+        k.mutable_state().vpin_smooth[2] = 0.25f;
+        k.mutable_state().p_hat_tox[2] = 0.45f;
+        const int32_t act = k.on_tick(2, 67.29, 20.0, 67.31, 20.0, t + 12'500'000'000LL, false);
+        const double min_guard = std::ceil((67.32 * (1.0 + EXIT_FEE_GUARD_RATIO)) / 0.01) * 0.01;
+        assert(act == ACTION_PLACE_MAKER_SELL || act == ACTION_NONE);
+        assert(k.state().exec_ask_px[2] >= min_guard - 1e-9);
+    }
+
+    // 3. Fill Rate counts ASK placements too (fill_rate_pct <= 100%)
+    {
+        UnifiedKernel k(10.0);
+        k.set_symbol_rules(2, 0.01, 0.01, 5.0);
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_binance_book(2, 100.01, 20.0, 100.03, 20.0, t);
+        assert(k.on_tick(2, 100.00, 20.0, 100.02, 20.0, t + 1'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+        assert(k.simulate_fill(2, true, 100.00, 0.06, t + 10'000'000LL));
+        assert(k.on_tick(2, 100.00, 20.0, 100.02, 20.0, t + 20'000'000LL, false) == ACTION_PLACE_MAKER_SELL);
+        assert(k.simulate_fill(2, false, k.state().exec_ask_px[2], 0.06, t + 30'000'000LL));
+        assert(k.state().total_orders_placed >= 2ULL);
+        assert(k.state().total_orders_filled == 2ULL);
+        assert(k.state().fill_rate_pct() <= 100.0 + 1e-9);
+    }
+
+    // 4. Negative alpha veto zeros clamped_kelly_notional (no stale $5.38 display)
+    {
+        UnifiedKernel k(10.0);
+        k.set_symbol_rules(1, 0.01, 0.001, 5.0);
+        k.mutable_state().rls_edge = 0.15f;
+        k.on_binance_book(1, 2000.02, 20.0, 2000.04, 20.0, t);
+        assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 1'000'000LL, false) == ACTION_PLACE_MAKER_BUY);
+        assert(k.state().clamped_kelly_notional[1] >= 5.0);
+
+        k.mutable_state().rls_edge = -0.44f;
+        assert(k.on_tick(1, 2000.00, 20.0, 2000.02, 20.0, t + 2'000'000LL, false) == ACTION_CANCEL_BUY);
+        assert(k.state().clamped_kelly_notional[1] == 0.0);
+    }
+
+    std::printf("[PASS] Live Runtime Fixes (VPIN Surge Shield, Flat Trail Guard, Fill Rate <= 100%%, Kelly Zeroing)\n");
+}
+
 int main() {
     test_rg1_own_order_strip_and_crossed_book();
     test_bierman_udut_positivity_under_extreme_r_eff();
@@ -656,6 +868,8 @@ int main() {
     test_eth_flow_contradiction_bypass_and_tpo_45bps_sl();
     test_production_rca_fixes();
     test_zombie_bid_ttl_upward_runaway_and_pb_item_time();
+    test_sovereign_stabilization_patches_1_to_4();
+    test_live_runtime_bug_fixes();
     std::printf("ALL SOVEREIGN C++20 KERNEL AUDIT TESTS PASSED.\n");
     return 0;
 }

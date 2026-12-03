@@ -41,7 +41,12 @@ inline constexpr int64_t MIN_TOXIC_CANCEL_HOLD_NS = 1'200'000'000LL; // 1.2s min
 inline constexpr int64_t BUY_TTL_NS = 3'500'000'000LL;               // 3.5s deterministic BUY quote TTL (cures zombie bids)
 inline constexpr int64_t UPWARD_RUNAWAY_HOLD_NS = 1'200'000'000LL;   // 1.2s min hold before canceling orphan lagging bid
 inline constexpr double UPWARD_RUNAWAY_MIN_BPS = 2.0e-4;             // >= max(2*tick, 2.0 bps) best_bid run-away
-inline constexpr int64_t MIN_HOLD_EXIT_NS = 3'500'000'000LL;         // 3.5s anti-whipsaw min hold
+inline constexpr int64_t MIN_HOLD_EXIT_NS = 12'000'000'000LL;        // 12.0s anti-whipsaw min hold
+inline constexpr int64_t REPRICE_ASK_COOLDOWN_NS = 1'500'000'000LL;  // 1.5s ask ratchet cooldown
+inline constexpr int64_t TRAIL_MIN_HOLD_NS = MIN_HOLD_EXIT_NS; // 12.0s min hold before ATR trail unwind
+inline constexpr int64_t VPIN_DWELL_NS = 300'000'000LL;              // 300ms dwell before toxic avalanche latch
+inline constexpr int32_t CB_CONFIRM_MIN_SAMPLES = 3;                 // 3 consecutive samples >= 3% DD
+inline constexpr int64_t CB_CONFIRM_MIN_SPAN_NS = 250'000'000LL;     // >= 250ms confirmation window
 inline constexpr double EXIT_FEE_GUARD_RATIO = 2.5e-4;               // +2.5 bps maker floor guard
 inline constexpr double MAX_STOP_LOSS_RATIO = 0.0045;                // <= 45 bps max stop-loss (TPO Exit)
 
@@ -98,7 +103,8 @@ enum RejectCode : int32_t {
     REJECT_MAX_SLOTS_REACHED = 22,
     REJECT_MIN_NOTIONAL = 23,
     REJECT_BUY_TTL_EXPIRED = 24,
-    REJECT_UPWARD_RUNAWAY = 25
+    REJECT_UPWARD_RUNAWAY = 25,
+    REJECT_NEGATIVE_ALPHA_OR_TOXIC = 26
 };
 
 // O(1) 64-Bucket Nanosecond Latency Histogram (125 ns linear buckets: [0..7875ns], bucket 63 = >=7875ns)
@@ -294,6 +300,9 @@ struct alignas(64) KernelState {
     int32_t warmup_active = 0;
     float rls_edge = 0.0f;
     int32_t brain_trending = 0;
+    int32_t brain_toxic_halt = 0;
+    int32_t cb_breach_count = 0;
+    int64_t cb_first_breach_ns = 0;
     uint64_t crossed_shield_count = 0ULL;
 
     // --- Stage 0: RG-1 Own-Order Stripping, Stability & Anti-Spoof Pre-Filter (Float32) ---
@@ -315,6 +324,10 @@ struct alignas(64) KernelState {
     alignas(64) int32_t resync_required[N_PAD]{};
     alignas(64) int32_t book_valid[N_PAD]{};
     alignas(64) int32_t lead_valid[N_PAD]{};
+    alignas(64) int64_t prev_ofi_ns[N_PAD]{};
+    alignas(64) int64_t last_atr_ns[N_PAD]{};
+    alignas(64) double prev_fair_px[N_PAD]{};
+    alignas(64) float atr_bps[N_PAD]{};
 
     // --- Stage 1: Subtraction-Free Bierman 2x2 Scalar UDU^T Kalman Filter ---
     alignas(64) float kf_x_bps[N_PAD]{};
@@ -353,6 +366,7 @@ struct alignas(64) KernelState {
     alignas(64) float p_whale[N_PAD]{};
     alignas(64) float kappa_crit[N_PAD]{};
     alignas(64) int64_t last_hawkes_ns[N_PAD]{};
+    alignas(64) int64_t last_hawkes_ex_ms[N_PAD]{};
 
     alignas(64) float vpin_imb_ring[N_PAD][VPIN_BUCKETS]{};
     alignas(64) float vpin_vol_ring[N_PAD][VPIN_BUCKETS]{};
@@ -363,8 +377,12 @@ struct alignas(64) KernelState {
     alignas(64) float vpin_bucket_target[N_PAD]{};
     alignas(64) float vpin_ema_vol[N_PAD]{};
     alignas(64) float vpin[N_PAD]{};
+    alignas(64) float vpin_smooth[N_PAD]{};
+    alignas(64) int64_t last_vpin_ns[N_PAD]{};
+    alignas(64) int64_t vpin_high_since_ns[N_PAD]{};
     alignas(64) int32_t vpin_ring_idx[N_PAD]{};
 
+    alignas(64) int64_t last_welford_ns[N_PAD]{};
     alignas(64) float ew_mu_t[N_PAD]{};
     alignas(64) float ew_var_t[N_PAD]{};
     alignas(64) float ew_mu_d[N_PAD]{};
@@ -406,6 +424,8 @@ struct alignas(64) KernelState {
     alignas(64) float last_eval_lead_delta_bps[N_PAD]{};
     alignas(64) float last_eval_lead_floor_bps[N_PAD]{};
     alignas(64) double clamped_kelly_notional[N_PAD]{};
+    alignas(64) int64_t reprice_ask_ns[N_PAD]{};
+    alignas(64) double peak_since_fill_px[N_PAD]{};
 
     // --- Telemetry & Accounting Summaries ---
     float h_flow_global = 0.5f;
@@ -474,7 +494,8 @@ struct alignas(64) KernelState {
 
     inline double fill_rate_pct() const noexcept {
         if (total_orders_placed == 0ULL) return 0.0;
-        return (static_cast<double>(total_orders_filled) / static_cast<double>(total_orders_placed)) * 100.0;
+        const double raw = (static_cast<double>(total_orders_filled) / static_cast<double>(total_orders_placed)) * 100.0;
+        return std::fmin(100.0, raw);
     }
 
     inline double adverse_fill_pct() const noexcept {
