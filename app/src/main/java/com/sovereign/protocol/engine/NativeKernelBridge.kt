@@ -518,8 +518,9 @@ class NativeKernelBridge(
         }
         val intStride = if (fullSymIntOut.size >= N * 10) 10 else 8
 
-        var avalancheCount = 0
-        var exploitCount = 0
+        var activeTickedCount = 0
+        var activeAvalancheCount = 0
+        var activeExploitCount = 0
         var maxVpin = 0.0
         var maxPTox = 0.0
         val symMetrics = ArrayList<ShadowSymbolTelemetry>(N)
@@ -529,10 +530,14 @@ class NativeKernelBridge(
             val iBase = i * intStride
             val lBase = i * 4
             val reg = fullSymIntOut[iBase + 0]
-            if (reg == REGIME_TOXIC_AVALANCHE) {
-                avalancheCount++
-            } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
-                exploitCount++
+            val isActivelyTicked = fullSymIntOut[iBase + 4] != 0 || fullSymDoubleOut[dBase + 10] > 0.0
+            if (isActivelyTicked) {
+                activeTickedCount++
+                if (reg == REGIME_TOXIC_AVALANCHE) {
+                    activeAvalancheCount++
+                } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
+                    activeExploitCount++
+                }
             }
 
             val vpin = fullSymDoubleOut[dBase + 2]
@@ -573,8 +578,8 @@ class NativeKernelBridge(
         }
 
         val summaryRegime = when {
-            avalancheCount >= 3 -> REGIME_TOXIC_AVALANCHE
-            exploitCount >= 3 || avalancheCount >= 1 -> REGIME_TRANSIENT_EXPLOIT
+            activeTickedCount > 0 && activeAvalancheCount * 2 >= activeTickedCount -> REGIME_TOXIC_AVALANCHE
+            activeTickedCount > 0 && (activeExploitCount * 2 >= activeTickedCount || activeExploitCount >= 3 || activeAvalancheCount >= 1) -> REGIME_TRANSIENT_EXPLOIT
             else -> REGIME_BENIGN
         }
 
@@ -627,7 +632,9 @@ class NativeKernelBridge(
         val cancelToFillRatio = scalarOut[11]
         val advRatePct = scalarOut[12]
 
-        var worstRegime = REGIME_BENIGN
+        var activeTickedCount = 0
+        var activeAvalancheCount = 0
+        var activeExploitCount = 0
         var paritySumBps = 0.0
         var parityCount = 0
         var maxVpin = 0.0
@@ -638,7 +645,15 @@ class NativeKernelBridge(
             val dBase = i * 10
             val iBase = i * 4
             val reg = symIntOut[iBase + 0]
-            if (reg > worstRegime) worstRegime = reg
+            val isActivelyTicked = (kotlinActiveSymbolsMask and (1 shl i)) != 0
+            if (isActivelyTicked) {
+                activeTickedCount++
+                if (reg == REGIME_TOXIC_AVALANCHE) {
+                    activeAvalancheCount++
+                } else if (reg == REGIME_TRANSIENT_EXPLOIT) {
+                    activeExploitCount++
+                }
+            }
 
             val vpin = symDoubleOut[dBase + 2]
             val pTox = symDoubleOut[dBase + 3]
@@ -647,7 +662,7 @@ class NativeKernelBridge(
 
             val shadowBid = symDoubleOut[dBase + 7]
             val ktBid = kotlinBestBids[i]
-            val parityBps = if (shadowBid > 0.0 && ktBid > 0.0 && (kotlinActiveSymbolsMask and (1 shl i)) != 0) {
+            val parityBps = if (shadowBid > 0.0 && ktBid > 0.0 && isActivelyTicked) {
                 val diffBps = abs(((shadowBid - ktBid) / ktBid) * 1e4)
                 paritySumBps += diffBps
                 parityCount++
@@ -678,14 +693,19 @@ class NativeKernelBridge(
             )
         }
 
+        val summaryRegime = when {
+            activeTickedCount > 0 && activeAvalancheCount * 2 >= activeTickedCount -> REGIME_TOXIC_AVALANCHE
+            activeTickedCount > 0 && (activeExploitCount * 2 >= activeTickedCount || activeExploitCount >= 3 || activeAvalancheCount >= 1) -> REGIME_TRANSIENT_EXPLOIT
+            else -> REGIME_BENIGN
+        }
         val parityAvgBps = if (parityCount > 0) paritySumBps / parityCount else 0.0
         val parityPct = (100.0 - parityAvgBps * 2.5).coerceIn(0.0, 100.0)
 
         return ShadowKernelUiSnapshot(
             nativeLoaded = true,
             shadowEnabled = true,
-            regimeCode = worstRegime,
-            regimeLabel = regimeName(worstRegime),
+            regimeCode = summaryRegime,
+            regimeLabel = regimeName(summaryRegime),
             hotMeanUs = scalarOut[7],
             hotP99Us = scalarOut[8],
             hotP99Ns = longOut[0],

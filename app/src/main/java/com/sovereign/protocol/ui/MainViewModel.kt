@@ -12,6 +12,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val engineService = SovereignEngineService(
         rootDir = application.filesDir,
         connectNetwork = true,
+        appContext = application.applicationContext,
     )
 
     val snapshotFlow: StateFlow<EngineSnapshot> = engineService.snapshotFlow
@@ -40,6 +41,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun emergencyFlatten() = engineService.emergencyFlatten()
 
     fun applyApiCredentials(config: ApiCredentialsConfig) = engineService.applyApiCredentials(config)
+
+    fun retryRootOptimization() = engineService.retryRootOptimization()
 
     override fun onCleared() {
         super.onCleared()

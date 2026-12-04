@@ -96,9 +96,33 @@ data class DataState(
     val maxSlots: Int = 1,
     val gateTelemetry: SovereignGateTelemetry = SovereignGateTelemetry(),
 
+    // Hardware Link, Affinity & Root Optimization Telemetry (Off-Hot-Path)
+    val hardwareTelemetry: HardwareTelemetryState = HardwareTelemetryState(),
+
     // Zero-Lag Direct FastBrainActor + C++ Matrix Positions & Resting Quotes
     val positions: List<PositionUiSnapshot> = emptyList(),
     val restingQuotes: List<RestingQuoteUiSnapshot> = emptyList(),
+)
+
+@Immutable
+data class HardwareTelemetryState(
+    val hasWifiTelemetry: Boolean = false,
+    val wifiConnected: Boolean = false,
+    val is5Ghz: Boolean = false,
+    val rssiDbm: Int = 0,
+    val linkSpeedMbps: Int = 0,
+    val rxDropDelta: Long = 0L,
+    val maxTempC: Double = 0.0,
+    val rootAvailable: Boolean = false,
+    val rootOptimized: Boolean = false,
+    val a76Pinned: Boolean = false,
+    val powerSaveOff: Boolean = false,
+    val proactiveShieldActive: Boolean = false,
+    val shieldReason: String? = null,
+    val congestionControl: String = "cubic",
+    val wifiLockHeld: Boolean = false,
+    val wakeLockHeld: Boolean = false,
+    val lastRootError: String? = null,
 )
 
 /**
@@ -562,6 +586,7 @@ object SovereignTelemetryConfig {
         gateTelemetry: SovereignGateTelemetry,
         positions: List<PositionUiSnapshot>,
         restingQuotes: List<RestingQuoteUiSnapshot>,
+        hardwareTelemetry: HardwareTelemetryState = HardwareTelemetryState(),
     ): DataState = DataState(
         connected = connected,
         liveTrading = liveTrading,
@@ -598,6 +623,7 @@ object SovereignTelemetryConfig {
         activeSlotCount = activeSlotCount,
         maxSlots = maxSlots,
         gateTelemetry = gateTelemetry,
+        hardwareTelemetry = hardwareTelemetry,
         positions = positions,
         restingQuotes = restingQuotes,
     )

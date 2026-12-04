@@ -58,8 +58,17 @@ import com.sovereign.protocol.ui.theme.InterFamily
 import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 import com.sovereign.protocol.ui.theme.SovereignShapeTokens
-import java.util.Locale
 import kotlin.math.abs
+
+private val ProfilerWarningBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Warning, SovereignColors.Warning.copy(alpha = 0.25f)),
+)
+private val ExecFillBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.28f)),
+)
+private val ExecCbBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.28f)),
+)
 
 @Composable
 fun ExecutionsTab(
@@ -100,7 +109,7 @@ fun ExecutionsTab(
                 borderBrush = if (withinTarget) {
                     SovereignColors.BorderGlassBrush
                 } else {
-                    Brush.linearGradient(listOf(SovereignColors.Warning, SovereignColors.Warning.copy(alpha = 0.25f)))
+                    ProfilerWarningBorderBrush
                 },
             ) {
                 CardSectionHeader(
@@ -262,7 +271,7 @@ fun ExecutionsTab(
                                 modifier = Modifier.weight(1.4f),
                             )
                             Text(
-                                text = String.format(Locale.US, "%.2f µs", st.meanUs),
+                                text = "${fmtNum(st.meanUs, 2)} µs",
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 11.sp,
                                 color = meanColor,
@@ -271,7 +280,7 @@ fun ExecutionsTab(
                                 modifier = Modifier.width(78.dp),
                             )
                             Text(
-                                text = String.format(Locale.US, "%.2f µs", st.p99Us),
+                                text = "${fmtNum(st.p99Us, 2)} µs",
                                 fontFamily = JetBrainsMonoFamily,
                                 fontSize = 11.sp,
                                 color = p99Color,
@@ -463,12 +472,8 @@ private fun ExecutionEntryRow(entry: ExecutionLogUiEntry) {
         else -> (if (isCollar) "COLLAR_IOC" else "0% MAKER") to SovereignColors.Emerald
     }
     val borderBrush = when (entry.action) {
-        "BUY_FILLED", "EXIT_FILLED" -> Brush.linearGradient(
-            listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.28f)),
-        )
-        "CIRCUIT_BREAKER" -> Brush.linearGradient(
-            listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.28f)),
-        )
+        "BUY_FILLED", "EXIT_FILLED" -> ExecFillBorderBrush
+        "CIRCUIT_BREAKER" -> ExecCbBorderBrush
         else -> SovereignColors.BorderGlassBrush
     }
     val pnlColor = when {
@@ -534,8 +539,8 @@ private fun ExecutionEntryRow(entry: ExecutionLogUiEntry) {
             )
             if (entry.profitUsdt != 0.0) {
                 LtrNumber(
-                    text = String.format(Locale.US, "%+.4f", entry.profitUsdt),
-                    unit = String.format(Locale.US, "(%+.2f%%)", entry.profitPct),
+                    text = fmtNum(entry.profitUsdt, 4, signed = true),
+                    unit = fmtParenPct(entry.profitPct, 2, signed = true),
                     numericValue = entry.profitUsdt,
                     baseColor = pnlColor,
                     muteWhenZero = true,

@@ -1,6 +1,7 @@
 package com.sovereign.protocol.engine
 
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.IBinder
@@ -23,6 +24,7 @@ import kotlin.math.abs
 class SovereignEngineService(
     rootDir: File? = null,
     connectNetwork: Boolean = true,
+    appContext: Context? = null,
 ) : Service() {
 
     inner class LocalBinder : Binder() {
@@ -35,6 +37,7 @@ class SovereignEngineService(
         FastBrainActor(
             rootDir = rootDir ?: runCatching { filesDir }.getOrNull(),
             connectNetwork = connectNetwork,
+            appContext = appContext ?: runCatching { applicationContext }.getOrNull(),
         )
     }
 
@@ -77,6 +80,8 @@ class SovereignEngineService(
     fun emergencyFlatten() = actor.emergencyFlatten()
 
     fun applyApiCredentials(config: ApiCredentialsConfig) = actor.applyApiCredentials(config)
+
+    fun retryRootOptimization() = actor.retryRootOptimization()
 
     companion object {
         const val TWO_SLOT_EQUITY_THRESHOLD_USDT = 11.40

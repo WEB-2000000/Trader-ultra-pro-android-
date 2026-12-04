@@ -38,8 +38,17 @@ import com.sovereign.protocol.engine.SymbolStrategyLabel
 import com.sovereign.protocol.ui.theme.InterFamily
 import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
-import java.util.Locale
 import kotlin.math.abs
+
+private val MatrixQuarantinedBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)),
+)
+private val MatrixPositionBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.30f)),
+)
+private val MatrixRestingOrderBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.EmeraldBright, SovereignColors.Emerald.copy(alpha = 0.20f)),
+)
 
 @Composable
 fun MatrixTab(
@@ -165,9 +174,9 @@ private fun SymbolMatrixCard(
         SymbolStrategyLabel.STALE_HALT, SymbolStrategyLabel.HALTED -> SovereignColors.Negative
     }
     val borderBrush = when {
-        s.quarantined -> Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
-        s.hasPosition -> Brush.linearGradient(listOf(SovereignColors.Emerald, SovereignColors.Emerald.copy(alpha = 0.30f)))
-        s.restingOrder != null -> Brush.linearGradient(listOf(SovereignColors.EmeraldBright, SovereignColors.Emerald.copy(alpha = 0.20f)))
+        s.quarantined -> MatrixQuarantinedBorderBrush
+        s.hasPosition -> MatrixPositionBorderBrush
+        s.restingOrder != null -> MatrixRestingOrderBorderBrush
         else -> SovereignColors.BorderGlassBrush
     }
 
@@ -396,7 +405,7 @@ private fun SymbolMatrixCard(
                 )
                 MetricCell(
                     label = stringResource(R.string.label_kelly_notional_short),
-                    value = String.format(Locale.US, "$%.2f", s.clampedKellyNotional),
+                    value = fmtUsdt(s.clampedKellyNotional, 2),
                     valueColor = if (s.clampedKellyNotional >= 5.0) SovereignColors.Emerald else SovereignColors.Neutral,
                     numericValue = s.clampedKellyNotional,
                     muteWhenZero = true,
@@ -411,14 +420,8 @@ private fun SymbolMatrixCard(
         }
 
         val infoNote = when {
-            s.restingOrder != null -> String.format(
-                Locale.US,
-                "RESTING %s @ %s • P_fill=%.0f%% • qAhead=%.4f",
-                s.restingOrder.side,
-                fmtPrice(s.restingOrder.price),
-                s.restingOrder.fillProbability * 100.0,
-                s.restingOrder.qAhead,
-            )
+            s.restingOrder != null ->
+                "RESTING ${s.restingOrder.side} @ ${fmtPrice(s.restingOrder.price)} • P_fill=${fmtPct(s.restingOrder.fillProbability * 100.0, 0)} • qAhead=${fmtNum(s.restingOrder.qAhead, 4)}"
             s.staleReason != null -> "BOOK: ${s.staleReason} (${s.bookAgeMs}ms)"
             s.lastRejectReason != null -> "GATE: ${s.lastRejectReason} • TTL=${s.quoteTtlMs}ms"
             else -> "TTL=${s.quoteTtlMs}ms • Lead=${fmtNum(s.leadDeltaBps, 1, signed = true)}bps"
@@ -442,17 +445,7 @@ private fun SymbolMatrixCard(
                     else -> SovereignColors.Champagne
                 }
                 Text(
-                    text = String.format(
-                        Locale.US,
-                        "NEON [%s]: VPIN=%.2f P_tox=%.2f c_g=%.2f t_ex=%.1fs Bid=%s [%s]",
-                        regStr,
-                        shadow.vpin,
-                        shadow.pHatTox,
-                        shadow.cGraph,
-                        shadow.tExitS,
-                        bidStr,
-                        actStr,
-                    ),
+                    text = "NEON [$regStr]: VPIN=${fmtNum(shadow.vpin, 2)} P_tox=${fmtNum(shadow.pHatTox, 2)} c_g=${fmtNum(shadow.cGraph, 2)} t_ex=${fmtNum(shadow.tExitS, 1)}s Bid=$bidStr [$actStr]",
                     fontFamily = JetBrainsMonoFamily,
                     fontSize = 10.5.sp,
                     color = shadowColor,

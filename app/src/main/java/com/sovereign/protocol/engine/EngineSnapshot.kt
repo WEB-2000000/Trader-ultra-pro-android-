@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import com.sovereign.protocol.ai.BayesianBrainDiagnostics
 import com.sovereign.protocol.ai.SupervisorSource
 import com.sovereign.protocol.config.EntryGateRegime
+import com.sovereign.protocol.config.HardwareTelemetryState
 import com.sovereign.protocol.config.SovereignConfig
 import com.sovereign.protocol.config.SovereignGateTelemetry
 import com.sovereign.protocol.core.ExecutionLogUiEntry
@@ -289,6 +290,7 @@ data class EngineSnapshot(
     val readiness: ReadinessStatusSnapshot = ReadinessStatusSnapshot(),
     val shadowKernel: ShadowKernelUiSnapshot = ShadowKernelUiSnapshot(),
     val gateTelemetry: SovereignGateTelemetry = SovereignGateTelemetry(),
+    val hardwareTelemetry: HardwareTelemetryState = HardwareTelemetryState(),
     val waveWins: Int = 0,
     val waveLosses: Int = 0,
     val maxWaveCapturePct: Double = 0.0,

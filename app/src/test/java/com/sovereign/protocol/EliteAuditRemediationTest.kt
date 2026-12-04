@@ -841,4 +841,78 @@ class EliteAuditRemediationTest {
         assertTrue("ETH locked must pass", (lastRestMask and (1 shl SovereignConfig.ETH_INDEX)) != 0)
         assertEquals(0, lastRestMask and (1 shl SovereignConfig.symbolIndexOf("AVAXUSDT")))
     }
+
+    @Test
+    fun eliteInfrastructurePatch_cancelAllowlistAvalancheThresholdAndFormatters() {
+        // 1. BUY_TTL_EXPIRED and UPWARD_RUNAWAY must NOT trigger cancel backoff in MakerExecutor
+        var now = 3_000_000L
+        val executor = MakerExecutor(initialCapitalUsdt = 50.0, paperTrading = true, nowMsFn = { now })
+        val rules = SymbolRules("SOL/USDT", tickSize = 0.01, stepSize = 0.01, minAmount = 0.01, minNotional = 5.0)
+        val prices = DoubleArray(SovereignConfig.PAIR_COUNT) { 100.0 }
+
+        assertNotNull(executor.placeMakerBuy("SOL/USDT", 100.0, 100.05, 8.0, rules, 5.0, now, reason = "INIT", latestPrices = prices))
+        executor.cancelRestingOrder("SOL/USDT", "BUY_TTL_EXPIRED", isAdverse = false, nowMs = now + 50L)
+        assertNotNull(
+            "BUY_TTL_EXPIRED must allow immediate re-quote without 3-6s backoff",
+            executor.placeMakerBuy("SOL/USDT", 100.01, 100.06, 8.0, rules, 5.0, now + 60L, reason = "REQUOTE_1", latestPrices = prices),
+        )
+
+        executor.cancelRestingOrder("SOL/USDT", "UPWARD_RUNAWAY", isAdverse = false, nowMs = now + 100L)
+        assertNotNull(
+            "UPWARD_RUNAWAY must allow immediate re-quote without 3-6s backoff",
+            executor.placeMakerBuy("SOL/USDT", 100.02, 100.07, 8.0, rules, 5.0, now + 110L, reason = "REQUOTE_2", latestPrices = prices),
+        )
+
+        // 2. NativeKernelBridge global AVALANCHE requires >= 50% of actively ticked pairs
+        val bridge = com.sovereign.protocol.engine.NativeKernelBridge(initialCapitalUsdt = 50.0)
+        val n = SovereignConfig.PAIR_COUNT
+        val scalarOut = DoubleArray(16)
+        val longOut = LongArray(12)
+        val symD = DoubleArray(n * 30)
+        val symI = IntArray(n * 10)
+        // Mark 8 pairs actively ticked (book_valid=1, best_bid>0), with only 3 in AVALANCHE (< 50%)
+        // plus 2 unticked/stale pairs also in AVALANCHE (must be ignored!)
+        for (i in 0 until 8) {
+            symI[i * 10 + 4] = 1
+            symD[i * 30 + 10] = 100.0
+            symI[i * 10 + 0] = if (i < 3) {
+                com.sovereign.protocol.engine.NativeKernelBridge.REGIME_TOXIC_AVALANCHE
+            } else {
+                com.sovereign.protocol.engine.NativeKernelBridge.REGIME_BENIGN
+            }
+        }
+        for (i in 8 until n) {
+            symI[i * 10 + 4] = 0
+            symD[i * 30 + 10] = 0.0
+            symI[i * 10 + 0] = com.sovereign.protocol.engine.NativeKernelBridge.REGIME_TOXIC_AVALANCHE
+        }
+        val minoritySnap = bridge.buildShadowSnapshotFromFullBuffers(scalarOut, longOut, symD, symI)
+        assertEquals(
+            "3/8 active AVALANCHE must NOT escalate global header to AVALANCHE",
+            com.sovereign.protocol.engine.NativeKernelBridge.REGIME_TRANSIENT_EXPLOIT,
+            minoritySnap.regimeCode,
+        )
+        // Flip 4th active pair -> 4/8 = 50% -> triggers AVALANCHE
+        symI[3 * 10 + 0] = com.sovereign.protocol.engine.NativeKernelBridge.REGIME_TOXIC_AVALANCHE
+        val majoritySnap = bridge.buildShadowSnapshotFromFullBuffers(scalarOut, longOut, symD, symI)
+        assertEquals(
+            "4/8 (50%) active AVALANCHE must escalate to AVALANCHE",
+            com.sovereign.protocol.engine.NativeKernelBridge.REGIME_TOXIC_AVALANCHE,
+            majoritySnap.regimeCode,
+        )
+        bridge.close()
+
+        // 3. Fixed-point formatters parity check
+        assertEquals("$12.35", com.sovereign.protocol.ui.components.fmtUsdt(12.346, 2))
+        assertEquals("+0.125 USDT", com.sovereign.protocol.ui.components.fmtSignedUsdt(0.125, 3))
+        assertEquals("-0.125 USDT", com.sovereign.protocol.ui.components.fmtSignedUsdt(-0.125, 3))
+        assertEquals("$0.1364", com.sovereign.protocol.ui.components.fmtPrice(0.13644))
+        assertEquals("$67.270", com.sovereign.protocol.ui.components.fmtPrice(67.27))
+        assertEquals("65.54", com.sovereign.protocol.ui.components.fmtNum(65.54, 2))
+        assertEquals("+0.37", com.sovereign.protocol.ui.components.fmtNum(0.37, 2, signed = true))
+        assertEquals("0.11%", com.sovereign.protocol.ui.components.fmtPct(0.11, 2))
+        assertEquals("(+0.58%)", com.sovereign.protocol.ui.components.fmtParenPct(0.58, 2, signed = true))
+        assertEquals("0.042", com.sovereign.protocol.ui.components.fmtSpreadBps(0.042))
+        assertEquals("--:--:--", com.sovereign.protocol.ui.components.fmtTimeHms(0L))
+    }
 }

@@ -61,6 +61,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -87,34 +88,75 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToLong
 
+private val TopEdgeHighlightBrush = Brush.horizontalGradient(
+    colors = listOf(
+        Color.Transparent,
+        SovereignColors.InnerHighlight,
+        SovereignColors.InnerHighlight,
+        Color.Transparent,
+    ),
+)
+
+private val DisabledGoldButtonBrush = Brush.linearGradient(
+    listOf(SovereignColors.SwitchTrackOff, SovereignColors.SwitchTrackOff),
+)
+
+private val FloatingNavBackgroundBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xEB0B1F17),
+        Color(0xF2061510),
+    ),
+)
+
+private val FloatingNavActivePillBrush = Brush.linearGradient(
+    listOf(SovereignColors.EmeraldBright, SovereignColors.Emerald),
+)
+
+private val EmptyStateCardBackgroundBrush = Brush.verticalGradient(
+    listOf(
+        SovereignColors.SurfaceTop.copy(alpha = 0.65f),
+        SovereignColors.SurfaceBottom.copy(alpha = 0.65f),
+    ),
+)
+
+@Composable
 fun Modifier.softGlowShadow(
     color: Color,
     cornerRadius: Dp = SovereignShapeTokens.CardCorner,
     blurRadius: Dp = 24.dp,
     offsetY: Dp = 8.dp,
-): Modifier = this.drawBehind {
-    if (color.alpha <= 0f) return@drawBehind
-    val blurPx = blurRadius.toPx()
-    val cornerPx = cornerRadius.toPx()
-    val yOffsetPx = offsetY.toPx()
-    drawIntoCanvas { canvas ->
-        val paint = Paint()
-        val frameworkPaint = paint.asFrameworkPaint()
-        frameworkPaint.isAntiAlias = true
-        frameworkPaint.color = color.toArgb()
-        if (blurPx > 0f) {
-            frameworkPaint.maskFilter = BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL)
+): Modifier {
+    if (color.alpha <= 0f) return this
+    val density = LocalDensity.current
+    val blurPx = with(density) { blurRadius.toPx() }
+    val cornerPx = with(density) { cornerRadius.toPx() }
+    val yOffsetPx = with(density) { offsetY.toPx() }
+    val paint = remember {
+        Paint().apply {
+            asFrameworkPaint().isAntiAlias = true
         }
-        canvas.drawRoundRect(
-            left = 0f,
-            top = yOffsetPx,
-            right = size.width,
-            bottom = size.height + yOffsetPx,
-            radiusX = cornerPx,
-            radiusY = cornerPx,
-            paint = paint,
-        )
+    }
+    val maskFilter = remember(blurPx) {
+        if (blurPx > 0f) BlurMaskFilter(blurPx, BlurMaskFilter.Blur.NORMAL) else null
+    }
+    val argb = color.toArgb()
+    return this.drawBehind {
+        drawIntoCanvas { canvas ->
+            val frameworkPaint = paint.asFrameworkPaint()
+            frameworkPaint.color = argb
+            frameworkPaint.maskFilter = maskFilter
+            canvas.drawRoundRect(
+                left = 0f,
+                top = yOffsetPx,
+                right = size.width,
+                bottom = size.height + yOffsetPx,
+                radiusX = cornerPx,
+                radiusY = cornerPx,
+                paint = paint,
+            )
+        }
     }
 }
 
@@ -159,14 +201,7 @@ fun GlassCard(
                 val pad = 20.dp.toPx()
                 if (size.width > pad * 2f) {
                     drawLine(
-                        brush = Brush.horizontalGradient(
-                            colors = listOf(
-                                Color.Transparent,
-                                SovereignColors.InnerHighlight,
-                                SovereignColors.InnerHighlight,
-                                Color.Transparent,
-                            ),
-                        ),
+                        brush = TopEdgeHighlightBrush,
                         start = Offset(pad, 1.dp.toPx()),
                         end = Offset(size.width - pad, 1.dp.toPx()),
                         strokeWidth = 1.dp.toPx(),
@@ -190,10 +225,12 @@ fun TerminalCard(
     accentBorder: Color = SovereignColors.BorderSubtle,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val brush = if (accentBorder == SovereignColors.BorderSubtle) {
-        SovereignColors.BorderGlassBrush
-    } else {
-        Brush.linearGradient(listOf(accentBorder, accentBorder.copy(alpha = 0.25f)))
+    val brush = remember(accentBorder) {
+        if (accentBorder == SovereignColors.BorderSubtle) {
+            SovereignColors.BorderGlassBrush
+        } else {
+            Brush.linearGradient(listOf(accentBorder, accentBorder.copy(alpha = 0.25f)))
+        }
     }
     GlassCard(
         modifier = modifier,
@@ -485,9 +522,7 @@ fun GoldButton(
             )
             .clip(SovereignShapeTokens.PillShape)
             .background(
-                brush = if (enabled) SovereignColors.GoldGradientBrush else Brush.linearGradient(
-                    listOf(SovereignColors.SwitchTrackOff, SovereignColors.SwitchTrackOff),
-                ),
+                brush = if (enabled) SovereignColors.GoldGradientBrush else DisabledGoldButtonBrush,
                 shape = SovereignShapeTokens.PillShape,
             )
             .border(
@@ -633,12 +668,7 @@ fun FloatingNavBar(
                 )
                 .clip(shape)
                 .background(
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0xEB0B1F17),
-                            Color(0xF2061510),
-                        ),
-                    ),
+                    brush = FloatingNavBackgroundBrush,
                     shape = shape,
                 )
                 .border(1.dp, SovereignColors.BorderGlassBrush, shape)
@@ -694,9 +724,7 @@ private fun FloatingNavTabContent(
                         )
                         .clip(CircleShape)
                         .background(
-                            brush = Brush.linearGradient(
-                                listOf(SovereignColors.EmeraldBright, SovereignColors.Emerald),
-                            ),
+                            brush = FloatingNavActivePillBrush,
                         )
                 } else {
                     it.clip(CircleShape)
@@ -737,12 +765,7 @@ fun EmptyStateCard(
             .fillMaxWidth()
             .clip(shape)
             .background(
-                brush = Brush.verticalGradient(
-                    listOf(
-                        SovereignColors.SurfaceTop.copy(alpha = 0.65f),
-                        SovereignColors.SurfaceBottom.copy(alpha = 0.65f),
-                    ),
-                ),
+                brush = EmptyStateCardBackgroundBrush,
                 shape = shape,
             ),
     ) {
@@ -807,35 +830,99 @@ fun EmptyStateCard(
     }
 }
 
+private val POW10 = longArrayOf(
+    1L,
+    10L,
+    100L,
+    1_000L,
+    10_000L,
+    100_000L,
+    1_000_000L,
+    10_000_000L,
+    100_000_000L,
+)
+
+private val HMS_FORMATTER = ThreadLocal.withInitial { SimpleDateFormat("HH:mm:ss", Locale.US) }
+private val HMS_DATE = ThreadLocal.withInitial { Date() }
+
+private fun appendFixed(sb: StringBuilder, v: Double, decimals: Int, signed: Boolean) {
+    val safe = if (v.isFinite()) v else 0.0
+    val d = decimals.coerceIn(0, 8)
+    if (abs(safe) > 1e12) {
+        val pattern = if (signed) "%+.${d}f" else "%.${d}f"
+        sb.append(String.format(Locale.US, pattern, safe))
+        return
+    }
+    val scale = POW10[d]
+    val scaled = (abs(safe) * scale.toDouble()).roundToLong()
+    val intPart = scaled / scale
+    val fracPart = scaled % scale
+    if (safe < 0.0 && scaled > 0L) {
+        sb.append('-')
+    } else if (signed) {
+        sb.append(if (safe < 0.0 && java.lang.Double.doubleToRawLongBits(safe) < 0L && scaled == 0L) '+' else '+')
+    }
+    sb.append(intPart)
+    if (d > 0) {
+        sb.append('.')
+        var div = POW10[d - 1]
+        while (div >= 1L) {
+            sb.append(('0'.code + ((fracPart / div) % 10L).toInt()).toChar())
+            div /= 10L
+        }
+    }
+}
+
+private fun formatFixed(
+    v: Double,
+    decimals: Int,
+    signed: Boolean,
+    prefix: String = "",
+    suffix: String = "",
+): String {
+    val sb = StringBuilder(prefix.length + decimals + suffix.length + 12)
+    sb.append(prefix)
+    appendFixed(sb, v, decimals, signed)
+    sb.append(suffix)
+    return sb.toString()
+}
+
 fun fmtUsdt(v: Double, decimals: Int = 2): String =
-    String.format(Locale.US, "$%.${decimals}f", if (v.isFinite()) v else 0.0)
+    formatFixed(if (v.isFinite()) v else 0.0, decimals, signed = false, prefix = "$")
 
 fun fmtSignedUsdt(v: Double, decimals: Int = 3): String =
-    String.format(Locale.US, "%+.${decimals}f USDT", if (v.isFinite()) v else 0.0)
+    formatFixed(if (v.isFinite()) v else 0.0, decimals, signed = true, suffix = " USDT")
 
 fun fmtPrice(v: Double?): String {
     if (v == null || !v.isFinite() || v <= 0.0) return "—"
-    return when {
-        v >= 1000.0 -> String.format(Locale.US, "$%.2f", v)
-        v >= 10.0 -> String.format(Locale.US, "$%.3f", v)
-        v >= 0.1 -> String.format(Locale.US, "$%.4f", v)
-        else -> String.format(Locale.US, "$%.5f", v)
+    val decimals = when {
+        v >= 1000.0 -> 2
+        v >= 10.0 -> 3
+        v >= 0.1 -> 4
+        else -> 5
     }
+    return formatFixed(v, decimals, signed = false, prefix = "$")
 }
 
 fun fmtNum(v: Double?, decimals: Int = 2, signed: Boolean = false): String {
     if (v == null || !v.isFinite()) return "—"
-    val fmt = if (signed) "%+.${decimals}f" else "%.${decimals}f"
-    return String.format(Locale.US, fmt, v)
+    return formatFixed(v, decimals, signed)
+}
+
+fun fmtPct(v: Double?, decimals: Int = 2, signed: Boolean = false): String {
+    if (v == null || !v.isFinite()) return "—"
+    return formatFixed(v, decimals, signed, suffix = "%")
+}
+
+fun fmtParenPct(v: Double?, decimals: Int = 2, signed: Boolean = true): String {
+    if (v == null || !v.isFinite()) return "(—)"
+    return formatFixed(v, decimals, signed, prefix = "(", suffix = "%)")
 }
 
 fun fmtSpreadBps(v: Double?): String {
     if (v == null || !v.isFinite()) return "—"
-    return if (abs(v) > 0.0 && abs(v) < 0.05) {
-        String.format(Locale.US, "%.3f", v)
-    } else {
-        String.format(Locale.US, "%.2f", v)
-    }
+    val decimals = if (abs(v) > 0.0 && abs(v) < 0.05) 3 else 2
+    return formatFixed(v, decimals, signed = false)
 }
 
 fun fmtTickSize(tick: Double): String {
@@ -845,6 +932,7 @@ fun fmtTickSize(tick: Double): String {
 
 fun fmtTimeHms(tsMs: Long): String {
     if (tsMs <= 0L) return "--:--:--"
-    val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
-    return fmt.format(Date(tsMs))
+    val date = HMS_DATE.get()!!
+    date.time = tsMs
+    return HMS_FORMATTER.get()!!.format(date)
 }

@@ -94,6 +94,15 @@ import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.PlayfairDisplayFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
 import com.sovereign.protocol.ui.theme.SovereignShapeTokens
+import kotlinx.coroutines.flow.StateFlow
+
+private val BackdropVerticalGradient = Brush.verticalGradient(
+    colors = listOf(
+        SovereignColors.BgBase,
+        SovereignColors.BgDeep,
+        SovereignColors.BgBase,
+    ),
+)
 
 private data class NavTabSpec(
     val titleRes: Int,
@@ -107,8 +116,6 @@ private data class NavTabSpec(
 fun SovereignTerminalScreen(
     viewModel: MainViewModel,
 ) {
-    val snapshot by viewModel.snapshotFlow.collectAsStateWithLifecycle()
-    val dataState by viewModel.dataStateFlow.collectAsStateWithLifecycle()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showApiDialog by remember { mutableStateOf(false) }
 
@@ -121,12 +128,16 @@ fun SovereignTerminalScreen(
         )
     }
 
-    val navItems = tabs.map {
-        FloatingNavItemSpec(
-            title = stringResource(it.titleRes),
-            selectedIcon = it.selectedIcon,
-            unselectedIcon = it.unselectedIcon,
-            testTag = it.testTag,
+    val title0 = stringResource(R.string.tab_overview)
+    val title1 = stringResource(R.string.tab_matrix)
+    val title2 = stringResource(R.string.tab_executions)
+    val title3 = stringResource(R.string.tab_controls)
+    val navItems = remember(title0, title1, title2, title3) {
+        listOf(
+            FloatingNavItemSpec(title0, Icons.Filled.Dashboard, Icons.Outlined.Dashboard, "nav_tab_overview"),
+            FloatingNavItemSpec(title1, Icons.Filled.GridView, Icons.Outlined.GridView, "nav_tab_matrix"),
+            FloatingNavItemSpec(title2, Icons.AutoMirrored.Filled.ReceiptLong, Icons.AutoMirrored.Outlined.ReceiptLong, "nav_tab_executions"),
+            FloatingNavItemSpec(title3, Icons.Filled.Tune, Icons.Outlined.Tune, "nav_tab_controls"),
         )
     }
 
@@ -139,15 +150,7 @@ fun SovereignTerminalScreen(
 
         // Ambient deep emerald & radial glow backdrop
         Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    colors = listOf(
-                        SovereignColors.BgBase,
-                        SovereignColors.BgDeep,
-                        SovereignColors.BgBase,
-                    ),
-                ),
-            )
+            drawRect(brush = BackdropVerticalGradient)
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
@@ -195,38 +198,10 @@ fun SovereignTerminalScreen(
                         }
                     },
                     actions = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(end = 6.dp),
-                        ) {
-                            HeaderReadinessIndicator(dataState = dataState)
-                            if (dataState.liveTrading) {
-                                StatusPill(
-                                    text = stringResource(R.string.mode_live),
-                                    textColor = SovereignColors.Positive,
-                                    pulsingDot = dataState.connected,
-                                )
-                            }
-                            Icon(
-                                imageVector = if (dataState.connected) Icons.Outlined.Wifi else Icons.Outlined.WifiOff,
-                                contentDescription = stringResource(R.string.cd_connection_status),
-                                tint = if (dataState.connected) SovereignColors.Positive else SovereignColors.Warning,
-                                modifier = Modifier.size(19.dp),
-                            )
-                            IconButton(
-                                onClick = { showApiDialog = true },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("top_bar_api_settings_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Settings,
-                                    contentDescription = stringResource(R.string.cd_settings_icon),
-                                    tint = SovereignColors.GoldSoft,
-                                )
-                            }
-                        }
+                        HeaderLiveActions(
+                            dataStateFlow = viewModel.dataStateFlow,
+                            onOpenSettings = { showApiDialog = true },
+                        )
                     },
                 )
             },
@@ -305,21 +280,12 @@ fun SovereignTerminalScreen(
                         modifier = contentModifier,
                     ) { tabIdx ->
                         when (tabIdx) {
-                            0 -> OverviewScreen(dataState = dataState, modifier = Modifier.fillMaxSize())
-                            1 -> MatrixTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
-                            2 -> ExecutionsTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
-                            else -> ControlsTab(
-                                snapshot = snapshot,
-                                onToggleHalt = viewModel::setHalted,
-                                onToggleForceTrade = viewModel::setForceTradeMode,
-                                onToggleShadowMode = viewModel::setShadowModeEnabled,
-                                onRecalibrateBrain = viewModel::recalibrateBrain,
-                                onClearQuarantines = viewModel::clearAllQuarantines,
-                                onResetCapital = viewModel::resetCapital,
-                                onResetCircuitBreaker = viewModel::resetCircuitBreaker,
-                                onEmergencyFlatten = viewModel::emergencyFlatten,
+                            0 -> OverviewTabRoute(viewModel = viewModel)
+                            1 -> MatrixTabRoute(viewModel = viewModel)
+                            2 -> ExecutionsTabRoute(viewModel = viewModel)
+                            else -> ControlsTabRoute(
+                                viewModel = viewModel,
                                 onOpenApiSettings = { showApiDialog = true },
-                                modifier = Modifier.fillMaxSize(),
                             )
                         }
                     }
@@ -335,6 +301,86 @@ fun SovereignTerminalScreen(
             onApply = { cfg -> viewModel.applyApiCredentials(cfg) },
         )
     }
+}
+
+@Composable
+private fun HeaderLiveActions(
+    dataStateFlow: StateFlow<DataState>,
+    onOpenSettings: () -> Unit,
+) {
+    val dataState by dataStateFlow.collectAsStateWithLifecycle()
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.padding(end = 6.dp),
+    ) {
+        HeaderReadinessIndicator(dataState = dataState)
+        if (dataState.liveTrading) {
+            StatusPill(
+                text = stringResource(R.string.mode_live),
+                textColor = SovereignColors.Positive,
+                pulsingDot = dataState.connected,
+            )
+        }
+        Icon(
+            imageVector = if (dataState.connected) Icons.Outlined.Wifi else Icons.Outlined.WifiOff,
+            contentDescription = stringResource(R.string.cd_connection_status),
+            tint = if (dataState.connected) SovereignColors.Positive else SovereignColors.Warning,
+            modifier = Modifier.size(19.dp),
+        )
+        IconButton(
+            onClick = onOpenSettings,
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("top_bar_api_settings_button"),
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.Settings,
+                contentDescription = stringResource(R.string.cd_settings_icon),
+                tint = SovereignColors.GoldSoft,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OverviewTabRoute(viewModel: MainViewModel) {
+    val dataState by viewModel.dataStateFlow.collectAsStateWithLifecycle()
+    OverviewScreen(dataState = dataState, modifier = Modifier.fillMaxSize())
+}
+
+@Composable
+private fun MatrixTabRoute(viewModel: MainViewModel) {
+    val snapshot by viewModel.snapshotFlow.collectAsStateWithLifecycle()
+    MatrixTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
+}
+
+@Composable
+private fun ExecutionsTabRoute(viewModel: MainViewModel) {
+    val snapshot by viewModel.snapshotFlow.collectAsStateWithLifecycle()
+    ExecutionsTab(snapshot = snapshot, modifier = Modifier.fillMaxSize())
+}
+
+@Composable
+private fun ControlsTabRoute(
+    viewModel: MainViewModel,
+    onOpenApiSettings: () -> Unit,
+) {
+    val snapshot by viewModel.snapshotFlow.collectAsStateWithLifecycle()
+    ControlsTab(
+        snapshot = snapshot,
+        onToggleHalt = viewModel::setHalted,
+        onToggleForceTrade = viewModel::setForceTradeMode,
+        onToggleShadowMode = viewModel::setShadowModeEnabled,
+        onRecalibrateBrain = viewModel::recalibrateBrain,
+        onClearQuarantines = viewModel::clearAllQuarantines,
+        onResetCapital = viewModel::resetCapital,
+        onResetCircuitBreaker = viewModel::resetCircuitBreaker,
+        onEmergencyFlatten = viewModel::emergencyFlatten,
+        onOpenApiSettings = onOpenApiSettings,
+        onRetryRoot = viewModel::retryRootOptimization,
+        modifier = Modifier.fillMaxSize(),
+    )
 }
 
 @Composable

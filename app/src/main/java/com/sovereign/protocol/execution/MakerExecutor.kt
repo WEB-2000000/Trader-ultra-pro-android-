@@ -2400,6 +2400,9 @@ class MakerExecutor(
             reason != "EXIT_REPLACES_BUY" &&
             reason != "PREEMPT_FOR_STRONGER_LEADER" &&
             reason != "DWARF_TOPUP_20S_EXPIRED" &&
+            reason != "BUY_TTL_EXPIRED" &&
+            reason != "UPWARD_RUNAWAY" &&
+            reason != "WIFI_PROACTIVE_SHIELD" &&
             !reason.startsWith("Stale TTL:") &&
             !reason.startsWith("Runaway Up:")
 
@@ -2438,6 +2441,63 @@ class MakerExecutor(
             }
         }
         return lastOrder
+    }
+
+    /**
+     * Cancels strictly an active resting BUY order for [symbol] while leaving any active SELL
+     * exit order completely untouched (used by the proactive Wi-Fi link shield).
+     */
+    fun cancelRestingBuyOrder(
+        symbol: String,
+        reason: String,
+        isAdverse: Boolean = false,
+        nowMs: Long = System.currentTimeMillis(),
+        forceImmediateLocal: Boolean = false,
+        isBenignRequote: Boolean = false,
+    ): RestingOrder? {
+        val existing = getActiveOrderForSymbolSide(symbol, OrderSide.BUY) ?: return null
+        if (existing.state == OrderLifecycleState.PENDING_CANCEL && !forceImmediateLocal) {
+            return existing
+        }
+        val applyBackoff = !isBenignRequote &&
+            reason != "OPERATOR_HALT" &&
+            reason != "EXIT_REPLACES_BUY" &&
+            reason != "PREEMPT_FOR_STRONGER_LEADER" &&
+            reason != "DWARF_TOPUP_20S_EXPIRED" &&
+            reason != "BUY_TTL_EXPIRED" &&
+            reason != "UPWARD_RUNAWAY" &&
+            reason != "WIFI_PROACTIVE_SHIELD" &&
+            !reason.startsWith("Stale TTL:") &&
+            !reason.startsWith("Runaway Up:")
+
+        val pendingCancel = existing.copy(
+            state = OrderLifecycleState.PENDING_CANCEL,
+            stateTickId = ++stateTickSeq,
+            cancelRequestedAtMs = nowMs,
+        )
+        putOrder(pendingCancel)
+        notifyOrderLifecycle(pendingCancel, nowMs)
+
+        val client = liveClient
+        if (!paperTrading && client != null) {
+            val targetId = existing.exchangeOrderId ?: existing.clientOrderId
+            client.cancelOrderAsync(
+                targetId,
+                symbol,
+                onSuccess = {
+                    confirmOrderCancelled(existing.clientOrderId, nowMsFn(), reason, isAdverse, applyBackoff, isBenignRequote, expectedNonce = existing.nonce)
+                },
+                onError = {
+                    onLiveCancelFailed(existing.clientOrderId, existing.nonce, nowMsFn())
+                },
+            )
+        }
+
+        return if (deferCancelConfirmation && !forceImmediateLocal) {
+            pendingCancel
+        } else {
+            confirmOrderCancelled(existing.clientOrderId, nowMs, reason, isAdverse, applyBackoff, isBenignRequote) ?: pendingCancel
+        }
     }
 
     fun cancelAllRestingOrders(reason: String, nowMs: Long = System.currentTimeMillis()): Int {

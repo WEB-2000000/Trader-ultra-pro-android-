@@ -125,4 +125,15 @@
     <string name="cd_settings_icon">Open MEXC API settings</string>
     <string name="cd_nav_icon">Navigation tab icon</string>
     <string name="cd_empty_state_icon">Empty state status icon</string>
+
+    <string name="hardware_optimizer_title">Dimensity 800U &amp; Wi-Fi Telemetry</string>
+    <string name="hardware_root_optimized">ROOT OPTIMIZED</string>
+    <string name="hardware_standard_mode">STANDARD USERLAND</string>
+    <string name="hardware_shield_active">WIFI SHIELD ACTIVE</string>
+    <string name="hardware_label_link">Wi-Fi Link</string>
+    <string name="hardware_label_affinity">Core Affinity</string>
+    <string name="hardware_label_tcp_ps">TCP / Power-Save</string>
+    <string name="hardware_label_thermal">SoC Temp / Drops</string>
+    <string name="hardware_standard_note">Standard userland mode active</string>
+    <string name="action_retry_root">Retry Root</string>
 </resources>

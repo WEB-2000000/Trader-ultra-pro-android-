@@ -56,6 +56,7 @@ fun ControlsTab(
     onEmergencyFlatten: () -> Unit,
     onOpenApiSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    onRetryRoot: (() -> Unit)? = null,
 ) {
     LazyColumn(
         modifier = modifier
@@ -352,6 +353,133 @@ fun ControlsTab(
                             overflow = TextOverflow.Ellipsis,
                             style = TextStyle(textDirection = TextDirection.Ltr),
                         )
+                    }
+                }
+            }
+        }
+
+        // Hardware, Wi-Fi & Root Affinity Card
+        item(key = "hardware_affinity_card", contentType = "hardware") {
+            val hw = snapshot.hardwareTelemetry
+            val statusColor = when {
+                hw.proactiveShieldActive -> SovereignColors.Negative
+                hw.rootOptimized && hw.a76Pinned -> SovereignColors.Positive
+                else -> SovereignColors.Warning
+            }
+            val badgeText = when {
+                hw.proactiveShieldActive -> stringResource(R.string.hardware_shield_active)
+                hw.rootOptimized -> stringResource(R.string.hardware_root_optimized)
+                else -> stringResource(R.string.hardware_standard_mode)
+            }
+            GlassCard(modifier = Modifier.testTag("controls_hardware_card")) {
+                CardSectionHeader(
+                    title = stringResource(R.string.hardware_optimizer_title),
+                    badge = {
+                        StatusPill(
+                            text = badgeText,
+                            textColor = statusColor,
+                            pulsingDot = hw.rootOptimized && !hw.proactiveShieldActive,
+                            dotColor = statusColor,
+                            modifier = Modifier.testTag("controls_root_optimized_pill"),
+                        )
+                    },
+                )
+                RaisedSurfaceBox(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MetricCell(
+                            label = stringResource(R.string.hardware_label_link),
+                            value = when {
+                                !hw.hasWifiTelemetry -> "NO SAMPLE"
+                                !hw.wifiConnected -> "OFFLINE"
+                                else -> "${if (hw.is5Ghz) "5G" else "2.4G"} ${hw.rssiDbm}dBm"
+                            },
+                            unit = if (hw.hasWifiTelemetry && hw.linkSpeedMbps > 0) "${hw.linkSpeedMbps}Mbps" else null,
+                            valueColor = if (hw.hasWifiTelemetry && hw.wifiConnected && hw.is5Ghz && hw.rssiDbm >= -74) {
+                                SovereignColors.Positive
+                            } else if (!hw.hasWifiTelemetry) {
+                                SovereignColors.Warning
+                            } else {
+                                SovereignColors.Negative
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.hardware_label_affinity),
+                            value = if (hw.a76Pinned) "A76 (0xc0)" else "DEFAULT",
+                            valueColor = if (hw.a76Pinned) SovereignColors.Positive else SovereignColors.Warning,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    SubtleDivider()
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        MetricCell(
+                            label = stringResource(R.string.hardware_label_tcp_ps),
+                            value = "${hw.congestionControl.uppercase(Locale.US)} / ${if (hw.powerSaveOff) "PS:OFF" else "PS:STD"}",
+                            valueColor = if (hw.powerSaveOff) SovereignColors.Positive else SovereignColors.Warning,
+                            modifier = Modifier.weight(1f),
+                        )
+                        MetricCell(
+                            label = stringResource(R.string.hardware_label_thermal),
+                            value = if (hw.maxTempC > 0.0) "${fmtNum(hw.maxTempC, 1)}°C" else "--°C",
+                            unit = "RXdrop:${hw.rxDropDelta}",
+                            valueColor = if (hw.rxDropDelta > 0L) SovereignColors.Negative else SovereignColors.Positive,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (!hw.rootOptimized) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val lockTag = when {
+                            hw.wifiLockHeld && hw.wakeLockHeld -> "Wi-Fi + Wake locks held"
+                            hw.wifiLockHeld -> "Wi-Fi lock held"
+                            hw.wakeLockHeld -> "Wake lock held"
+                            else -> stringResource(R.string.hardware_standard_note)
+                        }
+                        val noteText = hw.lastRootError?.takeIf { it.isNotBlank() }?.let { "$it ($lockTag)" } ?: lockTag
+                        Text(
+                            text = noteText,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = InterFamily,
+                                fontSize = 11.sp,
+                                textDirection = TextDirection.Ltr,
+                            ),
+                            color = SovereignColors.TextSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                                .testTag("controls_root_diagnostic_note"),
+                        )
+                        if (onRetryRoot != null) {
+                            OutlinedEmeraldButton(
+                                onClick = onRetryRoot,
+                                modifier = Modifier.testTag("retry_root_button"),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.action_retry_root),
+                                    fontFamily = InterFamily,
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 11.sp,
+                                    color = SovereignColors.Emerald,
+                                    maxLines = 1,
+                                    style = TextStyle(textDirection = TextDirection.Ltr),
+                                )
+                            }
+                        }
                     }
                 }
             }

@@ -279,6 +279,10 @@ class WsHub(
         Thread(r, "SovereignNetIO").apply { isDaemon = true }
     }
 
+    private val restIoScheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "SovereignRestIO").apply { isDaemon = true }
+    }
+
     private val restScheduler = RestPriorityScheduler()
     private val restDrainLock = Any()
     private var lastRestDispatchMs: Long = 0L
@@ -307,6 +311,9 @@ class WsHub(
     private var mexcReconnectAttempt = 0
     private var binanceReconnectAttempt = 0
     private var userStreamReconnectAttempt = 0
+    private val mexcReconnectPending = AtomicBoolean(false)
+    private val binanceReconnectPending = AtomicBoolean(false)
+    private val userStreamReconnectPending = AtomicBoolean(false)
     private val mexcMsgCounter = AtomicLong(0L)
     private val binanceMsgCounter = AtomicLong(0L)
     val staleFeedTicksDropped = AtomicLong(0L)
@@ -481,7 +488,7 @@ class WsHub(
         if (nowMs - lastSkewResyncTriggerMs < SKEW_RESYNC_COOLDOWN_MS) return
         if (!clockResyncInFlight.compareAndSet(false, true)) return
         lastSkewResyncTriggerMs = nowMs
-        ioScheduler.execute {
+        restIoScheduler.execute {
             try {
                 if (running.get()) {
                     syncServerTimeSync()
@@ -631,9 +638,9 @@ class WsHub(
             val shouldBeLive = !config.paperTrading && config.hasCredentials
             val wasLive = !prev.paperTrading && prev.hasCredentials
             if (shouldBeLive && (!wasLive || prev.apiKey != config.apiKey || !userStreamConnected)) {
-                ioScheduler.execute { renewOrConnectUserDataStreamSync() }
+                restIoScheduler.execute { renewOrConnectUserDataStreamSync() }
             } else if (!shouldBeLive && (wasLive || userStreamWs != null)) {
-                ioScheduler.execute { stopUserDataStream() }
+                restIoScheduler.execute { stopUserDataStream() }
             }
         }
     }
@@ -648,14 +655,18 @@ class WsHub(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         ensureFeedParserThreadStarted()
-        ioScheduler.execute {
+        restIoScheduler.execute {
             syncServerTimeSync()
             hydrateMarketsSync()
             // Hydrate all 10 live top-of-book quotes immediately before slow per-symbol kline seeding
             fetchBookTickersSync(fetchMexc = true, fetchBinance = true)
             if (running.get()) {
-                connectMexcWebSocket()
-                connectBinanceWebSocket()
+                ioScheduler.execute {
+                    if (running.get()) {
+                        connectMexcWebSocket()
+                        connectBinanceWebSocket()
+                    }
+                }
                 if (!apiCredentials.paperTrading && apiCredentials.hasCredentials) {
                     renewOrConnectUserDataStreamSync()
                 }
@@ -663,33 +674,42 @@ class WsHub(
             }
         }
         ioScheduler.scheduleAtFixedRate({
-            if (running.get()) {
-                if (mexcConnected) {
-                    mexcWs?.send("{\"method\":\"PING\"}")
+            try {
+                if (running.get()) {
+                    if (mexcConnected) {
+                        mexcWs?.send("{\"method\":\"PING\"}")
+                    }
+                    if (userStreamConnected) {
+                        userStreamWs?.send("{\"method\":\"PING\"}")
+                    }
                 }
-                if (userStreamConnected) {
-                    userStreamWs?.send("{\"method\":\"PING\"}")
-                }
+            } catch (_: Throwable) {
             }
         }, 20, 20, TimeUnit.SECONDS)
 
-        ioScheduler.scheduleAtFixedRate({
-            if (running.get()) {
-                syncServerTimeSync()
+        restIoScheduler.scheduleAtFixedRate({
+            try {
+                if (running.get()) {
+                    syncServerTimeSync()
+                }
+            } catch (_: Throwable) {
             }
         }, 30, 30, TimeUnit.SECONDS)
 
-        ioScheduler.scheduleAtFixedRate({
-            if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
-                val now = nowMsFn()
-                val currentKey = listenKey
-                if (currentKey == null || now - lastListenKeyRenewMs >= LISTEN_KEY_RENEW_INTERVAL_MS) {
-                    renewOrConnectUserDataStreamSync()
+        restIoScheduler.scheduleAtFixedRate({
+            try {
+                if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
+                    val now = nowMsFn()
+                    val currentKey = listenKey
+                    if (currentKey == null || now - lastListenKeyRenewMs >= LISTEN_KEY_RENEW_INTERVAL_MS) {
+                        renewOrConnectUserDataStreamSync()
+                    }
+                    if (now - lastOpenOrdersSyncMs >= OPEN_ORDERS_SYNC_INTERVAL_MS) {
+                        lastOpenOrdersSyncMs = now
+                        reconcileOpenOrdersAsync()
+                    }
                 }
-                if (now - lastOpenOrdersSyncMs >= OPEN_ORDERS_SYNC_INTERVAL_MS) {
-                    lastOpenOrdersSyncMs = now
-                    reconcileOpenOrdersAsync()
-                }
+            } catch (_: Throwable) {
             }
         }, 10, 10, TimeUnit.SECONDS)
     }
@@ -705,7 +725,7 @@ class WsHub(
         if (now - lastRestTickerRefreshMs < TICKER_REFRESH_COOLDOWN_MS) return
         if (!restTickerInFlight.compareAndSet(false, true)) return
         lastRestTickerRefreshMs = now
-        ioScheduler.execute {
+        restIoScheduler.execute {
             try {
                 if (running.get()) {
                     fetchBookTickersSync(fetchMexc = fetchMexc, fetchBinance = fetchBinance)
@@ -718,12 +738,17 @@ class WsHub(
 
     fun stop() {
         running.set(false)
+        mexcReconnectPending.set(false)
+        binanceReconnectPending.set(false)
+        userStreamReconnectPending.set(false)
         mexcConnected = false
         binanceConnected = false
-        mexcWs?.close(1000, "Engine stopped")
+        val prevMexc = mexcWs
         mexcWs = null
-        binanceWs?.close(1000, "Engine stopped")
+        prevMexc?.close(1000, "Engine stopped")
+        val prevBinance = binanceWs
         binanceWs = null
+        prevBinance?.close(1000, "Engine stopped")
         stopUserDataStream()
         sink.onFeedConnectionChanged(mexcConnected = false, binanceConnected = false, note = "Disconnected")
     }
@@ -738,6 +763,7 @@ class WsHub(
         }
         parserThread = null
         ioScheduler.shutdown()
+        restIoScheduler.shutdown()
         client.dispatcher.executorService.shutdown()
         client.connectionPool.evictAll()
     }
@@ -865,7 +891,7 @@ class WsHub(
         val earliestDispatch = max(lastRestDispatchMs + MIN_REST_INTERVAL_MS, rateLimitCooldownUntilMs)
         val delay = max(0L, earliestDispatch - now)
         restDrainScheduled = true
-        ioScheduler.schedule({ drainNextRestTask() }, delay, TimeUnit.MILLISECONDS)
+        restIoScheduler.schedule({ drainNextRestTask() }, delay, TimeUnit.MILLISECONDS)
     }
 
     private fun drainNextRestTask() {
@@ -1157,19 +1183,19 @@ class WsHub(
             val createdKey = requestListenKeySync(creds, isPut = false, existingKey = null) ?: return
             listenKey = createdKey
             lastListenKeyRenewMs = nowMsFn()
-            connectUserDataWebSocket(createdKey)
+            ioScheduler.execute { connectUserDataWebSocket(createdKey) }
         } else {
             val ok = requestListenKeySync(creds, isPut = true, existingKey = existingKey) != null
             if (ok) {
                 lastListenKeyRenewMs = nowMsFn()
                 if (!userStreamConnected && userStreamWs == null) {
-                    connectUserDataWebSocket(existingKey)
+                    ioScheduler.execute { connectUserDataWebSocket(existingKey) }
                 }
             } else {
                 val createdKey = requestListenKeySync(creds, isPut = false, existingKey = null) ?: return
                 listenKey = createdKey
                 lastListenKeyRenewMs = nowMsFn()
-                connectUserDataWebSocket(createdKey)
+                ioScheduler.execute { connectUserDataWebSocket(createdKey) }
             }
         }
     }
@@ -1212,10 +1238,14 @@ class WsHub(
 
     private fun connectUserDataWebSocket(key: String) {
         if (!running.get() || apiCredentials.paperTrading) return
-        userStreamWs?.close(1000, "Reconnect")
+        userStreamReconnectPending.set(false)
+        val prevWs = userStreamWs
+        userStreamWs = null
+        prevWs?.close(1000, "Reconnect")
         val req = Request.Builder().url("$MEXC_WS_URL?listenKey=$key").build()
         userStreamWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (userStreamWs !== webSocket) return
                 userStreamConnected = true
                 userStreamReconnectAttempt = 0
                 webSocket.send(
@@ -1224,20 +1254,34 @@ class WsHub(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (userStreamWs !== webSocket) return
                 if (text.contains("\"d\":") || text.contains("\"executionReport\"") || text.contains("\"orderId\"")) {
                     handlePrivateStreamMessage(text)
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (userStreamWs !== webSocket) return
                 handlePrivateBinaryFrame(bytes)
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (userStreamWs !== webSocket) return
                 userStreamConnected = false
             }
 
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (userStreamWs !== webSocket) return
+                userStreamWs = null
+                userStreamConnected = false
+                if (running.get() && code != 1000) {
+                    scheduleUserStreamReconnect()
+                }
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (userStreamWs !== webSocket) return
+                userStreamWs = null
                 userStreamConnected = false
                 reportRestError("USER_STREAM", t.message ?: "WS_FAILURE")
                 scheduleUserStreamReconnect()
@@ -1247,8 +1291,10 @@ class WsHub(
 
     private fun scheduleUserStreamReconnect() {
         if (!running.get() || apiCredentials.paperTrading || !apiCredentials.hasCredentials) return
+        if (!userStreamReconnectPending.compareAndSet(false, true)) return
         val delayMs = min(20_000L, (1_500.0 * 1.8.pow(userStreamReconnectAttempt++)).toLong())
-        ioScheduler.schedule({
+        restIoScheduler.schedule({
+            userStreamReconnectPending.set(false)
             if (running.get() && !apiCredentials.paperTrading && apiCredentials.hasCredentials) {
                 renewOrConnectUserDataStreamSync()
             }
@@ -1257,8 +1303,9 @@ class WsHub(
 
     private fun stopUserDataStream() {
         userStreamConnected = false
-        userStreamWs?.close(1000, "User stream stopped")
+        val prevWs = userStreamWs
         userStreamWs = null
+        prevWs?.close(1000, "User stream stopped")
         val keyToClose = listenKey
         listenKey = null
         val creds = apiCredentials
@@ -1558,7 +1605,10 @@ class WsHub(
      */
     private fun connectMexcWebSocket() {
         if (!running.get()) return
-        mexcWs?.cancel()
+        mexcReconnectPending.set(false)
+        val prevWs = mexcWs
+        mexcWs = null
+        prevWs?.cancel()
         val req = Request.Builder().url(MEXC_WS_URL).build()
         mexcWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -1581,6 +1631,7 @@ class WsHub(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (mexcWs !== webSocket) return
                 // Text messages on wbs-api.mexc.com are JSON control ACKs / PONGs; only market frames contain "d":
                 if (text.contains("\"d\":")) {
                     mexcMsgCounter.incrementAndGet()
@@ -1589,6 +1640,7 @@ class WsHub(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (mexcWs !== webSocket) return
                 mexcMsgCounter.incrementAndGet()
                 dispatchBinaryFrameZeroCopy(bytes, nowMsFn(), isBinance = false)
             }
@@ -1599,8 +1651,19 @@ class WsHub(
                 sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC WS Closing ($code)")
             }
 
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (mexcWs !== webSocket) return
+                mexcWs = null
+                mexcConnected = false
+                sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC Closed ($code)")
+                if (running.get() && code != 1000) {
+                    scheduleMexcReconnect()
+                }
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (mexcWs !== webSocket) return
+                mexcWs = null
                 mexcConnected = false
                 sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "MEXC Reconnecting...")
                 scheduleMexcReconnect()
@@ -1613,7 +1676,10 @@ class WsHub(
      */
     private fun connectBinanceWebSocket() {
         if (!running.get()) return
-        binanceWs?.cancel()
+        binanceReconnectPending.set(false)
+        val prevWs = binanceWs
+        binanceWs = null
+        prevWs?.cancel()
         val streamNames = SovereignConfig.BINANCE_STREAMS_LOWER.joinToString("/") { s ->
             "$s@bookTicker/$s@aggTrade"
         }
@@ -1632,11 +1698,13 @@ class WsHub(
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (binanceWs !== webSocket) return
                 binanceMsgCounter.incrementAndGet()
                 dispatchTextFrameZeroCopy(text, nowMsFn(), isBinance = true)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (binanceWs !== webSocket) return
                 binanceMsgCounter.incrementAndGet()
                 dispatchBinaryFrameZeroCopy(bytes, nowMsFn(), isBinance = true)
             }
@@ -1650,8 +1718,22 @@ class WsHub(
                 }
             }
 
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (binanceWs !== webSocket) return
+                binanceWs = null
+                val wasConnected = binanceConnected
+                binanceConnected = false
+                if (wasConnected) {
+                    sink.onFeedConnectionChanged(mexcConnected, binanceConnected, "Binance Lead Offline ($code)")
+                }
+                if (running.get() && code != 1000) {
+                    scheduleBinanceReconnect()
+                }
+            }
+
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (binanceWs !== webSocket) return
+                binanceWs = null
                 val wasConnected = binanceConnected
                 binanceConnected = false
                 if (wasConnected) {
@@ -1664,14 +1746,22 @@ class WsHub(
 
     private fun scheduleMexcReconnect() {
         if (!running.get()) return
+        if (!mexcReconnectPending.compareAndSet(false, true)) return
         val delayMs = min(15_000L, (1_000.0 * 1.8.pow(mexcReconnectAttempt++)).toLong())
-        ioScheduler.schedule({ if (running.get()) connectMexcWebSocket() }, delayMs, TimeUnit.MILLISECONDS)
+        ioScheduler.schedule({
+            mexcReconnectPending.set(false)
+            if (running.get()) connectMexcWebSocket()
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     private fun scheduleBinanceReconnect() {
         if (!running.get()) return
+        if (!binanceReconnectPending.compareAndSet(false, true)) return
         val delayMs = min(20_000L, (1_500.0 * 1.8.pow(binanceReconnectAttempt++)).toLong())
-        ioScheduler.schedule({ if (running.get()) connectBinanceWebSocket() }, delayMs, TimeUnit.MILLISECONDS)
+        ioScheduler.schedule({
+            binanceReconnectPending.set(false)
+            if (running.get()) connectBinanceWebSocket()
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     private fun parseJsonNumberOrStr(v: MiniJson.Val?): Double = when (v) {

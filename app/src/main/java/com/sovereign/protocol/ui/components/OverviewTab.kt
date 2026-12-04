@@ -39,21 +39,39 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.border
 import com.sovereign.protocol.R
 import com.sovereign.protocol.config.DataState
+import com.sovereign.protocol.config.HardwareTelemetryState
 import com.sovereign.protocol.config.RestingQuoteUiSnapshot
 import com.sovereign.protocol.config.SovereignTelemetryConfig
 import com.sovereign.protocol.config.TelemetryHealthLevel
 import com.sovereign.protocol.engine.PositionUiSnapshot
 import com.sovereign.protocol.quant.SupervisorRegime
 import com.sovereign.protocol.ui.theme.InterFamily
+import com.sovereign.protocol.ui.theme.JetBrainsMonoFamily
 import com.sovereign.protocol.ui.theme.PlayfairDisplayFamily
 import com.sovereign.protocol.ui.theme.SovereignColors
-import java.util.Locale
+import com.sovereign.protocol.ui.theme.SovereignShapeTokens
+import kotlin.math.roundToInt
+
+private val CriticalAlertBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)),
+)
+private val PositiveAlertBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Positive, SovereignColors.Positive.copy(alpha = 0.25f)),
+)
+private val SideBuyQuoteBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Positive.copy(alpha = 0.70f), SovereignColors.Positive.copy(alpha = 0.20f)),
+)
+private val SideSellQuoteBorderBrush = Brush.linearGradient(
+    listOf(SovereignColors.Warning.copy(alpha = 0.70f), SovereignColors.Warning.copy(alpha = 0.20f)),
+)
 
 private fun healthColor(level: TelemetryHealthLevel): Color = when (level) {
     TelemetryHealthLevel.OPTIMAL -> SovereignColors.Positive
@@ -104,7 +122,7 @@ fun OverviewScreen(
             GlassCard(
                 modifier = Modifier.testTag("portfolio_equity_card"),
                 borderBrush = if (kernelHealth == TelemetryHealthLevel.CRITICAL) {
-                    Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
+                    CriticalAlertBorderBrush
                 } else {
                     SovereignColors.BorderGlassBrush
                 },
@@ -155,8 +173,8 @@ fun OverviewScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         LtrNumber(
-                            text = String.format(Locale.US, "%+.4f", dataState.netPnlUsdt),
-                            unit = String.format(Locale.US, "(%+.2f%%)", dataState.netPnlPct),
+                            text = fmtNum(dataState.netPnlUsdt, 4, signed = true),
+                            unit = fmtParenPct(dataState.netPnlPct, 2, signed = true),
                             numericValue = dataState.netPnlUsdt,
                             baseColor = pnlColor,
                             muteWhenZero = false,
@@ -178,7 +196,7 @@ fun OverviewScreen(
                     ) {
                         MetricCell(
                             label = stringResource(R.string.label_drawdown),
-                            value = String.format(Locale.US, "%.2f%%", dataState.drawdownPct),
+                            value = fmtPct(dataState.drawdownPct, 2, signed = false),
                             unit = "/ 3.00%",
                             valueColor = drawdownColor,
                             numericValue = dataState.drawdownPct,
@@ -210,6 +228,9 @@ fun OverviewScreen(
                         )
                     }
                 }
+
+                Spacer(Modifier.height(10.dp))
+                HardwareTelemetryPillStrip(hw = dataState.hardwareTelemetry)
             }
         }
 
@@ -251,7 +272,7 @@ fun OverviewScreen(
                     ) {
                         MetricCell(
                             label = stringResource(R.string.label_fill_rate),
-                            value = String.format(Locale.US, "%.1f", dataState.fillRatePct),
+                            value = fmtNum(dataState.fillRatePct, 1),
                             unit = "%",
                             valueColor = fillColor,
                             numericValue = dataState.fillRatePct,
@@ -262,7 +283,7 @@ fun OverviewScreen(
                         )
                         MetricCell(
                             label = stringResource(R.string.label_cancel_to_fill),
-                            value = String.format(Locale.US, "%.1f", dataState.cancelToFillRatio),
+                            value = fmtNum(dataState.cancelToFillRatio, 1),
                             unit = "x",
                             valueColor = cancelToFillColor,
                             numericValue = dataState.cancelToFillRatio,
@@ -274,7 +295,7 @@ fun OverviewScreen(
                         MetricCell(
                             label = stringResource(R.string.label_adv_cancels),
                             value = "${dataState.adverseCancels}",
-                            unit = String.format(Locale.US, "(%.1f%%)", dataState.adverseCancelRatePct),
+                            unit = fmtParenPct(dataState.adverseCancelRatePct, 1, signed = false),
                             valueColor = advCancelColor,
                             numericValue = dataState.adverseCancels.toDouble(),
                             muteWhenZero = false,
@@ -292,7 +313,7 @@ fun OverviewScreen(
                     ) {
                         MetricCell(
                             label = stringResource(R.string.label_dyn_min_spread),
-                            value = String.format(Locale.US, "%.2f", gt.dynamicMinSpreadBps),
+                            value = fmtNum(gt.dynamicMinSpreadBps, 2),
                             unit = "bps",
                             valueColor = SovereignColors.Positive,
                             numericValue = gt.dynamicMinSpreadBps,
@@ -314,7 +335,7 @@ fun OverviewScreen(
                         )
                         MetricCell(
                             label = stringResource(R.string.label_clamped_kelly),
-                            value = String.format(Locale.US, "$%.2f", gt.clampedKellyNotional),
+                            value = fmtUsdt(gt.clampedKellyNotional, 2),
                             unit = "${dataState.totalOrdersPlaced}/${dataState.totalFilledOrders}",
                             valueColor = if (gt.clampedKellyNotional >= 5.0) SovereignColors.Positive else SovereignColors.Warning,
                             numericValue = gt.clampedKellyNotional,
@@ -393,7 +414,7 @@ fun BrainCard(
     GlassCard(
         modifier = modifier.testTag("bayesian_brain_card"),
         borderBrush = if (dataState.hmmRegime == SupervisorRegime.TOXIC_HALT) {
-            Brush.linearGradient(listOf(SovereignColors.Negative, SovereignColors.Negative.copy(alpha = 0.25f)))
+            CriticalAlertBorderBrush
         } else {
             SovereignColors.BorderGlassBrush
         },
@@ -451,7 +472,7 @@ fun BrainCard(
 @Composable
 private fun HeroEquityAmount(amount: Double) {
     val safeAmount = if (amount.isFinite()) amount else 0.0
-    val formatted = String.format(Locale.US, "%.4f", safeAmount)
+    val formatted = fmtNum(safeAmount, 4)
     val dotIdx = formatted.indexOf('.')
     val wholePart = if (dotIdx >= 0) formatted.substring(0, dotIdx) else formatted
     val fracPart = if (dotIdx >= 0) formatted.substring(dotIdx) else ".0000"
@@ -577,7 +598,7 @@ private fun ActiveRestingQuoteCard(quote: RestingQuoteUiSnapshot) {
     val sideLabel = if (quote.side == "BUY") "MAKER_BID" else "MAKER_SELL"
     GlassCard(
         modifier = Modifier.testTag("resting_quote_card_${quote.baseAsset}_${quote.side}"),
-        borderBrush = Brush.linearGradient(listOf(sideColor.copy(alpha = 0.70f), sideColor.copy(alpha = 0.20f))),
+        borderBrush = if (quote.side == "BUY") SideBuyQuoteBorderBrush else SideSellQuoteBorderBrush,
     ) {
         CardSectionHeader(
             title = "${quote.symbol} • $sideLabel",
@@ -607,7 +628,7 @@ private fun ActiveRestingQuoteCard(quote: RestingQuoteUiSnapshot) {
                 )
                 MetricCell(
                     label = "P(Fill) / Source",
-                    value = if (quote.fillProbability > 0.0) String.format(Locale.US, "%.0f%%", quote.fillProbability * 100.0) else quote.source,
+                    value = if (quote.fillProbability > 0.0) fmtPct(quote.fillProbability * 100.0, 0, signed = false) else quote.source,
                     valueColor = SovereignColors.TextPrimary,
                     alignEnd = true,
                     modifier = Modifier.weight(1.1f),
@@ -623,7 +644,7 @@ private fun ActivePositionCard(pos: PositionUiSnapshot) {
     GlassCard(
         modifier = Modifier.testTag("position_card_${pos.baseAsset}"),
         borderBrush = if (pos.breakevenLocked) {
-            Brush.linearGradient(listOf(SovereignColors.Positive, SovereignColors.Positive.copy(alpha = 0.25f)))
+            PositiveAlertBorderBrush
         } else {
             SovereignColors.BorderGlassBrush
         },
@@ -652,8 +673,8 @@ private fun ActivePositionCard(pos: PositionUiSnapshot) {
                 )
                 MetricCell(
                     label = "uPnL",
-                    value = String.format(Locale.US, "%+.3f", pos.unrealizedPnlUsdt),
-                    unit = String.format(Locale.US, "(%+.2f%%)", pos.unrealizedPnlPct),
+                    value = fmtNum(pos.unrealizedPnlUsdt, 3, signed = true),
+                    unit = fmtParenPct(pos.unrealizedPnlPct, 2, signed = true),
                     valueColor = pnlColor,
                     numericValue = pos.unrealizedPnlUsdt,
                     muteWhenZero = false,
@@ -661,6 +682,85 @@ private fun ActivePositionCard(pos: PositionUiSnapshot) {
                     modifier = Modifier.weight(1.2f),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun HardwareTelemetryPillStrip(hw: HardwareTelemetryState) {
+    val bandLabel = when {
+        !hw.hasWifiTelemetry -> "Wi-Fi --"
+        !hw.wifiConnected -> "Wi-Fi OFF"
+        hw.is5Ghz -> "Wi-Fi 5G"
+        else -> "Wi-Fi 2.4G"
+    }
+    val rssiLabel = if (hw.hasWifiTelemetry && hw.wifiConnected) "${hw.rssiDbm}dBm" else "--dBm"
+    val affinityLabel = if (hw.a76Pinned) "A76 PINNED" else "SCHED"
+    val psLabel = if (hw.powerSaveOff) "PS:OFF" else "PS:STD"
+    val ccLabel = hw.congestionControl.uppercase()
+    val tempLabel = if (hw.maxTempC > 0.0) "${hw.maxTempC.roundToInt()}°C" else "--°C"
+    val topLine = "$bandLabel • RSSI $rssiLabel"
+    val bottomLine = "$affinityLabel • $psLabel • $ccLabel • $tempLabel"
+
+    val pillColor = when {
+        hw.proactiveShieldActive -> SovereignColors.Negative
+        hw.rootOptimized && hw.a76Pinned && (!hw.hasWifiTelemetry || (hw.is5Ghz && hw.rssiDbm >= -74)) -> SovereignColors.Positive
+        else -> SovereignColors.Warning
+    }
+    val badgeText = when {
+        hw.proactiveShieldActive -> stringResource(R.string.hardware_shield_active)
+        hw.rootOptimized -> stringResource(R.string.hardware_root_optimized)
+        else -> stringResource(R.string.hardware_standard_mode)
+    }
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(SovereignShapeTokens.RaisedItemShape)
+                .background(pillColor.copy(alpha = 0.09f), SovereignShapeTokens.RaisedItemShape)
+                .border(0.75.dp, pillColor.copy(alpha = 0.35f), SovereignShapeTokens.RaisedItemShape)
+                .padding(horizontal = 10.dp, vertical = 7.dp)
+                .testTag("overview_hardware_telemetry_pill"),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = topLine,
+                    fontFamily = JetBrainsMonoFamily,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 10.sp,
+                    color = pillColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 6.dp),
+                    style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+                )
+                StatusPill(
+                    text = badgeText,
+                    textColor = pillColor,
+                    pulsingDot = hw.rootOptimized && !hw.proactiveShieldActive,
+                    dotColor = pillColor,
+                    modifier = Modifier.testTag("overview_root_status_pill"),
+                )
+            }
+            Text(
+                text = bottomLine,
+                fontFamily = JetBrainsMonoFamily,
+                fontWeight = FontWeight.Medium,
+                fontSize = 10.sp,
+                color = pillColor.copy(alpha = 0.88f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+                style = TextStyle(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr),
+            )
         }
     }
 }
